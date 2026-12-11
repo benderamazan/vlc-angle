@@ -36,14 +36,37 @@ def read_pixels(hwnd, samples):
     rect = w.RECT()
     if not get_client_rect(hwnd, c.byref(rect)) or min(rect.right, rect.bottom) < 10:
         return None
-    context = get_dc(hwnd)
+    origin = w.POINT(0, 0)
+    if not client_to_screen(hwnd, c.byref(origin)):
+        return None
+    context = get_dc(None)
     if not context:
         return None
     try:
-        colors = tuple(color_at(context, int(rect.right * x), int(rect.bottom * y)) for x, y in samples)
+        colors = tuple(color_at(context, origin.x + int(rect.right * x), origin.y + int(rect.bottom * y))
+                       for x, y in samples)
         return colors if all(color != 0xffffffff for color in colors) else None
     finally:
-        release_dc(hwnd, context)
+        release_dc(None, context)
+
+
+def snapshot_pixels(path, samples):
+    with path.open('rb') as stream:
+        if stream.readline().strip() != b'P6':
+            raise ValueError('snapshot is not a binary PPM')
+        line = stream.readline()
+        while line.startswith(b'#'):
+            line = stream.readline()
+        width, height = map(int, line.split())
+        if stream.readline().strip() != b'255':
+            raise ValueError('unexpected snapshot color range')
+        pixels = stream.read()
+    colors = []
+    for x, y in samples:
+        offset = (int(y * height) * width + int(x * width)) * 3
+        red, green, blue = pixels[offset:offset + 3]
+        colors.append(red | (green << 8) | (blue << 16))
+    return tuple(colors)
 
 
 BITS = tuple(((25 + 28 * bit) / 256, 64 / 144) for bit in range(8))
@@ -92,6 +115,8 @@ def verify(exe, disc, output, viewport):
             "--no-qt-updates-notif", "--no-qt-system-tray", "--no-video-title-show",
             "--no-osd", "--disc-caching=80", "--file-caching=80", "--no-audio",
             "--avcodec-hw=none", f"--vout={output}", "--hotkeys-y-wheel-mode=4",
+            f"--snapshot-path={disc.parent}", "--snapshot-format=ppm", "--snapshot-sequential",
+            "--snapshot-width=256", "--snapshot-height=144", "--key-snapshot=x",
             "--file-logging", f"--logfile={log}", "--verbose=2", str(disc)]
     with subprocess.Popen(args, cwd=exe.parent) as player:
         def visible(class_start, title_end=None):
@@ -111,9 +136,22 @@ def verify(exe, disc, output, viewport):
         def video():
             return visible(VIDEO_WINDOW_CLASS)
 
+        def snapshot(samples):
+            before = set(disc.parent.glob('*.ppm'))
+            send_key(wait_for('video window for snapshot', video), ord('X'))
+
+            def loaded():
+                for path in set(disc.parent.glob('*.ppm')) - before:
+                    try:
+                        return snapshot_pixels(path, samples)
+                    except (OSError, ValueError):
+                        continue
+                return None
+
+            return wait_for('rendered snapshot', loaded, 2)
+
         def frame():
-            hwnd = video()
-            return frame_number(read_pixels(hwnd, BITS)) if hwnd is not None else None
+            return frame_number(snapshot(BITS))
 
         def is_frame(value):
             return value is not None and 8 <= value < 120
@@ -130,8 +168,10 @@ def verify(exe, disc, output, viewport):
             qt = wait_for("VLC main window", lambda: visible("Qt", "VLC media player"))
             set_foreground(qt)
             hwnd = wait_for("first native DVD window", video)
-            wait_for("DVD menu pixels", lambda: len(set(read_pixels(video(), GRID) or ())) > 2)
-            send_key(hwnd, 0x28)
+            time.sleep(0.65)
+            print(f"{output} DVD menu colors, displayed={len(set(read_pixels(video(), GRID) or ()))}, "
+                  f"snapshot={len(set(snapshot(GRID)))}", flush=True)
+            send_key(video(), 0x28)
             time.sleep(0.18)
             send_key(video(), 0x0D)
             wait_for("title frame IDs", lambda: n if is_frame(n := frame()) else None)

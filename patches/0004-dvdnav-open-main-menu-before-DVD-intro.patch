@@ -1,0 +1,333 @@
+From c51422c02e9336f7abe06281445500aecccc2800 Mon Sep 17 00:00:00 2001
+From: Codex <codex@local>
+Date: Fri, 11 Dec 2026 13:47:18 +0100
+Subject: [PATCH] dvdnav: open the main menu before DVD introductions
+
+---
+ modules/access/dvdnav.c | 167 +++++++++++++++++++++++++---------------
+ 1 file changed, 105 insertions(+), 62 deletions(-)
+
+diff --git a/modules/access/dvdnav.c b/modules/access/dvdnav.c
+index 04435fb..72c2bdb 100644
+--- a/modules/access/dvdnav.c
++++ b/modules/access/dvdnav.c
+@@ -86,13 +86,13 @@ dvdnav_status_t dvdnav_jump_to_sector_by_time(dvdnav_t *, uint64_t, int32_t);
+ 
+ #define MENU_TEXT N_("Start directly in menu")
+ #define MENU_LONGTEXT N_( \
+-    "Start the DVD directly in the main menu. This "\
+-    "will try to skip all the useless warning introductions." )
++    "Try to open the main menu before playing the DVD introduction." )
+ 
+ #define LANGUAGE_DEFAULT ("en")
+ #define UDF_ANCHOR_LBA 256
+ #define UDF_TAG_SIZE 16
+ #define ISO_VOLUME_ID_OFFSET (16 * DVD_VIDEO_LB_LEN + 1)
++#define DVD_STARTUP_LONG_STILL_SECONDS 10
+ 
+ static int  AccessDemuxOpen ( vlc_object_t * );
+ static void Close( vlc_object_t * );
+@@ -109,7 +109,7 @@ vlc_module_begin ()
+     set_subcategory( SUBCAT_INPUT_ACCESS )
+     add_integer( "dvdnav-angle", 1, ANGLE_TEXT,
+         ANGLE_LONGTEXT, false )
+-    add_bool( "dvdnav-menu", false,
++    add_bool( "dvdnav-menu", true,
+         MENU_TEXT, MENU_LONGTEXT, false )
+     set_capability( "access_demux", 5 )
+     add_shortcut( "dvd", "dvdnav", "file" )
+@@ -187,8 +187,11 @@ struct demux_sys_t
+     /* */
+     int           i_title;
+     input_title_t **title;
++    bool         *pb_title_timing_loaded;
+     int           cur_title;
+     int           cur_seekpoint;
++    bool          b_start_in_menu;
++    bool          b_retry_root_menu;
+ 
+     /* length of program group chain */
+     vlc_tick_t  i_pgc_length;
+@@ -208,6 +211,7 @@ static int DemuxBlock( demux_t *, const uint8_t *, int );
+ static void DemuxForceStill( demux_t * );
+ 
+ static void DemuxTitles( demux_t * );
++static void LoadTitleTiming( demux_t *, int );
+ static void ESMenuUpdate( demux_t *, int );
+ static void SetButtonStream( demux_t *, int );
+ static void SendButtonSubpicture( demux_t *, const block_t *, es_out_id_t * );
+@@ -312,30 +316,7 @@ static int CommonOpen( vlc_object_t *p_this,
+     free( psz_code );
+ 
+     DemuxTitles( p_demux );
+-
+-    if( var_CreateGetBool( p_demux, "dvdnav-menu" ) )
+-    {
+-        msg_Dbg( p_demux, "trying to go to dvd menu" );
+-
+-        if( dvdnav_title_play( p_sys->dvdnav, 1 ) != DVDNAV_STATUS_OK )
+-        {
+-            msg_Err( p_demux, "cannot set title (can't decrypt DVD?)" );
+-            vlc_dialog_display_error( p_demux, _("Playback failure"), "%s",
+-                _("VLC cannot set the DVD's title. It possibly "
+-                  "cannot decrypt the entire disc.") );
+-            free( p_sys );
+-            return VLC_EGENERIC;
+-        }
+-
+-        if( dvdnav_menu_call( p_sys->dvdnav, DVD_MENU_Title ) !=
+-            DVDNAV_STATUS_OK )
+-        {
+-            /* Try going to menu root */
+-            if( dvdnav_menu_call( p_sys->dvdnav, DVD_MENU_Root ) !=
+-                DVDNAV_STATUS_OK )
+-                    msg_Warn( p_demux, "cannot go to dvd menu" );
+-        }
+-    }
++    p_sys->b_start_in_menu = var_CreateGetBool( p_demux, "dvdnav-menu" );
+ 
+     i_angle = var_CreateGetInteger( p_demux, "dvdnav-angle" );
+     if( i_angle <= 0 ) i_angle = 1;
+@@ -665,6 +646,7 @@ static void Close( vlc_object_t *p_this )
+     for( int i = 0; i < p_sys->i_title; i++ )
+         vlc_input_title_Delete( p_sys->title[i] );
+     TAB_CLEAN( p_sys->i_title, p_sys->title );
++    free( p_sys->pb_title_timing_loaded );
+ 
+     dvdnav_close( p_sys->dvdnav );
+ #if defined( _WIN32 ) && !VLC_WINSTORE_APP
+@@ -674,6 +656,15 @@ static void Close( vlc_object_t *p_this )
+     free( p_sys );
+ }
+ 
++static int JumpToMainMenu( dvdnav_t *dvdnav )
++{
++    if( dvdnav_menu_call( dvdnav, DVD_MENU_Title ) == DVDNAV_STATUS_OK )
++        return DVD_MENU_Title;
++    if( dvdnav_menu_call( dvdnav, DVD_MENU_Root ) == DVDNAV_STATUS_OK )
++        return DVD_MENU_Root;
++    return VLC_EGENERIC;
++}
++
+ /*****************************************************************************
+  * Control:
+  *****************************************************************************/
+@@ -778,6 +769,7 @@ static int Control( demux_t *p_demux, int i_query, va_list args )
+ 
+         case DEMUX_SET_TITLE:
+             i = va_arg( args, int );
++            p_sys->b_start_in_menu = p_sys->b_retry_root_menu = false;
+             if( i == 0 && dvdnav_menu_call( p_sys->dvdnav, DVD_MENU_Root )
+                   != DVDNAV_STATUS_OK )
+             {
+@@ -803,6 +795,7 @@ static int Control( demux_t *p_demux, int i_query, va_list args )
+ 
+         case DEMUX_SET_SEEKPOINT:
+             i = va_arg( args, int );
++            p_sys->b_start_in_menu = p_sys->b_retry_root_menu = false;
+             if( p_sys->cur_title == 0 )
+             {
+                 static const int argtab[] = {
+@@ -904,21 +897,17 @@ static int Control( demux_t *p_demux, int i_query, va_list args )
+ 
+         case DEMUX_NAV_MENU:
+         {
+-            if( dvdnav_menu_call( p_sys->dvdnav, DVD_MENU_Title )
+-                != DVDNAV_STATUS_OK )
++            p_sys->b_start_in_menu = p_sys->b_retry_root_menu = false;
++            int menu = JumpToMainMenu( p_sys->dvdnav );
++            if( menu == VLC_EGENERIC )
+             {
+-                msg_Warn( p_demux, "cannot select Title menu" );
+-                if( dvdnav_menu_call( p_sys->dvdnav, DVD_MENU_Root )
+-                    != DVDNAV_STATUS_OK )
+-                {
+-                    msg_Warn( p_demux, "cannot select Root menu" );
+-                    return VLC_EGENERIC;
+-                }
++                msg_Warn( p_demux, "cannot select a DVD main menu" );
++                return VLC_EGENERIC;
+             }
+             p_demux->info.i_update |=
+                 INPUT_UPDATE_TITLE | INPUT_UPDATE_SEEKPOINT;
+             p_sys->cur_title = 0;
+-            p_sys->cur_seekpoint = 2;
++            p_sys->cur_seekpoint = menu == DVD_MENU_Title ? 2 : 1;
+             break;
+         }
+ 
+@@ -965,6 +954,32 @@ static int Demux( demux_t *p_demux )
+     else
+         status = dvdnav_get_next_block( p_sys->dvdnav, packet, &i_event,
+                                         &i_len );
++    if( p_sys->b_start_in_menu && status == DVDNAV_STATUS_OK &&
++        i_event != DVDNAV_VTS_CHANGE )
++    {
++        /* The first libdvdnav event initializes the authored VM without
++         * sending its opening picture to the video output. */
++        p_sys->b_start_in_menu = false;
++        int menu = JumpToMainMenu( p_sys->dvdnav );
++        bool b_primed_title = false;
++        if( menu == VLC_EGENERIC && dvdnav_is_domain_fp( p_sys->dvdnav ) == 1 &&
++            dvdnav_title_play( p_sys->dvdnav, 1 ) == DVDNAV_STATUS_OK )
++        {
++            /* First Play cannot call a menu until a title is selected. */
++            b_primed_title = true;
++            menu = JumpToMainMenu( p_sys->dvdnav );
++        }
++        if( menu != VLC_EGENERIC || b_primed_title )
++        {
++            if( p_sys->b_readahead )
++                dvdnav_free_cache_block( p_sys->dvdnav, packet );
++            p_sys->b_retry_root_menu = menu == DVD_MENU_Title;
++            msg_Dbg( p_demux, "%s", menu != VLC_EGENERIC ?
++                     "opened DVD main menu before the introduction" :
++                     "no DVD main menu reachable from first title" );
++            return 1;
++        }
++    }
+     if( status == DVDNAV_STATUS_ERR )
+     {
+         msg_Warn( p_demux, "cannot get next block (%s)",
+@@ -1010,6 +1025,22 @@ static int Demux( demux_t *p_demux )
+         dvdnav_still_event_t *event = (dvdnav_still_event_t*)packet;
+         bool b_still_init = false;
+ 
++        /* Some discs mark a warning as the Title menu. Try the Root menu
++         * once if this opening menu has no buttons and requests a long hold. */
++        if( p_sys->b_retry_root_menu && event->length >= DVD_STARTUP_LONG_STILL_SECONDS &&
++            dvdnav_is_domain_vmgm( p_sys->dvdnav ) == 1 )
++        {
++            p_sys->b_retry_root_menu = false;
++            msg_Dbg( p_demux, "opening Title menu has a long still without buttons; trying Root menu" );
++            if( dvdnav_menu_call( p_sys->dvdnav, DVD_MENU_Root ) == DVDNAV_STATUS_OK )
++                break;
++            if( dvdnav_title_play( p_sys->dvdnav, 1 ) == DVDNAV_STATUS_OK )
++            {
++                dvdnav_menu_call( p_sys->dvdnav, DVD_MENU_Root );
++                break;
++            }
++        }
++
+         vlc_mutex_lock( &p_sys->still.lock );
+         if( !p_sys->still.b_enabled )
+         {
+@@ -1156,6 +1187,7 @@ static int Demux( demux_t *p_demux )
+             {
+                 p_demux->info.i_update |= INPUT_UPDATE_TITLE;
+                 p_sys->cur_title = i_title;
++                p_sys->cur_seekpoint = 0;
+             }
+         }
+         break;
+@@ -1194,6 +1226,8 @@ static int Demux( demux_t *p_demux )
+         {
+             if( i_title >= 0 && i_title < p_sys->i_title )
+             {
++                if( p_sys->cur_title != i_title )
++                    p_sys->cur_seekpoint = 0;
+                 p_demux->info.i_update |= INPUT_UPDATE_TITLE;
+                 p_sys->cur_title = i_title;
+ 
+@@ -1202,6 +1236,8 @@ static int Demux( demux_t *p_demux )
+                     p_demux->info.i_update |= INPUT_UPDATE_SEEKPOINT;
+                     p_sys->cur_seekpoint = i_part - 1;
+                 }
++                if( i_title > 0 )
++                    LoadTitleTiming( p_demux, i_title );
+             }
+         }
+         break;
+@@ -1219,6 +1255,8 @@ static int Demux( demux_t *p_demux )
+         bool b_has_buttons = (p_pci->hli.hl_gi.hli_ss & 3) != 0 &&
+                              p_pci->hli.hl_gi.btn_ns > 0 &&
+                              p_pci->hli.hl_gi.btn_ns <= ARRAY_SIZE( p_pci->hli.btnit );
++        if( b_has_buttons || dvdnav_is_domain_vts( p_sys->dvdnav ) == 1 )
++            p_sys->b_retry_root_menu = false;
+         bool b_had_buttons = atomic_exchange( &p_sys->button_packet_valid,
+                                               b_has_buttons );
+         if( p_sys->b_spu_change || b_has_buttons != b_had_buttons ||
+@@ -1359,7 +1397,7 @@ static void DemuxTitles( demux_t *p_demux )
+     demux_sys_t *p_sys = p_demux->p_sys;
+     input_title_t *t;
+     seekpoint_t *s;
+-    int32_t i_titles;
++    int32_t i_titles = 0;
+ 
+     /* Menu */
+     t = vlc_input_title_New();
+@@ -1396,42 +1434,47 @@ static void DemuxTitles( demux_t *p_demux )
+ 
+     TAB_APPEND( p_sys->i_title, p_sys->title, t );
+ 
+-    /* Find out number of titles/chapters */
++    /* Counts are already in VIDEO_TS.IFO. Read each title-set IFO for
++     * chapter timings only when that title is played. */
+     dvdnav_get_number_of_titles( p_sys->dvdnav, &i_titles );
+ 
+-    if( i_titles > 90 )
+-        msg_Err( p_demux, "This is probably an Arccos Protected DVD. This could take time..." );
+-
+     for( int i = 1; i <= i_titles; i++ )
+     {
+-        uint64_t i_title_length;
+-        uint64_t *p_chapters_time;
+-
+-        int32_t i_chapters = dvdnav_describe_title_chapters( p_sys->dvdnav, i,
+-                                                            &p_chapters_time,
+-                                                            &i_title_length );
+-        if( i_chapters < 1 )
+-        {
+-            i_title_length = 0;
+-            p_chapters_time = NULL;
+-        }
++        int32_t i_chapters = 0;
++        dvdnav_get_number_of_parts( p_sys->dvdnav, i, &i_chapters );
+         t = vlc_input_title_New();
+-        t->i_length = i_title_length * 1000 / 90;
+         for( int j = 0; j < __MAX( i_chapters, 1 ); j++ )
+         {
+             s = vlc_seekpoint_New();
+-            if( p_chapters_time )
+-            {
+-                if ( j > 0 )
+-                    s->i_time_offset = p_chapters_time[j - 1] * 1000 / 90;
+-                else
+-                    s->i_time_offset = 0;
+-            }
+             TAB_APPEND( t->i_seekpoint, t->seekpoint, s );
+         }
+-        free( p_chapters_time );
+         TAB_APPEND( p_sys->i_title, p_sys->title, t );
+     }
++    p_sys->pb_title_timing_loaded = calloc( p_sys->i_title,
++                                           sizeof( *p_sys->pb_title_timing_loaded ) );
++}
++
++static void LoadTitleTiming( demux_t *p_demux, int i_title )
++{
++    demux_sys_t *p_sys = p_demux->p_sys;
++    if( !p_sys->pb_title_timing_loaded || p_sys->pb_title_timing_loaded[i_title] )
++        return;
++    p_sys->pb_title_timing_loaded[i_title] = true;
++
++    uint64_t i_length = 0;
++    uint64_t *p_chapter_times = NULL;
++    int32_t i_chapters = dvdnav_describe_title_chapters( p_sys->dvdnav, i_title,
++                                                        &p_chapter_times, &i_length );
++    if( i_chapters > 0 && p_chapter_times )
++    {
++        input_title_t *title = p_sys->title[i_title];
++        title->i_length = i_length * 1000 / 90;
++        for( int i = 1; i < __MIN( i_chapters, title->i_seekpoint ); i++ )
++            title->seekpoint[i]->i_time_offset = p_chapter_times[i - 1] * 1000 / 90;
++        p_demux->info.i_update |= INPUT_UPDATE_TITLE_LIST | INPUT_UPDATE_TITLE |
++                                 INPUT_UPDATE_SEEKPOINT;
++    }
++    free( p_chapter_times );
+ }
+ 
+ /*****************************************************************************
+-- 
+2.56.1
+

@@ -4,6 +4,9 @@ on:
   push:
     branches: [main]
     paths: ['patches/**', '.github/workflows/**']
+  pull_request:
+    branches: [main]
+    paths: ['patches/**', 'tests/**', '.github/workflows/**']
   workflow_dispatch:
     inputs:
       vlc_version:
@@ -11,15 +14,21 @@ on:
         default: '3.0.24'
 
 permissions:
-  contents: write
+  contents: read
 
 env:
   VLC_TAG: ${{ github.event.inputs.vlc_version || '3.0.24' }}
 
 jobs:
   mac:
-    name: Mac (Apple Silicon)
-    runs-on: macos-15
+    name: Mac (Apple Silicon, ${{ matrix.runner }})
+    strategy:
+      fail-fast: false
+      matrix:
+        # The Intel runner can cross-compile an arm64 review package if the
+        # Apple Silicon queue is full. Only native runners test its playback.
+        runner: ${{ fromJSON(github.event_name == 'pull_request' && '["macos-26","macos-15-intel"]' || '["macos-26"]') }}
+    runs-on: ${{ matrix.runner }}
     timeout-minutes: 345
     steps:
       - uses: actions/checkout@v4
@@ -46,6 +55,13 @@ jobs:
           VLC_FORCE_KERNELVERSION: 19
           VLC_PREBUILT_CONTRIBS_URL: ${{ steps.contribs.outputs.url }}
         run: |
+          if ! test -f "$(brew --prefix pkgconf)/share/aclocal/pkg.m4"; then
+            HOMEBREW_NO_AUTO_UPDATE=1 brew install pkgconf
+          fi
+          PKGCONF_MACROS="$(brew --prefix pkgconf)/share/aclocal"
+          test -f "$PKGCONF_MACROS/pkg.m4"
+          export ACLOCAL_PATH="$PKGCONF_MACROS${ACLOCAL_PATH:+:$ACLOCAL_PATH}"
+          export VLC_PATH="$PATH"
           FLAGS=""
           if [ -z "$VLC_PREBUILT_CONTRIBS_URL" ]; then FLAGS="-c"; fi
           mkdir -p build && cd build
@@ -55,18 +71,30 @@ jobs:
         working-directory: vlc/build
         run: |
           test -d VLC.app
-          if [ -x bin/vlc-cache-gen ]; then bin/vlc-cache-gen VLC.app/Contents/MacOS/plugins || true; fi
-          find VLC.app -type f \( -name "*.dylib" -o -name "*.so" \) -exec codesign --force --sign - {} \;
-          codesign --force --deep --sign - VLC.app
+          lipo -verify_arch arm64 VLC.app/Contents/MacOS/VLC
+          lipo -verify_arch arm64 VLC.app/Contents/MacOS/lib/libvlccore.dylib
+          lipo -verify_arch arm64 VLC.app/Contents/MacOS/plugins/libdvdnav_plugin.dylib
+          xcrun vtool -show-build VLC.app/Contents/MacOS/VLC
           mv VLC.app "VLC Angle.app"
+          codesign --verify --deep --strict "VLC Angle.app"
           ditto -c -k --sequesterRsrc --keepParent "VLC Angle.app" "VLC-Angle-${VLC_TAG}-mac-apple-silicon.zip"
           ls -la *.zip
 
       - uses: actions/upload-artifact@v4
         with:
-          name: mac
+          name: ${{ runner.arch == 'ARM64' && 'mac' || 'mac-cross' }}
           path: vlc/build/*.zip
           retention-days: 30
+
+      - uses: actions/setup-python@v5
+        if: runner.arch == 'ARM64'
+        with:
+          python-version: '3.12'
+
+      - name: Test DVD menija iz Mac paketa
+        if: runner.arch == 'ARM64'
+        run: |
+          python3 tests/check_dvd_iso.py 'vlc/build/VLC Angle.app' tests/interactive-udf-root-menu.iso.gz
 
   windows:
     name: Windows (64-bit)
@@ -117,10 +145,35 @@ jobs:
           path: vlc/win64/*.zip
           retention-days: 30
 
+  windows-dvd-test:
+    name: Windows DVD ISO test
+    if: github.event_name == 'pull_request'
+    needs: windows
+    runs-on: windows-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - uses: actions/download-artifact@v4
+        with:
+          name: windows
+          path: package
+      - name: Test DVD meni iz Windows paketa
+        shell: pwsh
+        run: |
+          $archive = Get-ChildItem -Path package -Filter '*.zip' | Select-Object -First 1
+          Expand-Archive -LiteralPath $archive.FullName -DestinationPath player
+          $library = Get-ChildItem -Path player -Filter 'libvlc.dll' -Recurse | Select-Object -First 1
+          python tests/check_dvd_iso.py $library.DirectoryName tests/interactive-iso9660-only.iso.gz
+
   release:
     needs: [mac, windows]
-    if: always()
+    if: always() && github.event_name != 'pull_request'
     runs-on: ubuntu-latest
+    permissions:
+      contents: write
     steps:
       - uses: actions/download-artifact@v4
         continue-on-error: true

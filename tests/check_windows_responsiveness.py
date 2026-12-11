@@ -8,7 +8,7 @@ from pathlib import Path
 
 from check_windows_controls import LEFT, RIGHT, VIDEO_WINDOW_CLASS, send_key, windows
 from check_windows_dvd_ui import MK_LBUTTON, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE
-from check_windows_dvd_ui import message, point, snapshot_pixels
+from check_windows_dvd_ui import message, point, remote_connect, remote_port, snapshot_pixels
 
 
 def color_family(color):
@@ -26,9 +26,10 @@ def wait_for(label, probe, timeout=6.0):
 
 
 class Player:
-    def __init__(self, process, folder):
+    def __init__(self, process, folder, remote):
         self.process = process
         self.folder = folder
+        self.remote = remote
 
     def find(self, kind, title=""):
         return max((entry for entry in windows(self.process.pid) if entry[1].startswith(kind)
@@ -43,8 +44,8 @@ class Player:
 
     def snapshot(self, locations):
         existing = set(self.folder.glob("*.png"))
-        video = wait_for("video window disappeared", self.video)
-        send_key(video, 0x77)
+        wait_for("video window disappeared", self.video)
+        self.remote.sendall(b'snapshot\n')
 
         def read():
             for path in set(self.folder.glob("*.png")) - existing:
@@ -57,11 +58,12 @@ class Player:
         return wait_for("VLC has not saved a snapshot", read, 2)
 
     def open(self, expected):
-        wait_for(f"player did not show {expected}", lambda: self.qt(f"{expected} - VLC media player"))
+        wait_for(f"player did not show {expected}", lambda: self.qt(f"{expected}.mp4 - VLC media player"))
 
 
 def verify(exe, folder, check, strict):
     log = folder / "player.log"
+    port = remote_port()
     args = [str(exe), "-I", "qt", "--ignore-config", "--no-one-instance",
             "--no-one-instance-when-started-from-file", "--no-qt-privacy-ask",
             "--no-qt-updates-notif", "--no-qt-system-tray", "--no-video-title-show", "--qt-name-in-title",
@@ -69,16 +71,26 @@ def verify(exe, folder, check, strict):
             "--key-jump+short=Right", "--key-jump-short=Left",
             "--qt-fullscreen-folder-order=1", f"--snapshot-path={folder}", "--snapshot-format=png",
             "--snapshot-sequential", "--snapshot-width=160", "--snapshot-height=96",
-            "--no-snapshot-preview", "--key-snapshot=F8",
+            "--no-snapshot-preview", "--extraintf=rc", f"--rc-host=127.0.0.1:{port}",
             "--file-logging", f"--logfile={log}", "--verbose=2", str(folder / "03-sample.mp4")]
     with subprocess.Popen(args, cwd=exe.parent) as process:
-        player = Player(process, folder)
+        try:
+            remote = remote_connect(port)
+        except RuntimeError:
+            process.terminate()
+            raise
+        player = Player(process, folder, remote)
         try:
             player.open("03-sample")
             wait_for("first native video window", player.video)
             time.sleep(0.45)
             check(player, strict)
         except Exception:
+            remote.sendall(b'quit\n')
+            try:
+                process.wait(timeout=2)
+            except subprocess.TimeoutExpired:
+                pass
             if log.exists():
                 lines = log.read_text(encoding="utf-8", errors="replace").splitlines()
                 relevant = [line for line in lines if any(what in line for what in (
@@ -86,6 +98,7 @@ def verify(exe, folder, check, strict):
                 print("\n".join(relevant[-65:]), flush=True)
             raise
         finally:
+            remote.close()
             if process.poll() is None:
                 process.terminate()
 

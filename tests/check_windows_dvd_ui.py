@@ -1,6 +1,7 @@
 import argparse
 import ctypes as c
 import gzip
+import socket
 import subprocess
 import tempfile
 import time
@@ -66,6 +67,23 @@ BITS = tuple(((25 + 28 * bit) / 256, 64 / 144) for bit in range(8))
 GRID = tuple((x / 12, y / 8) for y in range(1, 8) for x in range(1, 12))
 
 
+def remote_port():
+    with socket.socket() as probe:
+        probe.bind(('127.0.0.1', 0))
+        return probe.getsockname()[1]
+
+
+def remote_connect(port):
+    deadline = time.monotonic() + 5
+    while time.monotonic() < deadline:
+        try:
+            connection = socket.create_connection(('127.0.0.1', port), timeout=0.5)
+            return connection
+        except OSError:
+            time.sleep(0.05)
+    raise RuntimeError('VLC control socket did not open')
+
+
 def frame_number(pixels):
     if pixels is None or any(abs((color & 255) - ((color >> 8) & 255)) > 35 or
                              abs((color & 255) - ((color >> 16) & 255)) > 35 for color in pixels):
@@ -103,15 +121,22 @@ def drag(hwnd, start, end, modifier):
 
 def verify(exe, disc, output, viewport):
     log = disc.parent / f"{output}.log"
+    port = remote_port()
     args = [str(exe), "-I", "qt", "--ignore-config", "--no-one-instance",
             "--no-one-instance-when-started-from-file", "--no-qt-privacy-ask",
             "--no-qt-updates-notif", "--no-qt-system-tray", "--no-video-title-show",
             "--no-osd", "--disc-caching=80", "--file-caching=80", "--no-audio",
             "--avcodec-hw=none", f"--vout={output}", "--hotkeys-y-wheel-mode=4",
             f"--snapshot-path={disc.parent}", "--snapshot-format=png", "--snapshot-sequential",
-            "--snapshot-width=256", "--snapshot-height=144", "--no-snapshot-preview", "--key-snapshot=F8",
+            "--snapshot-width=256", "--snapshot-height=144", "--no-snapshot-preview",
+            "--extraintf=rc", f"--rc-host=127.0.0.1:{port}",
             "--file-logging", f"--logfile={log}", "--verbose=2", str(disc)]
     with subprocess.Popen(args, cwd=exe.parent) as player:
+        try:
+            remote = remote_connect(port)
+        except RuntimeError:
+            player.terminate()
+            raise
         def visible(class_start, title_end=None):
             return max((win for win in windows(player.pid) if win[1].startswith(class_start) and
                         win[4] and win[3] > 0 and (title_end is None or win[2].endswith(title_end))),
@@ -131,7 +156,7 @@ def verify(exe, disc, output, viewport):
 
         def snapshot(samples):
             before = set(disc.parent.glob('*.png'))
-            send_key(wait_for('video window for snapshot', video), 0x77)
+            remote.sendall(b'snapshot\n')
 
             def loaded():
                 for path in set(disc.parent.glob('*.png')) - before:
@@ -196,6 +221,11 @@ def verify(exe, disc, output, viewport):
                     current if (current := read_pixels(video(), GRID)) and current != zoomed else None))
                 print(f"PASS: {output} Windows DVD UI Shift selection and Control drag changed displayed pixels", flush=True)
         except Exception:
+            remote.sendall(b'quit\n')
+            try:
+                player.wait(timeout=2)
+            except subprocess.TimeoutExpired:
+                pass
             if log.exists():
                 lines = log.read_text(encoding="utf-8", errors="replace").splitlines()
                 relevant = [line for line in lines if any(needle in line for needle in
@@ -204,6 +234,7 @@ def verify(exe, disc, output, viewport):
                 print("\n".join(relevant[-40:]), flush=True)
             raise
         finally:
+            remote.close()
             if player.poll() is None:
                 player.terminate()
 

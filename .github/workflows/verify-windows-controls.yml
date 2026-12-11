@@ -1,4 +1,4 @@
-name: Verify packaged Windows controls
+name: Verify packaged Windows DVD interaction
 on:
   push:
     branches: [codex/windows-controls-validation]
@@ -6,7 +6,11 @@ permissions:
   contents: read
   actions: read
 jobs:
-  windows:
+  dvd:
+    strategy:
+      fail-fast: false
+      matrix:
+        output: [direct3d11, wingdi]
     runs-on: windows-latest
     timeout-minutes: 5
     steps:
@@ -20,10 +24,12 @@ jobs:
           path: package
           run-id: 48853614272
           github-token: ${{ github.token }}
-      - name: Check packaged Windows controls
+      - name: Check DVD commands in the Windows VLC window
         shell: pwsh
         run: |
           $archive = Get-ChildItem -Path package -Filter '*.zip' | Select-Object -First 1
           Expand-Archive -LiteralPath $archive.FullName -DestinationPath player
           $exe = Get-ChildItem -Path player -Filter 'vlc.exe' -Recurse | Select-Object -First 1
-          python tests/check_windows_controls.py $exe.FullName tests/key-fixture.mp4.gz
+          $options = @('--output', '${{ matrix.output }}')
+          if ('${{ matrix.output }}' -eq 'wingdi') { $options += '--keys-only' }
+          python tests/check_windows_dvd_ui.py $exe.FullName tests/numbered-dvd-frames.iso.gz @options

@@ -4,7 +4,7 @@ Zvanični VLC ne može da menja ugao kamere (angle) na DVD-u tokom puštanja:
 ima samo podešavanje "DVD angle" koje se nikad ne primeni, a stavka
 *Navigation › DVD Menu › Angle* samo otvori meni diska.
 
-Ova verzija je zvanični VLC 3.0 + mala izmena (`patches/`):
+Ova verzija je zasnovana na VLC-u 3.0 i dodaje promenu ugla i poboljšanja DVD navigacije (`patches/`).
 
 | Taster | Šta radi |
 |---|---|
@@ -14,6 +14,15 @@ U je taster koji VLC inače ne koristi ni na Macu ni na Windows-u; svi ostali
 tasteri su isti kao u običnom VLC-u. Taster se menja u *Preferences › Hotkeys*
 („Next DVD angle“). Podešavanje *DVD angle* (Preferences › Show All ›
 Input/Codecs › Access modules › DVD with menus) sada stvarno bira početni ugao.
+
+## DVD meniji
+
+DVD-Video ISO možeš otvoriti kao običan fajl. Prepoznavanje podržava i slike
+diska koje imaju samo UDF. Za disk ili ISO možeš izabrati i *Media › Open Disc › DVD*.
+
+VLC prati redosled koji je autor diska zadao, pa se uvod može pustiti pre prvog menija.
+Za pokušaj preskakanja uvoda uključi *Start directly in menu* u podešavanjima modula
+*DVD with menus*. Dugmad i isticanje u meniju ne zahtevaju izbor trake titlova.
 
 ## Instalacija
 
@@ -29,7 +38,8 @@ Otvori **Releases** (desno na stranici) i skini zip:
 ## Kako se pravi
 
 GitHub Actions (`.github/workflows/build.yml`) skine VLC sa
-github.com/videolan/vlc, primeni zakrpu i sastavi Mac i Windows verziju.
+github.com/videolan/vlc, primeni zakrpe i sastavi Mac i Windows verziju.
+Probni paketi iz pull requesta dostupni su u odeljku *Artifacts* tog builda.
 Nova verzija VLC-a: *Actions › VLC sa uglovima › Run workflow* i upiši tag (npr. `3.0.24`).
 
 Licenca: GPLv2 / LGPLv2.1, kao VLC.

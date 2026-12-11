@@ -4,6 +4,9 @@ on:
   push:
     branches: [main]
     paths: ['patches/**', '.github/workflows/**']
+  pull_request:
+    branches: [main]
+    paths: ['patches/**', '.github/workflows/**']
   workflow_dispatch:
     inputs:
       vlc_version:
@@ -11,7 +14,7 @@ on:
         default: '3.0.24'
 
 permissions:
-  contents: write
+  contents: read
 
 env:
   VLC_TAG: ${{ github.event.inputs.vlc_version || '3.0.24' }}
@@ -119,8 +122,10 @@ jobs:
 
   release:
     needs: [mac, windows]
-    if: always()
+    if: always() && github.event_name != 'pull_request'
     runs-on: ubuntu-latest
+    permissions:
+      contents: write
     steps:
       - uses: actions/download-artifact@v4
         continue-on-error: true

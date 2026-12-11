@@ -146,14 +146,23 @@ def main():
     parser.add_argument("fixture_gzip", type=Path)
     args = parser.parse_args()
     vlc_directory = args.vlc_directory.resolve()
+    windows = os.name == "nt"
+    if windows:
+        library = vlc_directory / "libvlc.dll"
+        dll_directory = os.add_dll_directory(str(vlc_directory))
+    else:
+        vlc_directory = vlc_directory / "Contents" / "MacOS"
+        library = vlc_directory / "lib" / "libvlc.dylib"
+        dll_directory = nullcontext()
     os.environ["VLC_PLUGIN_PATH"] = str(vlc_directory / "plugins")
-    dll_directory = os.add_dll_directory(str(vlc_directory)) if os.name == "nt" else nullcontext()
     with dll_directory, tempfile.TemporaryDirectory(prefix="vlc-dvd-iso-") as scratch:
-        image = Path(scratch) / "Interactive DVD ISO only.iso"
+        image = Path(scratch) / "Interactive DVD.iso"
         with gzip.open(args.fixture_gzip, "rb") as source, image.open("wb") as target:
             shutil.copyfileobj(source, target)
-        verify(vlc_directory / "libvlc.dll", image)
-    print("PASS: Windows optical mount, both button states, title activation, and menu return")
+        verify(library, image, require_mount=windows)
+    if windows:
+        print("PASS: Windows optical mount")
+    print("PASS: both DVD button states, title activation, and menu return")
 
 
 if __name__ == "__main__":

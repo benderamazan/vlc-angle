@@ -103,8 +103,18 @@ def verify(exe, folder, order, expected, test_escape):
                         and entry[4] and entry[3] > 0), key=lambda entry: entry[3], default=None)
 
         def playing(stem):
-            return wait_for(f"player never opened {stem}", lambda items: next(
-                (entry for entry in items if "Qt" in entry[1] and stem in entry[2]), None))
+            def matches(items):
+                if not log.exists():
+                    return None
+                for line in reversed(log.read_text(encoding="utf-8", errors="replace").splitlines()):
+                    if "Creating an input for " in line:
+                        if stem not in line:
+                            return None
+                        return max((entry for entry in items if "Qt" in entry[1]
+                                    and "VLC" in entry[2]), key=lambda entry: entry[3], default=None)
+                return None
+
+            return wait_for(f"player never opened {stem}", matches)
 
         try:
             playing("02-middle")

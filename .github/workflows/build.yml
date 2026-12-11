@@ -26,4 +26,4 @@ jobs:
           $archive = Get-ChildItem -Path package -Filter '*.zip' | Select-Object -First 1
           Expand-Archive -LiteralPath $archive.FullName -DestinationPath player
           $exe = Get-ChildItem -Path player -Filter 'vlc.exe' -Recurse | Select-Object -First 1
-          python tests/check_windows_controls.py $exe.FullName tests/zero-size-moov.mp4.gz
+          python tests/check_windows_controls.py $exe.FullName tests/key-fixture.mp4.gz

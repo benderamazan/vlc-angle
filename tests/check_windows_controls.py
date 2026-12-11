@@ -120,18 +120,35 @@ def verify(exe, folder, order, expected, test_escape):
             playing("02-middle")
             native = wait_for("native video child never appeared", video)
             send_key(native[0], RIGHT)
-            time.sleep(0.4)
+            send_key(playing(expected)[0], LEFT)
             playing("02-middle")
-            print("PASS: previous package receives native Right and stays in the same file", flush=True)
+            print(f"PASS: folder order {order}, native Right and Qt Left with legacy seek bindings", flush=True)
             if test_escape:
+                native = wait_for("native video child never appeared", video)
                 initial_area = native[3]
                 send_key(native[0], ord("F"))
                 full = wait_for("video never entered fullscreen", lambda items: (
                     state if (state := video(items)) and state[3] > initial_area * 1.6 else None))
+                send_key(full[0], RIGHT)
+                playing(expected)
+                full = wait_for("native video child never appeared", video)
                 send_key(full[0], ESC)
                 wait_for("single Escape did not leave fullscreen", lambda items: (
                     state if (state := video(items)) and state[3] < initial_area * 1.4 else None))
-                print("PASS: previous package receives native fullscreen and Escape keys", flush=True)
+                time.sleep(0.9)
+                native = wait_for("native video child never appeared", video)
+                send_key(native[0], ESC)
+                send_key(native[0], ESC, repeat=True)
+                time.sleep(0.75)
+                if player.poll() is not None:
+                    raise RuntimeError("auto-repeated Escape closed the player")
+                qt = playing(expected)
+                send_key(native[0], ESC)
+                time.sleep(0.1)
+                send_key(qt[0], ESC)
+                if player.wait(timeout=6) != 0:
+                    raise RuntimeError("player did not quit cleanly")
+                print("PASS: fullscreen navigation and single, repeated, and double Escape", flush=True)
         except BaseException:
             if log.exists():
                 print("\n".join(log.read_text(encoding="utf-8", errors="replace").splitlines()[-55:]))

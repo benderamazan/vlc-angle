@@ -1,15 +1,157 @@
-name: Windows keyboard baseline
+name: VLC sa uglovima
+
 on:
+  push:
+    branches: [main]
+    paths: ['patches/**', '.github/workflows/**']
   pull_request:
-    branches: [codex/dvd-menu-reliability]
-    paths: ['.github/workflows/**', 'tests/**']
+    branches: [main, codex/dvd-menu-reliability]
+    paths: ['patches/**', 'tests/**', '.github/workflows/**']
+  workflow_dispatch:
+    inputs:
+      vlc_version:
+        description: 'VLC verzija (git tag)'
+        default: '3.0.24'
+
 permissions:
   contents: read
-  actions: read
+
+env:
+  VLC_TAG: ${{ github.event.inputs.vlc_version || '3.0.24' }}
+
 jobs:
-  native-baseline:
+  mac:
+    name: Mac (Apple Silicon, ${{ matrix.runner }})
+    if: github.base_ref != 'codex/dvd-menu-reliability'
+    strategy:
+      fail-fast: false
+      matrix:
+        # The Intel runner can cross-compile an arm64 review package if the
+        # Apple Silicon queue is full. Only native runners test its playback.
+        runner: ${{ fromJSON(github.event_name == 'pull_request' && '["macos-26","macos-15-intel"]' || '["macos-26"]') }}
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 345
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: VLC izvorni kod + izmena za uglove
+        run: |
+          git clone --filter=blob:none --branch "$VLC_TAG" https://github.com/videolan/vlc.git vlc
+          cd vlc
+          git -c user.name=ci -c user.email=ci@localhost am ../patches/*.patch
+
+      - name: Gotove biblioteke od VideoLAN-a (ako postoje)
+        id: contribs
+        working-directory: vlc
+        run: |
+          SHA=$(git rev-list -1 HEAD -- extras/tools contrib extras/ci extras/package/macosx)
+          URL="https://artifacts.videolan.org/vlc-3.0/macos-arm64/vlc-contrib-aarch64-apple-darwin19-${SHA}.tar.zst"
+          echo "contrib SHA: $SHA"
+          if curl -sfIL "$URL" > /dev/null; then echo "url=$URL" >> "$GITHUB_OUTPUT"; echo "gotove: $URL";
+          else echo "url=" >> "$GITHUB_OUTPUT"; echo "nema gotovih, gradim sve (sporije)"; fi
+
+      - name: Build
+        working-directory: vlc
+        env:
+          VLC_FORCE_KERNELVERSION: 19
+          VLC_PREBUILT_CONTRIBS_URL: ${{ steps.contribs.outputs.url }}
+        run: |
+          if ! test -f "$(brew --prefix pkgconf)/share/aclocal/pkg.m4"; then
+            HOMEBREW_NO_AUTO_UPDATE=1 brew install pkgconf
+          fi
+          PKGCONF_MACROS="$(brew --prefix pkgconf)/share/aclocal"
+          test -f "$PKGCONF_MACROS/pkg.m4"
+          export ACLOCAL_PATH="$PKGCONF_MACROS${ACLOCAL_PATH:+:$ACLOCAL_PATH}"
+          export VLC_PATH="$PATH"
+          FLAGS=""
+          if [ -z "$VLC_PREBUILT_CONTRIBS_URL" ]; then FLAGS="-c"; fi
+          mkdir -p build && cd build
+          ../extras/package/macosx/build.sh $FLAGS -a aarch64
+
+      - name: Pakovanje
+        working-directory: vlc/build
+        run: |
+          test -d VLC.app
+          lipo -verify_arch arm64 VLC.app/Contents/MacOS/VLC
+          lipo -verify_arch arm64 VLC.app/Contents/MacOS/lib/libvlccore.dylib
+          lipo -verify_arch arm64 VLC.app/Contents/MacOS/plugins/libdvdnav_plugin.dylib
+          xcrun vtool -show-build VLC.app/Contents/MacOS/VLC
+          mv VLC.app "VLC Angle.app"
+          codesign --verify --deep --strict "VLC Angle.app"
+          ditto -c -k --sequesterRsrc --keepParent "VLC Angle.app" "VLC-Angle-${VLC_TAG}-mac-apple-silicon.zip"
+          ls -la *.zip
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ${{ runner.arch == 'ARM64' && 'mac' || 'mac-cross' }}
+          path: vlc/build/*.zip
+          retention-days: 30
+
+      - uses: actions/setup-python@v5
+        if: runner.arch == 'ARM64'
+        with:
+          python-version: '3.12'
+
+      - name: Test DVD menija iz Mac paketa
+        if: runner.arch == 'ARM64'
+        run: |
+          python3 tests/check_dvd_iso.py 'vlc/build/VLC Angle.app' tests/interactive-udf-root-menu.iso.gz
+
+  windows:
+    name: Windows (64-bit)
+    runs-on: ubuntu-latest
+    timeout-minutes: 345
+    container:
+      image: registry.videolan.org/vlc-debian-win64-3.0:20260820114402
+      options: --user root
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: VLC izvorni kod + izmena za uglove
+        run: |
+          git config --global --add safe.directory '*'
+          git clone --filter=blob:none --branch "$VLC_TAG" https://github.com/videolan/vlc.git vlc
+          cd vlc
+          git -c user.name=ci -c user.email=ci@localhost am ../patches/*.patch
+
+      - name: Gotove biblioteke od VideoLAN-a (ako postoje)
+        id: contribs
+        working-directory: vlc
+        run: |
+          SHA=$(git rev-list -1 HEAD -- extras/tools contrib extras/ci extras/package/win32)
+          URL="https://artifacts.videolan.org/vlc-3.0/win64/vlc-contrib-x86_64-w64-mingw32-${SHA}.tar.zst"
+          echo "contrib SHA: $SHA"
+          if curl -sfIL "$URL" > /dev/null; then echo "url=$URL" >> "$GITHUB_OUTPUT"; echo "gotove: $URL";
+          else echo "url=" >> "$GITHUB_OUTPUT"; echo "nema gotovih, gradim sve (sporije)"; fi
+
+      - name: Build
+        working-directory: vlc
+        env:
+          VLC_PREBUILT_CONTRIBS_URL: ${{ steps.contribs.outputs.url }}
+        run: |
+          FLAGS="-r"
+          if [ -n "$VLC_PREBUILT_CONTRIBS_URL" ]; then FLAGS="$FLAGS -p"; fi
+          extras/package/win32/build.sh -a x86_64 $FLAGS
+
+      - name: Pakovanje
+        working-directory: vlc/win64
+        run: |
+          make package-win32-zip
+          for f in vlc-*-win64.zip; do mv "$f" "VLC-Angle-${VLC_TAG}-windows-64bit.zip"; done
+          ls -la *.zip
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: windows
+          path: vlc/win64/*.zip
+          retention-days: 30
+
+  windows-dvd-test:
+    name: Windows DVD ISO test
+    if: github.event_name == 'pull_request'
+    needs: windows
     runs-on: windows-latest
-    timeout-minutes: 8
+    timeout-minutes: 10
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
@@ -19,11 +161,45 @@ jobs:
         with:
           name: windows
           path: package
-          run-id: 48838801164
-          github-token: ${{ secrets.GITHUB_TOKEN }}
-      - shell: pwsh
+      - name: Test DVD meni iz Windows paketa
+        shell: pwsh
         run: |
           $archive = Get-ChildItem -Path package -Filter '*.zip' | Select-Object -First 1
           Expand-Archive -LiteralPath $archive.FullName -DestinationPath player
+          $library = Get-ChildItem -Path player -Filter 'libvlc.dll' -Recurse | Select-Object -First 1
+          python tests/check_dvd_iso.py $library.DirectoryName tests/interactive-iso9660-only.iso.gz
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          python tests/check_mp4_sample.py $library.FullName tests/zero-size-moov.mp4.gz
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          python tests/check_dvd_steps.py $library.DirectoryName tests/numbered-dvd-frames.iso.gz
+
+      - name: Test tastera u Windows prozoru i preko celog ekrana
+        shell: pwsh
+        run: |
           $exe = Get-ChildItem -Path player -Filter 'vlc.exe' -Recurse | Select-Object -First 1
           python tests/check_windows_controls.py $exe.FullName tests/key-fixture.mp4.gz
+
+  release:
+    needs: [mac, windows]
+    if: always() && github.event_name != 'pull_request'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        continue-on-error: true
+        with:
+          path: dist
+          merge-multiple: true
+      - run: ls -la dist || true
+      - uses: softprops/action-gh-release@v2
+        if: hashFiles('dist/*.zip') != ''
+        with:
+          tag_name: vlc-${{ env.VLC_TAG }}-angle-${{ github.run_number }}
+          name: VLC ${{ env.VLC_TAG }} sa uglovima (build ${{ github.run_number }})
+          body: |
+            VLC ${{ env.VLC_TAG }} sa promenom ugla kamere na DVD-u.
+            Taster **U** = sledeći ugao (na ekranu piše "Angle 2/3").
+            Ostali tasteri su isti kao u običnom VLC-u.
+            mac-apple-silicon = Mac sa M čipom, windows-64bit = Windows.
+          files: dist/*.zip

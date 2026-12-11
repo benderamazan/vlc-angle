@@ -1,0 +1,469 @@
+From fd407f48b796816d0ebd5474c1dcc36a352d5f13 Mon Sep 17 00:00:00 2001
+From: Codex <codex@local>
+Date: Fri, 11 Dec 2026 19:40:22 +0100
+Subject: [PATCH 46/46] Commit seekbar drags accurately without repeated
+ decoder flushes
+
+---
+ include/vlc_input.h                  |  2 +
+ modules/access/dvdnav.c              | 81 ++++++++++++++++++++--------
+ modules/gui/qt/input_manager.cpp     |  6 ++-
+ modules/gui/qt/input_manager.hpp     |  2 +-
+ modules/gui/qt/util/input_slider.cpp | 45 ++++++++--------
+ modules/gui/qt/util/input_slider.hpp |  3 +-
+ src/input/control.c                  |  5 ++
+ src/input/decoder.c                  |  8 ++-
+ src/input/input.c                    | 19 ++++++-
+ src/input/input_internal.h           |  1 +
+ 10 files changed, 119 insertions(+), 53 deletions(-)
+
+diff --git a/include/vlc_input.h b/include/vlc_input.h
+index 0687836..38d56ed 100644
+--- a/include/vlc_input.h
++++ b/include/vlc_input.h
+@@ -487,6 +487,8 @@ enum input_query_e
+     /* External clock managments */
+     INPUT_GET_PCR_SYSTEM,   /* arg1=vlc_tick_t *, arg2=vlc_tick_t *       res=can fail */
+     INPUT_MODIFY_PCR_SYSTEM,/* arg1=int absolute, arg2=vlc_tick_t   res=can fail */
++
++    INPUT_SET_POSITION_PRECISE, /* arg1=double, overrides input-fast-seek */
+ };
+ 
+ /** @}*/
+diff --git a/modules/access/dvdnav.c b/modules/access/dvdnav.c
+index b51b287..332a7b1 100644
+--- a/modules/access/dvdnav.c
++++ b/modules/access/dvdnav.c
+@@ -146,6 +146,7 @@ struct demux_sys_t
+ 
+     /* */
+     bool        b_reset_pcr;
++    vlc_tick_t  seek_target;
+     bool        b_readahead;
+ 
+     struct
+@@ -685,43 +686,64 @@ static int Control( demux_t *p_demux, int i_query, va_list args )
+ 
+     switch( i_query )
+     {
+-        case DEMUX_SET_POSITION:
+         case DEMUX_GET_POSITION:
+-        case DEMUX_GET_LENGTH:
+         {
++            if( p_sys->i_pgc_length > 0 && dvdnav_is_domain_vts( p_sys->dvdnav ) == 1 )
++            {
++                const vlc_tick_t time = dvdnav_get_current_time( p_sys->dvdnav ) * 100 / 9;
++                *va_arg( args, double* ) = VLC_CLIP( (double) time / p_sys->i_pgc_length,
++                                                    0.0, 1.0 );
++                return VLC_SUCCESS;
++            }
++
+             uint32_t pos, len;
+             if( dvdnav_get_position( p_sys->dvdnav, &pos, &len ) !=
+                   DVDNAV_STATUS_OK || len == 0 )
+-            {
+                 return VLC_EGENERIC;
+-            }
+ 
+-            switch( i_query )
+-            {
+-            case DEMUX_GET_POSITION:
+-                *va_arg( args, double* ) = (double)pos / (double)len;
+-                return VLC_SUCCESS;
+-
+-            case DEMUX_SET_POSITION:
+-                pos = va_arg( args, double ) * len;
+-                if( dvdnav_sector_search( p_sys->dvdnav, pos, SEEK_SET ) ==
+-                      DVDNAV_STATUS_OK )
+-                {
+-                    return VLC_SUCCESS;
+-                }
+-                break;
++            *va_arg( args, double* ) = (double)pos / len;
++            return VLC_SUCCESS;
++        }
+ 
+-            case DEMUX_GET_LENGTH:
+-                if( p_sys->i_pgc_length > 0 )
++        case DEMUX_SET_POSITION:
++        {
++            p_sys->seek_target = 0;
++            const double fraction = va_arg( args, double );
++            const bool precise = va_arg( args, int );
++            if( p_sys->i_pgc_length > 0 && dvdnav_is_domain_vts( p_sys->dvdnav ) == 1 )
++            {
++                const vlc_tick_t time = (vlc_tick_t) (fraction * p_sys->i_pgc_length);
++                const vlc_tick_t start = precise ? __MAX( 0, time - CLOCK_FREQ ) : time;
++                /* The time-map search cannot interpolate at the first VOBU. */
++                const dvdnav_status_t result = start == 0
++                    ? dvdnav_sector_search( p_sys->dvdnav, 0, SEEK_SET )
++                    : dvdnav_jump_to_sector_by_time( p_sys->dvdnav, start * 9 / 100,
++                                                      SEEK_SET );
++                if( result == DVDNAV_STATUS_OK )
+                 {
+-                    *va_arg( args, int64_t * ) = (int64_t)p_sys->i_pgc_length;
++                    if( precise )
++                        p_sys->seek_target = time;
+                     return VLC_SUCCESS;
+                 }
+-                break;
+             }
+-            return VLC_EGENERIC;
++
++            uint32_t pos, len;
++            if( dvdnav_get_position( p_sys->dvdnav, &pos, &len ) !=
++                  DVDNAV_STATUS_OK || len == 0 )
++                return VLC_EGENERIC;
++            return dvdnav_sector_search( p_sys->dvdnav, fraction * len,
++                                         SEEK_SET ) == DVDNAV_STATUS_OK
++                 ? VLC_SUCCESS : VLC_EGENERIC;
+         }
+ 
++        case DEMUX_GET_LENGTH:
++            if( p_sys->i_pgc_length > 0 )
++            {
++                *va_arg( args, vlc_tick_t* ) = p_sys->i_pgc_length;
++                return VLC_SUCCESS;
++            }
++            break;
++
+         case DEMUX_GET_TIME:
+             if( p_sys->i_pgc_length > 0 )
+             {
+@@ -733,6 +755,7 @@ static int Control( demux_t *p_demux, int i_query, va_list args )
+ 
+         case DEMUX_SET_TIME:
+         {
++            p_sys->seek_target = 0;
+             vlc_tick_t i_time = va_arg( args, vlc_tick_t );
+             if( dvdnav_jump_to_sector_by_time( p_sys->dvdnav,
+                                                i_time * 9 / 100,
+@@ -1159,6 +1182,7 @@ static int Demux( demux_t *p_demux )
+ 
+         dvdnav_vts_change_event_t *event = (dvdnav_vts_change_event_t*)packet;
+         msg_Dbg( p_demux, "DVDNAV_VTS_CHANGE" );
++        p_sys->seek_target = 0;
+         p_sys->b_default_angle_pending = p_sys->i_default_angle > 1;
+         msg_Dbg( p_demux, "     - vtsN=%d", event->new_vtsN );
+         msg_Dbg( p_demux, "     - domain=%d", event->new_domain );
+@@ -1283,6 +1307,17 @@ static int Demux( demux_t *p_demux )
+                              p_pci->hli.hl_gi.btn_ns > 0 &&
+                              p_pci->hli.hl_gi.btn_ns <= ARRAY_SIZE( p_pci->hli.btnit );
+         const bool b_title = dvdnav_is_domain_vts( p_sys->dvdnav ) == 1;
++        if( p_sys->seek_target > 0 )
++        {
++            const vlc_tick_t time = dvdnav_get_current_time( p_sys->dvdnav ) * 100 / 9;
++            if( b_title && time < p_sys->seek_target )
++            {
++                const vlc_tick_t start_pts = FROM_SCALE_NZ( p_pci->pci_gi.vobu_s_ptm );
++                es_out_Control( p_demux->out, ES_OUT_SET_NEXT_DISPLAY_TIME,
++                                start_pts + p_sys->seek_target - time );
++            }
++            p_sys->seek_target = 0;
++        }
+         SetInteractiveVideo( p_demux, b_has_buttons || !b_title );
+         if( b_has_buttons || b_title )
+             p_sys->b_retry_root_menu = false;
+diff --git a/modules/gui/qt/input_manager.cpp b/modules/gui/qt/input_manager.cpp
+index ee63a6c..f2e1ef9 100644
+--- a/modules/gui/qt/input_manager.cpp
++++ b/modules/gui/qt/input_manager.cpp
+@@ -817,10 +817,12 @@ void InputManager::UpdateProgramEvent()
+ }
+ 
+ /* User update of the slider */
+-void InputManager::sliderUpdate( float new_pos )
++void InputManager::sliderUpdate( float new_pos, bool precise )
+ {
+     if( hasInput() )
+-        var_SetFloat( p_input, "position", new_pos );
++        input_Control( p_input, precise || var_GetInteger( p_input, "state" ) == PAUSE_S
++                              ? INPUT_SET_POSITION_PRECISE : INPUT_SET_POSITION,
++                       static_cast<double>( new_pos ) );
+     emit seekRequested( new_pos );
+ }
+ 
+diff --git a/modules/gui/qt/input_manager.hpp b/modules/gui/qt/input_manager.hpp
+index 2d53b14..a42f130 100644
+--- a/modules/gui/qt/input_manager.hpp
++++ b/modules/gui/qt/input_manager.hpp
+@@ -191,7 +191,7 @@ private:
+ 
+ public slots:
+     void inputChangedHandler(); ///< Our controlled input changed
+-    void sliderUpdate( float ); ///< User dragged the slider. We get new pos
++    void sliderUpdate( float, bool precise = false ); ///< Seek to the slider position
+     /* SpeedRate Rate Management */
+     void reverse();
+     void slower();
+diff --git a/modules/gui/qt/util/input_slider.cpp b/modules/gui/qt/util/input_slider.cpp
+index cdf3fe4..8bdbae7 100644
+--- a/modules/gui/qt/util/input_slider.cpp
++++ b/modules/gui/qt/util/input_slider.cpp
+@@ -71,7 +71,7 @@ SeekSlider::SeekSlider( intf_thread_t *p_intf, Qt::Orientation q, QWidget *_pare
+             compact( compact ), animLoading( NULL )
+ {
+     isSliding = false;
+-    isJumping = false;
++    inputLength = 0;
+     f_buffering = 0.0;
+     mHandleOpacity = 1.0;
+     mLoading = 0.0;
+@@ -110,9 +110,11 @@ SeekSlider::SeekSlider( intf_thread_t *p_intf, Qt::Orientation q, QWidget *_pare
+     shadowLight = shadowBase.lighter( 180 );
+     shadowLight.setAlpha( 50 );
+ 
+-    /* Timer used to fire intermediate updatePos() when sliding */
++    /* Preview once the pointer settles rather than restarting the decoder
++     * throughout a continuous drag. */
+     seekLimitTimer = new QTimer( this );
+     seekLimitTimer->setSingleShot( true );
++    seekLimitTimer->setInterval( 150 );
+ 
+     /* Tooltip bubble */
+     mTimeTooltip = new TimeTooltip( NULL );
+@@ -235,6 +237,7 @@ void SeekSlider::setPosition( float pos, int64_t time, int length )
+         setEnabled( false );
+         mTimeTooltip->hide();
+         isSliding = false;
++        seekLimitTimer->stop();
+         setValue( 0 );
+         return;
+     }
+@@ -257,15 +260,14 @@ void SeekSlider::setPosition( float pos, int64_t time, int length )
+ 
+ void SeekSlider::startSeekTimer()
+ {
+-    /* Only fire one update, when sliding, every 150ms */
+-    if( isSliding && !seekLimitTimer->isActive() )
+-        seekLimitTimer->start( 150 );
++    if( isSliding )
++        seekLimitTimer->start();
+ }
+ 
+ void SeekSlider::updatePos()
+ {
+-    float f_pos = value() / static_cast<float>( maximum() );
+-    emit sliderDragged( f_pos ); /* Send new position to VLC's core */
++    if( isSliding && isEnabled() )
++        emit sliderDragged( value() / static_cast<float>( maximum() ) );
+ }
+ 
+ void SeekSlider::updateBuffering( float f_buffering_ )
+@@ -283,6 +285,8 @@ void SeekSlider::updateBuffering( float f_buffering_ )
+ 
+ void SeekSlider::inputUpdated( bool b_has_input )
+ {
++    isSliding = false;
++    seekLimitTimer->stop();
+     if ( b_has_input == false ) {
+         animLoading->stop();
+         startAnimLoadingTimer->stop();
+@@ -295,17 +299,12 @@ void SeekSlider::inputUpdated( bool b_has_input )
+ 
+ void SeekSlider::processReleasedButton()
+ {
+-    if ( !isSliding && !isJumping ) return;
+-    isSliding = false;
+-    bool b_seekPending = seekLimitTimer->isActive();
+-    seekLimitTimer->stop(); /* We're not sliding anymore: only last seek on release */
+-    if ( isJumping )
+-    {
+-        isJumping = false;
++    if( !isSliding )
+         return;
+-    }
+-    if( b_seekPending && isEnabled() )
+-        updatePos();
++    isSliding = false;
++    seekLimitTimer->stop();
++    if( isEnabled() )
++        emit sliderDragged( value() / static_cast<float>( maximum() ), true );
+ }
+ 
+ void SeekSlider::mouseReleaseEvent( QMouseEvent *event )
+@@ -316,6 +315,8 @@ void SeekSlider::mouseReleaseEvent( QMouseEvent *event )
+         return;
+     }
+     event->accept();
++    if( isSliding && isEnabled() )
++        setValue( getValueFromXPos( event->x() ) );
+     processReleasedButton();
+ }
+ 
+@@ -330,7 +331,6 @@ void SeekSlider::mousePressEvent( QMouseEvent* event )
+         return;
+     }
+ 
+-    isJumping = false;
+     /* handle chapter clicks */
+     int i_width = size().width();
+     if ( chapters && inputLength && i_width)
+@@ -361,7 +361,6 @@ void SeekSlider::mousePressEvent( QMouseEvent* event )
+                 {
+                     chapters->jumpTo( i_selected );
+                     event->accept();
+-                    isJumping = true;
+                     return;
+                 }
+             }
+@@ -387,8 +386,12 @@ void SeekSlider::mouseMoveEvent( QMouseEvent *event )
+ 
+     if( isSliding )
+     {
+-        setValue( getValueFromXPos( event->x() ) );
+-        emit sliderMoved( value() );
++        const int nextValue = getValueFromXPos( event->x() );
++        if( nextValue != value() )
++        {
++            setValue( nextValue );
++            emit sliderMoved( value() );
++        }
+     }
+ 
+     /* Tooltip */
+diff --git a/modules/gui/qt/util/input_slider.hpp b/modules/gui/qt/util/input_slider.hpp
+index 6e4d791..6026a02 100644
+--- a/modules/gui/qt/util/input_slider.hpp
++++ b/modules/gui/qt/util/input_slider.hpp
+@@ -92,7 +92,6 @@ protected:
+ private:
+     intf_thread_t *p_intf;
+     bool isSliding;        /* Whether we are currently sliding by user action */
+-    bool isJumping;              /* if we requested a jump to another chapter */
+     int inputLength;                           /* InputLength that can change */
+     char psz_length[MSTRTIME_MAX_SIZE];               /* Used for the ToolTip */
+     QTimer *seekLimitTimer;
+@@ -138,7 +137,7 @@ private slots:
+     void startAnimLoading();
+ 
+ signals:
+-    void sliderDragged( float );
++    void sliderDragged( float, bool precise = false );
+ 
+ };
+ 
+diff --git a/src/input/control.c b/src/input/control.c
+index 0b37545..3e67267 100644
+--- a/src/input/control.c
++++ b/src/input/control.c
+@@ -88,6 +88,11 @@ int input_vaControl( input_thread_t *p_input, int i_query, va_list args )
+             f = va_arg( args, double );
+             return var_SetFloat( p_input, "position", f );
+ 
++        case INPUT_SET_POSITION_PRECISE:
++            val.f_float = va_arg( args, double );
++            input_ControlPush( p_input, INPUT_CONTROL_SET_POSITION_PRECISE, &val );
++            return VLC_SUCCESS;
++
+         case INPUT_GET_LENGTH:
+             pi_64 = va_arg( args, int64_t * );
+             *pi_64 = var_GetInteger( p_input, "length" );
+diff --git a/src/input/decoder.c b/src/input/decoder.c
+index 5d00070..483e95a 100644
+--- a/src/input/decoder.c
++++ b/src/input/decoder.c
+@@ -785,7 +785,8 @@ static int DecoderTimedWait( decoder_t *p_dec, vlc_tick_t deadline )
+     return ret;
+ }
+ 
+-static inline void DecoderUpdatePreroll( int64_t *pi_preroll, const block_t *p )
++static inline void DecoderUpdatePreroll( int64_t *pi_preroll, const block_t *p,
++                                        bool video )
+ {
+     if( p->i_flags & BLOCK_FLAG_PREROLL )
+         *pi_preroll = INT64_MAX;
+@@ -793,6 +794,8 @@ static inline void DecoderUpdatePreroll( int64_t *pi_preroll, const block_t *p )
+     else if( (p->i_flags & BLOCK_FLAG_DISCONTINUITY) &&
+              (p->i_buffer == 0 || (p->i_flags & BLOCK_FLAG_CORRUPTED)) )
+         *pi_preroll = INT64_MAX;
++    else if( video && p->i_pts > VLC_TICK_INVALID )
++        *pi_preroll = __MIN( *pi_preroll, p->i_pts );
+     else if( p->i_dts > VLC_TICK_INVALID )
+         *pi_preroll = __MIN( *pi_preroll, p->i_dts );
+     else if( p->i_pts > VLC_TICK_INVALID )
+@@ -1563,7 +1566,8 @@ static void DecoderProcess( decoder_t *p_dec, block_t *p_block )
+             goto error;
+ 
+         vlc_mutex_lock( &p_owner->lock );
+-        DecoderUpdatePreroll( &p_owner->i_preroll_end, p_block );
++        DecoderUpdatePreroll( &p_owner->i_preroll_end, p_block,
++                              p_dec->fmt_in.i_cat == VIDEO_ES );
+         vlc_mutex_unlock( &p_owner->lock );
+         if( unlikely( p_block->i_flags & BLOCK_FLAG_CORE_PRIVATE_RELOADED ) )
+         {
+diff --git a/src/input/input.c b/src/input/input.c
+index e384b8a..e533a37 100644
+--- a/src/input/input.c
++++ b/src/input/input.c
+@@ -1723,10 +1723,14 @@ static int ControlGetReducedIndexLocked( input_thread_t *p_input )
+     {
+         const int i_ct = input_priv(p_input)->control[i].i_type;
+ 
++        /* A queued drag preview must not run before a newer release seek. */
++        if( (i_lt == INPUT_CONTROL_SET_POSITION || i_lt == INPUT_CONTROL_SET_POSITION_PRECISE) &&
++            (i_ct == INPUT_CONTROL_SET_POSITION || i_ct == INPUT_CONTROL_SET_POSITION_PRECISE) )
++            continue;
++
+         if( i_lt == i_ct &&
+             ( i_ct == INPUT_CONTROL_SET_STATE ||
+               i_ct == INPUT_CONTROL_SET_RATE ||
+-              i_ct == INPUT_CONTROL_SET_POSITION ||
+               i_ct == INPUT_CONTROL_SET_TIME ||
+               i_ct == INPUT_CONTROL_SET_PROGRAM ||
+               i_ct == INPUT_CONTROL_SET_TITLE ||
+@@ -1806,6 +1810,7 @@ static bool ControlIsSeekRequest( int i_type )
+     switch( i_type )
+     {
+     case INPUT_CONTROL_SET_POSITION:
++    case INPUT_CONTROL_SET_POSITION_PRECISE:
+     case INPUT_CONTROL_SET_TIME:
+     case INPUT_CONTROL_SET_TITLE:
+     case INPUT_CONTROL_SET_TITLE_NEXT:
+@@ -2163,6 +2168,7 @@ static bool Control( input_thread_t *p_input,
+     switch( i_type )
+     {
+         case INPUT_CONTROL_SET_POSITION:
++        case INPUT_CONTROL_SET_POSITION_PRECISE:
+         {
+             if( input_priv(p_input)->b_recording )
+             {
+@@ -2176,9 +2182,11 @@ static bool Control( input_thread_t *p_input,
+             else if( f_pos > 1.f )
+                 f_pos = 1.f;
+             /* Reset the decoders states and clock sync (before calling the demuxer */
++            const bool precise = i_type == INPUT_CONTROL_SET_POSITION_PRECISE ||
++                                 !input_priv(p_input)->b_fast_seek;
+             es_out_SetTime( input_priv(p_input)->p_es_out, -1 );
+             if( demux_Control( input_priv(p_input)->master->p_demux, DEMUX_SET_POSITION,
+-                               (double) f_pos, !input_priv(p_input)->b_fast_seek ) )
++                               (double) f_pos, precise ) )
+             {
+                 msg_Err( p_input, "INPUT_CONTROL_SET_POSITION "
+                          "%2.1f%% failed", (double)(f_pos * 100.f) );
+@@ -2190,6 +2198,13 @@ static bool Control( input_thread_t *p_input,
+                 input_priv(p_input)->master->b_eof = false;
+                 var_SetBool( p_input, "playback-completed", false );
+ 
++                if( i_type == INPUT_CONTROL_SET_POSITION_PRECISE )
++                {
++                    const vlc_tick_t length = var_GetInteger( p_input, "length" );
++                    if( length > 0 )
++                        input_SendEventPosition( p_input, f_pos, (double) f_pos * length );
++                }
++
+                 b_force_update = true;
+             }
+             break;
+diff --git a/src/input/input_internal.h b/src/input/input_internal.h
+index aae40e4..06b7ed0 100644
+--- a/src/input/input_internal.h
++++ b/src/input/input_internal.h
+@@ -204,6 +204,7 @@ enum input_control_e
+     INPUT_CONTROL_SET_RATE,
+ 
+     INPUT_CONTROL_SET_POSITION,
++    INPUT_CONTROL_SET_POSITION_PRECISE,
+ 
+     INPUT_CONTROL_SET_TIME,
+ 

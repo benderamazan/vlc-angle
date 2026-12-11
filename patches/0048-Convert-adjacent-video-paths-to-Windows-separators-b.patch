@@ -1,0 +1,23 @@
+From 35eb24a4749791d26ba2f0433fc04dfadd5ba4a7 Mon Sep 17 00:00:00 2001
+From: Codex <codex@openai.com>
+Date: Fri, 11 Dec 2026 20:00:26 +0100
+Subject: [PATCH] Convert adjacent video paths to Windows separators before
+ opening
+
+---
+ modules/gui/qt/main_interface.cpp | 2 +-
+ 1 file changed, 1 insertion(+), 1 deletion(-)
+
+diff --git a/modules/gui/qt/main_interface.cpp b/modules/gui/qt/main_interface.cpp
+index 56b98be..5b68142 100644
+--- a/modules/gui/qt/main_interface.cpp
++++ b/modules/gui/qt/main_interface.cpp
+@@ -1873,7 +1873,7 @@ void MainInterface::playAdjacentFolderFile( const QUrl &source, int direction )
+     const int target = files.indexOf( current ) + direction;
+     if( target < 0 || target >= files.size() )
+         return;
+-    const QString targetMrl = toURI( files.at( target ).absoluteFilePath() );
++    const QString targetMrl = toURI( toNativeSeparators( files.at( target ).absoluteFilePath() ) );
+     if( targetMrl.isEmpty() )
+         return;
+ 

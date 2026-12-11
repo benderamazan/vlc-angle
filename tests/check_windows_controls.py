@@ -122,12 +122,15 @@ def verify(exe, folder, order, expected, test_escape):
             def matches(items):
                 if not log.exists():
                     return None
+                has_picture = False
                 for line in reversed(log.read_text(encoding="utf-8", errors="replace").splitlines()):
-                    if "Creating an input for " in line:
-                        if stem not in line:
+                    if "Received first picture" in line:
+                        has_picture = True
+                    if "Creating an input for '" in line:
+                        if not has_picture or stem not in line:
                             return None
                         return max((entry for entry in items if "Qt" in entry[1]
-                                    and "VLC" in entry[2]), key=lambda entry: entry[3], default=None)
+                                    and stem in entry[2]), key=lambda entry: entry[3], default=None)
                 return None
 
             return wait_for(f"player never opened {stem}", matches)
@@ -166,7 +169,8 @@ def verify(exe, folder, order, expected, test_escape):
             if log.exists():
                 lines = log.read_text(encoding="utf-8", errors="replace").splitlines()
                 input_lines = [line for line in lines if any(word in line for word in (
-                    "Creating an input", "control type", "hotkey", "looking for a playlist item"))]
+                    "Creating an input", "control type", "hotkey", "VoutDisplayEvent 'key'",
+                    "looking for a playlist item"))]
                 print("\n".join(input_lines[-40:] + lines[-35:]))
             raise
         finally:
@@ -182,7 +186,7 @@ def main():
     with tempfile.TemporaryDirectory(prefix="vlc-win-controls-") as directory:
         folder = Path(directory)
         clip = gzip.decompress(args.fixture_gzip.read_bytes())
-        for name, seconds in (("01-first", 200), ("02-middle", 100), ("03-last", 300)):
+        for name, seconds in (("01-first č", 200), ("02-middle", 100), ("03-last", 300)):
             sample = folder / (name + ".MP4")
             sample.write_bytes(clip)
             os.utime(sample, (1700000000 + seconds, 1700000000 + seconds))

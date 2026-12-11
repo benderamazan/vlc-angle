@@ -1,0 +1,364 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Codex <codex@openai.com>
+Date: Fri, 11 Dec 2026 21:21:49 +0100
+Subject: [PATCH 52/52] Open adjacent local videos without playlist throttling
+
+---
+ modules/gui/qt/main_interface.cpp | 173 ++++++++++++++++++++++--------
+ modules/gui/qt/main_interface.hpp |  11 +-
+ src/libvlc-module.c               |   2 +-
+ src/playlist/thread.c             |  10 +-
+ 4 files changed, 146 insertions(+), 50 deletions(-)
+
+diff --git a/modules/gui/qt/main_interface.cpp b/modules/gui/qt/main_interface.cpp
+index 5b68142..f02e987 100644
+--- a/modules/gui/qt/main_interface.cpp
++++ b/modules/gui/qt/main_interface.cpp
+@@ -52,6 +52,7 @@
+ #include <QCollator>
+ #include <QComboBox>
+ #include <QFileInfo>
++#include <QSet>
+ #include <QKeyEvent>
+ #include <QLineEdit>
+ #include <QLocale>
+@@ -110,6 +111,25 @@ static const QStringList &folderVideoPatterns()
+     return patterns;
+ }
+ 
++static bool isFolderVideo( const QUrl &url )
++{
++    static const QSet<QString> extensions = [] {
++        QSet<QString> result;
++        for( const QString &pattern : folderVideoPatterns() )
++            result.insert( pattern.mid( 2 ) );
++        return result;
++    }();
++    return url.isLocalFile() && extensions.contains( QFileInfo( url.fileName() ).suffix().toLower() );
++}
++
++static QUrl inputUrl( input_thread_t *input )
++{
++    char *uri = input_item_GetURI( input_GetItem( input ) );
++    const QUrl url = QUrl::fromEncoded( QByteArray( uri ) );
++    free( uri );
++    return url;
++}
++
+ int MainInterface::filterPlaybackArrow( vlc_object_t *, const char *, vlc_value_t,
+                                         vlc_value_t value, void *opaque )
+ {
+@@ -122,32 +142,24 @@ int MainInterface::filterPlaybackArrow( vlc_object_t *, const char *, vlc_value_
+ bool MainInterface::routePlaybackArrow( unsigned key, bool activate )
+ {
+     input_thread_t *input = pl_CurrentInput( p_intf );
+-    if( !input )
+-        return false;
+-
+     const bool left = key == KEY_LEFT;
+-    bool handled = false;
+-    if( var_GetBool( input, "dvd-interactive" ) )
++    if( input && var_GetBool( input, "dvd-interactive" ) )
+     {
+         if( activate )
+             input_Control( input, left ? INPUT_NAV_LEFT : INPUT_NAV_RIGHT );
+-        handled = true;
+-    }
+-    else if( var_Type( input, "dvd-angle-next" ) == 0 &&
+-             var_InheritInteger( p_intf, "qt-fullscreen-folder-order" ) != FOLDER_NAVIGATION_DISABLED )
+-    {
+-        char *uri = input_item_GetURI( input_GetItem( input ) );
+-        const QUrl url = QUrl::fromEncoded( QByteArray( uri ) );
+-        free( uri );
+-        if( url.isLocalFile() && QDir::match( folderVideoPatterns(), url.fileName() ) )
+-        {
+-            if( activate )
+-                QMetaObject::invokeMethod( this, "playAdjacentFolderFile", Qt::QueuedConnection,
+-                                           Q_ARG( QUrl, url ), Q_ARG( int, left ? -1 : 1 ) );
+-            handled = true;
+-        }
++        vlc_object_release( input );
++        return true;
+     }
+-    vlc_object_release( input );
++
++    const bool handled =
++        var_InheritInteger( p_intf, "qt-fullscreen-folder-order" ) != FOLDER_NAVIGATION_DISABLED &&
++        ( input ? var_Type( input, "dvd-angle-next" ) == 0 && isFolderVideo( inputUrl( input ) )
++                : mdate() < folderSwitchDeadline.load() );
++    if( input )
++        vlc_object_release( input );
++    if( handled && activate )
++        QMetaObject::invokeMethod( this, "playAdjacentFolderFile", Qt::QueuedConnection,
++                                   Q_ARG( int, left ? -1 : 1 ) );
+     return handled;
+ }
+ 
+@@ -156,6 +168,12 @@ const QEvent::Type MainInterface::ToolbarsNeedRebuild =
+ 
+ MainInterface::MainInterface( intf_thread_t *_p_intf ) : QVLCMW( _p_intf )
+ {
++    connect( &folderWatcher, &QFileSystemWatcher::directoryChanged, this,
++             [this]( const QString &path ) {
++        if( folderPath == path )
++            folderPath.clear();
++    } );
++
+     /* Variables initialisation */
+     bgWidget             = NULL;
+     videoWidget          = NULL;
+@@ -521,6 +539,8 @@ void MainInterface::onInputChanged( bool hasInput )
+ {
+     if( hasInput == false )
+         return;
++    folderSwitchDeadline.store( 0 );
++    folderSwitchTarget.clear();
+     int autoRaise = var_InheritInteger( p_intf, "qt-auto-raise" );
+     if ( autoRaise == MainInterface::RAISE_NEVER )
+         return;
+@@ -1830,7 +1850,40 @@ void MainInterface::wheelEvent( QWheelEvent *e )
+     e->accept();
+ }
+ 
+-void MainInterface::playAdjacentFolderFile( const QUrl &source, int direction )
++static void sortFolderFilesByName( QStringList &files )
++{
++    const QLocale locale;
++    /* Qt's C collation ignores numeric ordering. */
++    QCollator names( locale.language() == QLocale::C ? QLocale( QLocale::English ) : locale );
++    names.setCaseSensitivity( Qt::CaseInsensitive );
++    names.setNumericMode( true );
++    std::sort( files.begin(), files.end(), [&names]( const QString &a, const QString &b ) {
++        const int cmp = names.compare( a, b );
++        return cmp != 0 ? cmp < 0 : a < b;
++    } );
++}
++
++static int adjacentFolderFileByDate( const QDir &folder, const QStringList &files,
++                                     const QFileInfo &current, int index, int direction )
++{
++    using DateRank = QPair<qint64, int>;
++    const DateRank start( current.lastModified().toMSecsSinceEpoch(), index );
++    DateRank best = start;
++    for( int i = 0; i < files.size(); ++i )
++    {
++        if( i == index )
++            continue;
++        // A file's modification time can change without a directory notification.
++        const DateRank candidate( QFileInfo( folder, files.at( i ) ).lastModified().toMSecsSinceEpoch(), i );
++        const bool closer = direction > 0 ? start < candidate && ( best == start || candidate < best )
++                                          : candidate < start && ( best == start || best < candidate );
++        if( closer )
++            best = candidate;
++    }
++    return best == start ? -1 : best.second;
++}
++
++void MainInterface::playAdjacentFolderFile( int direction )
+ {
+     if( QApplication::activeModalWidget() || QApplication::activePopupWidget() )
+         return;
+@@ -1840,49 +1893,73 @@ void MainInterface::playAdjacentFolderFile( const QUrl &source, int direction )
+         return;
+ 
+     input_thread_t *input = THEMIM->getInput();
+-    if( !input || var_Type( input, "dvd-angle-next" ) != 0 )
++    if( input && var_Type( input, "dvd-angle-next" ) != 0 )
+         return;
+ 
+-    char *uri = input_item_GetURI( input_GetItem( input ) );
+-    const QUrl currentUrl = QUrl::fromEncoded( QByteArray( uri ) );
+-    free( uri );
+-    if( currentUrl != source )
++    const QUrl currentUrl = mdate() < folderSwitchDeadline.load() ? folderSwitchTarget
++                            : input ? inputUrl( input ) : QUrl();
++    if( !isFolderVideo( currentUrl ) )
+         return;
+ 
+     const QFileInfo current( currentUrl.toLocalFile() );
+     if( !current.isFile() )
+         return;
+ 
+-    QFileInfoList files = current.dir().entryInfoList( folderVideoPatterns(),
+-                                         QDir::Files | QDir::Readable, QDir::NoSort );
+-    if( !files.contains( current ) )
+-        files.append( current );
++    const QDir folder = current.absoluteDir();
++    if( folderPath != folder.path() )
++    {
++        const QStringList watched = folderWatcher.directories();
++        if( watched.contains( folder.path() ) )
++            folderPath = folder.path();
++        else
++        {
++            if( !watched.isEmpty() )
++                folderWatcher.removePaths( watched );
++            folderPath = folderWatcher.addPath( folder.path() ) ? folder.path() : QString();
++        }
+ 
+-    const QLocale locale;
+-    /* Qt's C collation ignores numeric ordering. */
+-    QCollator names( locale.language() == QLocale::C ? QLocale( QLocale::English ) : locale );
+-    names.setCaseSensitivity( Qt::CaseInsensitive );
+-    names.setNumericMode( true );
+-    std::sort( files.begin(), files.end(), [&names, order]( const QFileInfo &a, const QFileInfo &b ) {
+-        if( order == FOLDER_BY_DATE && a.lastModified() != b.lastModified() )
+-            return a.lastModified() < b.lastModified();
+-        const int cmp = names.compare( a.fileName(), b.fileName() );
+-        return cmp != 0 ? cmp < 0 : a.fileName() < b.fileName();
+-    } );
++        folderFiles = folder.entryList( folderVideoPatterns(), QDir::Files | QDir::Readable, QDir::NoSort );
++        sortFolderFilesByName( folderFiles );
++    }
+ 
+-    const int target = files.indexOf( current ) + direction;
++    QStringList files = folderFiles;
++    const QString name = current.fileName();
++    int index = files.indexOf( name );
++    if( index < 0 )
++    {
++        // A file can have been opened by a path with different casing on Windows.
++        for( int i = 0; i < files.size(); ++i )
++            if( QString::compare( files.at( i ), name, Qt::CaseInsensitive ) == 0 &&
++                QFileInfo( folder, files.at( i ) ) == current )
++            {
++                index = i;
++                break;
++            }
++    }
++    if( index < 0 )
++    {
++        files.append( name );
++        sortFolderFilesByName( files );
++        index = files.indexOf( name );
++    }
++
++    const int target = order == FOLDER_BY_DATE ? adjacentFolderFileByDate( folder, files, current, index, direction )
++                                               : index + direction;
+     if( target < 0 || target >= files.size() )
+         return;
+-    const QString targetMrl = toURI( toNativeSeparators( files.at( target ).absoluteFilePath() ) );
++    const QString targetMrl = toURI( toNativeSeparators( folder.absoluteFilePath( files.at( target ) ) ) );
+     if( targetMrl.isEmpty() )
+         return;
+ 
+-    vout_thread_t *vout = input_GetVout( input );
++    vout_thread_t *vout = input ? input_GetVout( input ) : nullptr;
+     const bool fullscreen = vout && var_GetBool( vout, "fullscreen" );
+     if( vout )
+         vlc_object_release( vout );
+     if( fullscreen || b_videoFullScreen )
+         var_SetBool( THEPL, "fullscreen", true );
++
++    folderSwitchTarget = QUrl::fromEncoded( targetMrl.toUtf8() );
++    folderSwitchDeadline.store( mdate() + VLC_TICK_FROM_SEC( 5 ) );
+     {
+         const QByteArray targetUri = targetMrl.toUtf8();
+         vlc_playlist_locker lock( THEPL );
+@@ -1902,7 +1979,11 @@ void MainInterface::playAdjacentFolderFile( const QUrl &source, int direction )
+             }
+         }
+     }
+-    Open::openMRL( p_intf, targetMrl );
++    if( playlist_Add( THEPL, qtu( targetMrl ), true ) != VLC_SUCCESS )
++    {
++        folderSwitchDeadline.store( 0 );
++        folderSwitchTarget.clear();
++    }
+ }
+ 
+ void MainInterface::closeEvent( QCloseEvent *e )
+diff --git a/modules/gui/qt/main_interface.hpp b/modules/gui/qt/main_interface.hpp
+index eeecbd8..01203d2 100644
+--- a/modules/gui/qt/main_interface.hpp
++++ b/modules/gui/qt/main_interface.hpp
+@@ -31,6 +31,8 @@
+ 
+ #include <QSystemTrayIcon>
+ #include <QStackedWidget>
++#include <QFileSystemWatcher>
++#include <QUrl>
+ #include <atomic>
+ 
+ #ifdef _WIN32
+@@ -54,7 +56,6 @@ class QMenu;
+ class QSize;
+ class QScreen;
+ class QTimer;
+-class QUrl;
+ class StandardPLPanel;
+ struct vout_window_t;
+ 
+@@ -208,6 +209,12 @@ protected:
+     int i_kc_offset;
+     std::atomic_bool fullscreenWindow { false };
+ 
++    QFileSystemWatcher folderWatcher;
++    QString folderPath;
++    QStringList folderFiles;
++    QUrl folderSwitchTarget;
++    std::atomic<vlc_tick_t> folderSwitchDeadline { 0 };
++
+     static int filterPlaybackArrow( vlc_object_t *, const char *,
+                                     vlc_value_t, vlc_value_t, void * );
+     bool routePlaybackArrow( unsigned key, bool activate );
+@@ -249,7 +256,7 @@ protected slots:
+     void showCryptedLabel( bool );
+ 
+     void handleKeyPress( QKeyEvent * );
+-    void playAdjacentFolderFile( const QUrl &source, int direction );
++    void playAdjacentFolderFile( int direction );
+ 
+     void resizeStack( int w, int h )
+     {
+diff --git a/src/libvlc-module.c b/src/libvlc-module.c
+index e93c90c..3a7bcbf 100644
+--- a/src/libvlc-module.c
++++ b/src/libvlc-module.c
+@@ -1871,7 +1871,7 @@ vlc_module_begin ()
+ 
+     set_section( N_( "Advanced" ), NULL )
+ 
+-    add_integer( "file-caching", CLOCK_FREQ / 1000,
++    add_integer( "file-caching", DEFAULT_PTS_DELAY / 1000,
+                  CACHING_TEXT, CACHING_LONGTEXT, true )
+         change_integer_range( 0, 60000 )
+         change_safe()
+diff --git a/src/playlist/thread.c b/src/playlist/thread.c
+index 04c1960..0ac65bd 100644
+--- a/src/playlist/thread.c
++++ b/src/playlist/thread.c
+@@ -282,6 +282,8 @@ static playlist_item_t *NextItem( playlist_t *p_playlist )
+     /* Start the real work */
+     if( requested )
+     {
++        p_sys->last_eos = 0;
++        p_sys->eos_burst_count = 0;
+         p_new = p_sys->request.p_item;
+ 
+         if( p_new == NULL && p_sys->request.p_node == NULL )
+@@ -499,6 +501,13 @@ static void *Thread ( void *data )
+         while( !p_sys->killed && Next( p_playlist ) )
+         {
+             LoopInput( p_playlist );
++            played = true;
++
++            /* A stop or explicit file change is unrelated to a burst of short
++             * items ending on their own. Give the request to Next immediately. */
++            if( p_sys->request.b_request || p_sys->killed )
++                continue;
++
+             if (p_sys->last_eos)
+             {
+ #define MAX_EOS_BURST 4
+@@ -523,7 +532,6 @@ static void *Thread ( void *data )
+             }
+ 
+             p_sys->last_eos = mdate();
+-            played = true;
+         }
+ 
+         /* Playlist stopping */
+-- 
+2.56.1
+

@@ -1,0 +1,277 @@
+From 98d7039a48fef9ee1e3da62751a3173ee3cdd174 Mon Sep 17 00:00:00 2001
+From: Claude <claude@local>
+Date: Fri, 11 Dec 2026 09:22:07 +0100
+Subject: [PATCH] dvdnav: switch DVD camera angle with a hotkey (A)
+
+- new hotkey action key-angle-next (default A); aspect ratio moves to Alt+A
+- dvdnav: cycle through the angles of a multi-angle title with
+  dvdnav_angle_change(), on-screen 'Angle n/m'
+- dvdnav: the 'DVD angle' preference (dvdnav-angle) is now applied
+---
+ include/vlc_actions.h     |   2 +
+ modules/access/dvdnav.c   | 106 ++++++++++++++++++++++++++++++++++++++
+ modules/control/hotkeys.c |   6 +++
+ src/libvlc-module.c       |  10 +++-
+ src/misc/actions.c        |   1 +
+ 5 files changed, 123 insertions(+), 2 deletions(-)
+
+diff --git a/include/vlc_actions.h b/include/vlc_actions.h
+index 404c166..9fa7221 100644
+--- a/include/vlc_actions.h
++++ b/include/vlc_actions.h
+@@ -244,6 +244,8 @@ typedef enum vlc_action_id {
+     /* Combo Actions */
+     ACTIONID_COMBO_VOL_FOV_UP,
+     ACTIONID_COMBO_VOL_FOV_DOWN,
++    /* DVD multi-angle */
++    ACTIONID_DVD_ANGLE_NEXT,
+ 
+ } vlc_action_id_t;
+ 
+diff --git a/modules/access/dvdnav.c b/modules/access/dvdnav.c
+index 7bb4738..8dee82e 100644
+--- a/modules/access/dvdnav.c
++++ b/modules/access/dvdnav.c
+@@ -51,6 +51,8 @@
+ #include <vlc_charset.h>
+ #include <vlc_fs.h>
+ #include <vlc_vout.h>
++#include <vlc_vout_osd.h>
++#include <vlc_atomic.h>
+ #include <vlc_dialog.h>
+ #include <vlc_iso_lang.h>
+ 
+@@ -173,6 +175,12 @@ struct demux_sys_t
+     vlc_tick_t  i_pgc_length;
+     int         i_vobu_index;
+     int         i_vobu_flush;
++
++    /* multi-angle: pending "next angle" requests from the hotkey thread,
++     * applied in the demux thread */
++    atomic_uint angle_req;
++    int         i_default_angle;
++    bool        b_default_angle_pending;
+ };
+ 
+ static int Control( demux_t *, int, va_list );
+@@ -197,6 +205,10 @@ static int EventMouse( vlc_object_t *, char const *,
+                        vlc_value_t, vlc_value_t, void * );
+ static int EventIntf( vlc_object_t *, char const *,
+                       vlc_value_t, vlc_value_t, void * );
++static int EventAngle( vlc_object_t *, char const *,
++                       vlc_value_t, vlc_value_t, void * );
++static void AngleNext( demux_t *, unsigned );
++static void AngleApplyDefault( demux_t * );
+ 
+ #if DVDNAV_VERSION >= 60100
+ static void DvdNavLog( void *foo, dvdnav_logger_level_t i, const char *p, va_list z)
+@@ -305,6 +317,14 @@ static int CommonOpen( vlc_object_t *p_this,
+ 
+     i_angle = var_CreateGetInteger( p_demux, "dvdnav-angle" );
+     if( i_angle <= 0 ) i_angle = 1;
++    p_sys->i_default_angle = i_angle;
++    p_sys->b_default_angle_pending = i_angle > 1;
++    atomic_init( &p_sys->angle_req, 0 );
++
++    /* "next angle" hotkey (key-angle-next) is forwarded here by the
++     * hotkeys module through this input variable */
++    var_Create( p_demux->p_input, "dvd-angle-next", VLC_VAR_VOID );
++    var_AddCallback( p_demux->p_input, "dvd-angle-next", EventAngle, p_demux );
+ 
+     /* FIXME hack hack hack hack FIXME */
+     /* Get p_input and create variable */
+@@ -520,6 +540,10 @@ static void Close( vlc_object_t *p_this )
+     demux_t     *p_demux = (demux_t*)p_this;
+     demux_sys_t *p_sys = p_demux->p_sys;
+ 
++    /* Stop angle hotkey handler */
++    var_DelCallback( p_demux->p_input, "dvd-angle-next", EventAngle, p_demux );
++    var_Destroy( p_demux->p_input, "dvd-angle-next" );
++
+     /* Stop vout event handler */
+     var_DelCallback( p_demux->p_input, "intf-event", EventIntf, p_demux );
+     if( p_sys->p_vout != NULL )
+@@ -841,6 +865,10 @@ static int Demux( demux_t *p_demux )
+     int i_len;
+     dvdnav_status_t status;
+ 
++    unsigned i_angle_req = atomic_exchange( &p_sys->angle_req, 0 );
++    if( i_angle_req > 0 )
++        AngleNext( p_demux, i_angle_req );
++
+     if( p_sys->b_readahead )
+         status = dvdnav_get_next_cache_block( p_sys->dvdnav, &packet, &i_event,
+                                               &i_len );
+@@ -977,6 +1005,7 @@ static int Demux( demux_t *p_demux )
+ 
+         dvdnav_vts_change_event_t *event = (dvdnav_vts_change_event_t*)packet;
+         msg_Dbg( p_demux, "DVDNAV_VTS_CHANGE" );
++        p_sys->b_default_angle_pending = p_sys->i_default_angle > 1;
+         msg_Dbg( p_demux, "     - vtsN=%d", event->new_vtsN );
+         msg_Dbg( p_demux, "     - domain=%d", event->new_domain );
+ 
+@@ -1047,6 +1076,9 @@ static int Demux( demux_t *p_demux )
+         msg_Dbg( p_demux, "     - cell_start=%"PRId64, event->cell_start );
+         msg_Dbg( p_demux, "     - pg_start=%"PRId64, event->pg_start );
+ 
++        if( p_sys->b_default_angle_pending )
++            AngleApplyDefault( p_demux );
++
+         /* Store the length in time of the current PGC */
+         p_sys->i_pgc_length = event->pgc_length / 90 * 1000;
+         p_sys->i_vobu_index = 0;
+@@ -1671,6 +1703,80 @@ static int EventIntf( vlc_object_t *p_input, char const *psz_var,
+     return VLC_SUCCESS;
+ }
+ 
++/*****************************************************************************
++ * Multi-angle support
++ *****************************************************************************/
++static int EventAngle( vlc_object_t *p_input, char const *psz_var,
++                       vlc_value_t oldval, vlc_value_t val, void *p_data )
++{
++    demux_t *p_demux = p_data;
++    demux_sys_t *p_sys = p_demux->p_sys;
++
++    /* Called from the hotkey thread: only queue the request, libdvdnav is
++     * driven from the demux thread (see Demux()) */
++    atomic_fetch_add( &p_sys->angle_req, 1 );
++
++    (void) p_input; (void) psz_var; (void) oldval; (void) val;
++    return VLC_SUCCESS;
++}
++
++static void AngleOSD( demux_t *p_demux, int i_angle, int i_count )
++{
++    vout_thread_t *p_vout = input_GetVout( p_demux->p_input );
++    if( p_vout == NULL )
++        return;
++    if( i_count > 1 )
++        vout_OSDMessage( p_vout, VOUT_SPU_CHANNEL_OSD, _("Angle %d/%d"),
++                         i_angle, i_count );
++    else
++        vout_OSDMessage( p_vout, VOUT_SPU_CHANNEL_OSD, "%s",
++                         _("No camera angles") );
++    vlc_object_release( p_vout );
++}
++
++static void AngleNext( demux_t *p_demux, unsigned i_steps )
++{
++    demux_sys_t *p_sys = p_demux->p_sys;
++    int32_t i_current = 0, i_count = 0;
++
++    if( dvdnav_get_angle_info( p_sys->dvdnav, &i_current, &i_count )
++            != DVDNAV_STATUS_OK || i_count <= 1 )
++    {
++        AngleOSD( p_demux, 0, 0 );
++        return;
++    }
++    if( i_current < 1 || i_current > i_count )
++        i_current = 1;
++
++    int32_t i_new = ( i_current - 1 + (int32_t)( i_steps % (unsigned)i_count ) )
++                    % i_count + 1;
++
++    if( dvdnav_angle_change( p_sys->dvdnav, i_new ) != DVDNAV_STATUS_OK )
++    {
++        msg_Warn( p_demux, "cannot change angle to %d (%s)", i_new,
++                  dvdnav_err_to_string( p_sys->dvdnav ) );
++        return;
++    }
++    msg_Dbg( p_demux, "angle %d -> %d (of %d)", i_current, i_new, i_count );
++    AngleOSD( p_demux, i_new, i_count );
++}
++
++/* Make the "DVD angle" preference (dvdnav-angle) actually work: it used to be
++ * read but never applied */
++static void AngleApplyDefault( demux_t *p_demux )
++{
++    demux_sys_t *p_sys = p_demux->p_sys;
++    int32_t i_current = 0, i_count = 0;
++
++    if( dvdnav_get_angle_info( p_sys->dvdnav, &i_current, &i_count )
++            != DVDNAV_STATUS_OK || i_count <= 1 )
++        return; /* not (yet) in a multi-angle title */
++
++    p_sys->b_default_angle_pending = false;
++    if( p_sys->i_default_angle <= i_count && p_sys->i_default_angle != i_current )
++        dvdnav_angle_change( p_sys->dvdnav, p_sys->i_default_angle );
++}
++
+ /*****************************************************************************
+  * ProbeDVD: very weak probing that avoids going too often into a dvdnav_open()
+  *****************************************************************************/
+diff --git a/modules/control/hotkeys.c b/modules/control/hotkeys.c
+index 4f40182..9531599 100644
+--- a/modules/control/hotkeys.c
++++ b/modules/control/hotkeys.c
+@@ -971,6 +971,12 @@ static int PutAction( intf_thread_t *p_intf, input_thread_t *p_input,
+             if( p_input )
+                 var_SetInteger( p_input, "title  0", 2 );
+             break;
++        case ACTIONID_DVD_ANGLE_NEXT:
++            if( p_input && var_Type( p_input, "dvd-angle-next" ) != 0 )
++                var_TriggerCallback( p_input, "dvd-angle-next" );
++            else
++                DisplayMessage( p_vout, _("No camera angles") );
++            break;
+         case ACTIONID_NAV_ACTIVATE:
+             if( p_input )
+                 input_Control( p_input, INPUT_NAV_ACTIVATE, NULL );
+diff --git a/src/libvlc-module.c b/src/libvlc-module.c
+index 5634252..775da59 100644
+--- a/src/libvlc-module.c
++++ b/src/libvlc-module.c
+@@ -1302,6 +1302,8 @@ static const char *const mouse_wheel_texts[] = {
+ #define NAV_RIGHT_KEY_LONGTEXT N_("Select the key to move the selector right in DVD menus / Move viewpoint to right (yaw).")
+ #define NAV_ACTIVATE_KEY_TEXT N_("Activate")
+ #define NAV_ACTIVATE_KEY_LONGTEXT N_("Select the key to activate selected item in DVD menus.")
++#define ANGLE_NEXT_TEXT N_("Next DVD angle")
++#define ANGLE_NEXT_LONGTEXT N_("Switch to the next camera angle of a multi-angle DVD.")
+ #define DISC_MENU_TEXT N_("Go to the DVD menu")
+ #define DISC_MENU_LONGTEXT N_("Select the key to take you to the DVD menu")
+ #define TITLE_PREV_TEXT N_("Select previous DVD title")
+@@ -2270,7 +2272,8 @@ vlc_module_begin ()
+ #   define KEY_SUBTITLE_REVTRACK  "Alt+s"
+ #   define KEY_PROGRAM_SID_NEXT   "x"
+ #   define KEY_PROGRAM_SID_PREV   "Shift+x"
+-#   define KEY_ASPECT_RATIO       "a"
++#   define KEY_ASPECT_RATIO       "Alt+a"
++#   define KEY_DVD_ANGLE_NEXT     "a"
+ #   define KEY_CROP               "c"
+ #   define KEY_TOGGLE_AUTOSCALE   "o"
+ #   define KEY_SCALE_UP           "Alt+o"
+@@ -2413,7 +2416,8 @@ vlc_module_begin ()
+ #   define KEY_SUBTITLE_REVTRACK  "Alt+v"
+ #   define KEY_PROGRAM_SID_NEXT   "x"
+ #   define KEY_PROGRAM_SID_PREV   "Shift+x"
+-#   define KEY_ASPECT_RATIO       "a"
++#   define KEY_ASPECT_RATIO       "Alt+a"
++#   define KEY_DVD_ANGLE_NEXT     "a"
+ #   define KEY_CROP               "c"
+ #   define KEY_TOGGLE_AUTOSCALE   "o"
+ #   define KEY_SCALE_UP           "Alt+o"
+@@ -2541,6 +2545,8 @@ vlc_module_begin ()
+     add_key( "key-nav-right", KEY_NAV_RIGHT, NAV_RIGHT_KEY_TEXT,
+              NAV_RIGHT_KEY_LONGTEXT, true )
+ 
++    add_key( "key-angle-next", KEY_DVD_ANGLE_NEXT, ANGLE_NEXT_TEXT,
++             ANGLE_NEXT_LONGTEXT, false )
+     add_key( "key-disc-menu", KEY_DISC_MENU, DISC_MENU_TEXT,
+              DISC_MENU_LONGTEXT, true )
+     add_key( "key-title-prev", KEY_TITLE_PREV, TITLE_PREV_TEXT,
+diff --git a/src/misc/actions.c b/src/misc/actions.c
+index 278fadf..73624b8 100644
+--- a/src/misc/actions.c
++++ b/src/misc/actions.c
+@@ -264,6 +264,7 @@ static const struct name2action
+ } s_names2actions[] =
+ {
+     /* *MUST* be sorted (ASCII order) */
++    { "angle-next", ACTIONID_DVD_ANGLE_NEXT, },
+     { "aspect-ratio", ACTIONID_ASPECT_RATIO, },
+     { "audio-track", ACTIONID_AUDIO_TRACK, },
+     { "audiodelay-down", ACTIONID_AUDIODELAY_DOWN, },
+-- 
+2.43.0
+

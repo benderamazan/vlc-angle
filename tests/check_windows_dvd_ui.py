@@ -134,7 +134,7 @@ def verify(exe, disc, output, viewport, disc_mode):
             "--file-logging", f"--logfile={log}", "--verbose=2"]
     if output == "direct3d11":
         args.append("--d3d11-upscale-mode=processor")
-    args.append(str(disc) if disc_mode == "iso" else disc.as_uri().replace('file:', 'dvdsimple:', 1) + '#2')
+    args.append(disc.as_uri().replace('file:', 'dvdsimple:', 1) + '#2' if disc_mode == "simple" else str(disc))
     with subprocess.Popen(args, cwd=exe.parent) as player:
         try:
             remote = remote_connect(port)
@@ -263,7 +263,7 @@ def main():
     parser.add_argument("fixture", type=Path)
     parser.add_argument("--output", default="direct3d11")
     parser.add_argument("--keys-only", action="store_true")
-    parser.add_argument("--disc-mode", choices=("iso", "simple"), default="iso")
+    parser.add_argument("--disc-mode", choices=("iso", "simple", "bov"), default="iso")
     args = parser.parse_args()
     with tempfile.TemporaryDirectory(prefix="vlc-dvd-ui-") as temporary:
         disc = Path(temporary) / "Numbered DVD frames.iso"

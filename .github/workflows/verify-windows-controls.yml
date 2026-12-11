@@ -1,4 +1,4 @@
-name: Verify packaged Windows DVD interaction
+name: Verify new Windows VLC controls
 on:
   push:
     branches: [codex/windows-controls-validation]
@@ -10,9 +10,18 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        output: [direct3d11, wingdi]
+        include:
+          - output: direct3d11
+            disc: bov
+            fixture: numbered-bov.iso.gz
+          - output: wingdi
+            disc: iso
+            fixture: numbered-dvd-frames.iso.gz
+          - output: direct3d9
+            disc: simple
+            fixture: numbered-dvd-frames.iso.gz
     runs-on: windows-latest
-    timeout-minutes: 5
+    timeout-minutes: 6
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
@@ -22,18 +31,16 @@ jobs:
         with:
           name: windows
           path: package
-          run-id: 48853614272
+          run-id: 48868146080
           github-token: ${{ github.token }}
       - run: python -m pip install Pillow
-      - name: Check DVD commands in the Windows VLC window
+      - name: Check DVD gestures and exact frame steps
         shell: pwsh
         run: |
           $archive = Get-ChildItem -Path package -Filter '*.zip' | Select-Object -First 1
           Expand-Archive -LiteralPath $archive.FullName -DestinationPath player
           $exe = Get-ChildItem -Path player -Filter 'vlc.exe' -Recurse | Select-Object -First 1
-          $options = @('--output', '${{ matrix.output }}')
-          $options += '--keys-only'
-          python tests/check_windows_dvd_ui.py $exe.FullName tests/numbered-dvd-frames.iso.gz @options
+          python tests/check_windows_dvd_ui.py $exe.FullName 'tests/${{ matrix.fixture }}' --output '${{ matrix.output }}' --disc-mode '${{ matrix.disc }}'
   files:
     runs-on: windows-latest
     timeout-minutes: 6
@@ -46,16 +53,16 @@ jobs:
         with:
           name: windows
           path: package
-          run-id: 48853614272
+          run-id: 48868146080
           github-token: ${{ github.token }}
       - run: python -m pip install Pillow
-      - name: Measure opening a new video and probe timeline scrubbing
+      - name: Verify fast file switching and seekbar responsiveness
         shell: pwsh
         run: |
           $archive = Get-ChildItem -Path package -Filter '*.zip' | Select-Object -First 1
           Expand-Archive -LiteralPath $archive.FullName -DestinationPath player
           $exe = Get-ChildItem -Path player -Filter 'vlc.exe' -Recurse | Select-Object -First 1
-          python tests/check_windows_responsiveness.py $exe.FullName tests --check folder
+          python tests/check_windows_responsiveness.py $exe.FullName tests --check folder --strict
           $folderResult = $LASTEXITCODE
-          python tests/check_windows_responsiveness.py $exe.FullName tests --check seekbar
+          python tests/check_windows_responsiveness.py $exe.FullName tests --check seekbar --strict
           if ($folderResult -ne 0 -or $LASTEXITCODE -ne 0) { exit 1 }

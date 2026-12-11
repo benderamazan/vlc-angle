@@ -1,0 +1,141 @@
+name: VLC sa uglovima
+
+on:
+  push:
+    branches: [main]
+    paths: ['patches/**', '.github/workflows/**']
+  workflow_dispatch:
+    inputs:
+      vlc_version:
+        description: 'VLC verzija (git tag)'
+        default: '3.0.24'
+
+permissions:
+  contents: write
+
+env:
+  VLC_TAG: ${{ github.event.inputs.vlc_version || '3.0.24' }}
+
+jobs:
+  mac:
+    name: Mac (Apple Silicon)
+    runs-on: macos-15
+    timeout-minutes: 345
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: VLC izvorni kod + izmena za uglove
+        run: |
+          git clone --filter=blob:none --branch "$VLC_TAG" https://github.com/videolan/vlc.git vlc
+          cd vlc
+          git -c user.name=ci -c user.email=ci@localhost am ../patches/*.patch
+
+      - name: Gotove biblioteke od VideoLAN-a (ako postoje)
+        id: contribs
+        working-directory: vlc
+        run: |
+          SHA=$(git rev-list -1 HEAD -- extras/tools contrib extras/ci extras/package/macosx)
+          URL="https://artifacts.videolan.org/vlc-3.0/macos-arm64/vlc-contrib-aarch64-apple-darwin19-${SHA}.tar.zst"
+          echo "contrib SHA: $SHA"
+          if curl -sfIL "$URL" > /dev/null; then echo "url=$URL" >> "$GITHUB_OUTPUT"; echo "gotove: $URL";
+          else echo "url=" >> "$GITHUB_OUTPUT"; echo "nema gotovih, gradim sve (sporije)"; fi
+
+      - name: Build
+        working-directory: vlc
+        env:
+          VLC_FORCE_KERNELVERSION: 19
+          VLC_PREBUILT_CONTRIBS_URL: ${{ steps.contribs.outputs.url }}
+        run: |
+          FLAGS=""
+          if [ -z "$VLC_PREBUILT_CONTRIBS_URL" ]; then FLAGS="-c"; fi
+          mkdir -p build && cd build
+          ../extras/package/macosx/build.sh $FLAGS -a aarch64
+
+      - name: Pakovanje
+        working-directory: vlc/build
+        run: |
+          test -d VLC.app
+          if [ -x bin/vlc-cache-gen ]; then bin/vlc-cache-gen VLC.app/Contents/MacOS/plugins || true; fi
+          find VLC.app -type f \( -name "*.dylib" -o -name "*.so" \) -exec codesign --force --sign - {} \;
+          codesign --force --deep --sign - VLC.app
+          mv VLC.app "VLC Angle.app"
+          ditto -c -k --sequesterRsrc --keepParent "VLC Angle.app" "VLC-Angle-${VLC_TAG}-mac-apple-silicon.zip"
+          ls -la *.zip
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: mac
+          path: vlc/build/*.zip
+          retention-days: 30
+
+  windows:
+    name: Windows (64-bit)
+    runs-on: ubuntu-latest
+    timeout-minutes: 345
+    container:
+      image: registry.videolan.org/vlc-debian-win64-3.0:20260820114402
+      options: --user root
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: VLC izvorni kod + izmena za uglove
+        run: |
+          git config --global --add safe.directory '*'
+          git clone --filter=blob:none --branch "$VLC_TAG" https://github.com/videolan/vlc.git vlc
+          cd vlc
+          git -c user.name=ci -c user.email=ci@localhost am ../patches/*.patch
+
+      - name: Gotove biblioteke od VideoLAN-a (ako postoje)
+        id: contribs
+        working-directory: vlc
+        run: |
+          SHA=$(git rev-list -1 HEAD -- extras/tools contrib extras/ci extras/package/win32)
+          URL="https://artifacts.videolan.org/vlc-3.0/win64/vlc-contrib-x86_64-w64-mingw32-${SHA}.tar.zst"
+          echo "contrib SHA: $SHA"
+          if curl -sfIL "$URL" > /dev/null; then echo "url=$URL" >> "$GITHUB_OUTPUT"; echo "gotove: $URL";
+          else echo "url=" >> "$GITHUB_OUTPUT"; echo "nema gotovih, gradim sve (sporije)"; fi
+
+      - name: Build
+        working-directory: vlc
+        env:
+          VLC_PREBUILT_CONTRIBS_URL: ${{ steps.contribs.outputs.url }}
+        run: |
+          FLAGS="-r"
+          if [ -n "$VLC_PREBUILT_CONTRIBS_URL" ]; then FLAGS="$FLAGS -p"; fi
+          extras/package/win32/build.sh -a x86_64 $FLAGS
+
+      - name: Pakovanje
+        working-directory: vlc/win64
+        run: |
+          make package-win32-zip
+          for f in vlc-*-win64.zip; do mv "$f" "VLC-Angle-${VLC_TAG}-windows-64bit.zip"; done
+          ls -la *.zip
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: windows
+          path: vlc/win64/*.zip
+          retention-days: 30
+
+  release:
+    needs: [mac, windows]
+    if: always()
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/download-artifact@v4
+        continue-on-error: true
+        with:
+          path: dist
+          merge-multiple: true
+      - run: ls -la dist || true
+      - uses: softprops/action-gh-release@v2
+        if: hashFiles('dist/*.zip') != ''
+        with:
+          tag_name: vlc-${{ env.VLC_TAG }}-angle-${{ github.run_number }}
+          name: VLC ${{ env.VLC_TAG }} sa uglovima (build ${{ github.run_number }})
+          body: |
+            VLC ${{ env.VLC_TAG }} sa promenom ugla kamere na DVD-u.
+            Taster **U** = sledeći ugao (na ekranu piše "Angle 2/3").
+            Ostali tasteri su isti kao u običnom VLC-u.
+            mac-apple-silicon = Mac sa M čipom, windows-64bit = Windows.
+          files: dist/*.zip

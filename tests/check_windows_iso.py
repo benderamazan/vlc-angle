@@ -1,0 +1,160 @@
+import argparse
+import ctypes as c
+import gzip
+import os
+import shutil
+import tempfile
+import time
+from collections import deque
+from contextlib import nullcontext
+from pathlib import Path
+
+
+WIDTH, HEIGHT = 720, 576
+PITCH = WIDTH * 4
+P = c.c_void_p
+I = c.c_int
+U = c.c_uint
+Lock = c.CFUNCTYPE(P, P, c.POINTER(P))
+Display = c.CFUNCTYPE(None, P, P)
+Log = c.CFUNCTYPE(None, P, I, P, c.c_char_p, P)
+MOUNT_LOG = b"opened DVD from Windows ISO mount at "
+
+
+def bind(library, name, result, *arguments):
+    function = getattr(library, f"libvlc_{name}")
+    function.restype = result
+    function.argtypes = arguments
+    return function
+
+
+def button_colors(frame, top, bottom):
+    white = yellow = 0
+    for y in range(top, bottom, 2):
+        for x in range(64, 498, 2):
+            offset = y * PITCH + 4 * x
+            blue, green, red = frame[offset:offset + 3]
+            white += min(red, green, blue) > 160
+            yellow += red > 140 and green > 115 and blue < 110
+    return white, yellow
+
+
+def verify(library, image, require_mount=True):
+    vlc = c.CDLL(str(library))
+    new = bind(vlc, "new", P, I, c.POINTER(c.c_char_p))
+    release = bind(vlc, "release", None, P)
+    log_set = bind(vlc, "log_set", None, P, Log, P)
+    new_path = bind(vlc, "media_new_path", P, P, c.c_char_p)
+    media_release = bind(vlc, "media_release", None, P)
+    new_player = bind(vlc, "media_player_new_from_media", P, P)
+    player_release = bind(vlc, "media_player_release", None, P)
+    set_callbacks = bind(vlc, "video_set_callbacks", None, P, Lock, P, Display, P)
+    set_format = bind(vlc, "video_set_format", None, P, c.c_char_p, U, U, U)
+    current_title = bind(vlc, "media_player_get_title", I, P)
+    play = bind(vlc, "media_player_play", I, P)
+    stop = bind(vlc, "media_player_stop", None, P)
+    navigate = bind(vlc, "media_player_navigate", None, P, U)
+
+    options = (b"--ignore-config", b"--no-plugins-cache", b"--no-audio",
+               b"--no-video-title-show", b"--disc-caching=100", b"--verbose=2")
+    argv = (c.c_char_p * len(options))(*options)
+    instance = new(len(options), argv)
+    if not instance:
+        raise RuntimeError("could not initialize LibVLC")
+
+    media = player = None
+    pixels = c.create_string_buffer(PITCH * HEIGHT)
+    frame = None
+    mounted = False
+    logs = deque(maxlen=12)
+
+    @Log
+    def report(_opaque, level, _context, message, _args):
+        nonlocal mounted
+        if MOUNT_LOG in message:
+            mounted = True
+        if level >= 3 or b"Windows ISO mount" in message:
+            logs.append(message.decode(errors="replace"))
+
+    @Lock
+    def lock(_opaque, planes):
+        planes[0] = c.addressof(pixels)
+        return None
+
+    @Display
+    def display(_opaque, _picture):
+        nonlocal frame
+        frame = pixels.raw
+
+    def wait_for(label, predicate):
+        deadline = time.monotonic() + 12
+        while time.monotonic() < deadline:
+            snapshot = frame
+            if snapshot is not None and predicate(snapshot):
+                return
+            time.sleep(0.04)
+        raise RuntimeError(f"{label} never rendered. Last VLC logs: {list(logs)}")
+
+    def first_highlighted(snapshot):
+        _, first_yellow = button_colors(snapshot, 120, 253)
+        second_white, second_yellow = button_colors(snapshot, 264, 390)
+        return first_yellow > 40 and second_white > 40 and second_yellow <= 40
+
+    def second_highlighted(snapshot):
+        first_white, first_yellow = button_colors(snapshot, 120, 253)
+        _, second_yellow = button_colors(snapshot, 264, 390)
+        return second_yellow > 40 and first_white > 40 and first_yellow <= 40
+
+    def green_title(snapshot):
+        offset = 425 * PITCH + 4 * 600
+        blue, green, red = snapshot[offset:offset + 3]
+        return current_title(player) > 0 and green > 80 and green > 2 * max(blue, red)
+
+    try:
+        log_set(instance, report, None)
+        media = new_path(instance, os.fsencode(image))
+        if not media:
+            raise RuntimeError("could not open ISO as a local file")
+        player = new_player(media)
+        if not player:
+            raise RuntimeError("could not create player")
+        set_callbacks(player, lock, None, display, None)
+        set_format(player, b"RV32", WIDTH, HEIGHT, PITCH)
+        if play(player) != 0:
+            raise RuntimeError("playback could not start")
+        wait_for("initial DVD menu", first_highlighted)
+        if require_mount and not mounted:
+            raise RuntimeError(f"missing Windows optical-mount log: {list(logs)}")
+        navigate(player, 2)  # libvlc_navigate_down
+        wait_for("second highlighted button", second_highlighted)
+        navigate(player, 0)  # libvlc_navigate_activate
+        wait_for("activated DVD title", green_title)
+        wait_for("returned DVD menu", lambda snapshot: current_title(player) == 0
+                 and first_highlighted(snapshot))
+    finally:
+        if player:
+            stop(player)
+            player_release(player)
+        if media:
+            media_release(media)
+        release(instance)
+
+
+def main():
+    parser = argparse.ArgumentParser()
+    parser.add_argument("vlc_directory", type=Path)
+    parser.add_argument("fixture_gzip", type=Path)
+    args = parser.parse_args()
+    vlc_directory = args.vlc_directory.resolve()
+    os.environ["VLC_PLUGIN_PATH"] = str(vlc_directory / "plugins")
+    dll_directory = os.add_dll_directory(str(vlc_directory)) if os.name == "nt" else nullcontext()
+    with dll_directory, tempfile.TemporaryDirectory(prefix="vlc-dvd-iso-") as scratch:
+        image = Path(scratch) / "Interactive DVD ISO only.iso"
+        with gzip.open(args.fixture_gzip, "rb") as source, image.open("wb") as target:
+            shutil.copyfileobj(source, target)
+        verify(vlc_directory / "libvlc.dll", image)
+    print("PASS: Windows optical mount, both button states, title activation, and menu return")
+
+
+if __name__ == "__main__":
+    main()

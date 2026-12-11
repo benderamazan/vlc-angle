@@ -6,7 +6,7 @@ on:
     paths: ['patches/**', '.github/workflows/**']
   pull_request:
     branches: [main]
-    paths: ['patches/**', '.github/workflows/**']
+    paths: ['patches/**', 'tests/**', '.github/workflows/**']
   workflow_dispatch:
     inputs:
       vlc_version:
@@ -119,6 +119,29 @@ jobs:
           name: windows
           path: vlc/win64/*.zip
           retention-days: 30
+
+  windows-dvd-test:
+    name: Windows DVD ISO test
+    if: github.event_name == 'pull_request'
+    needs: windows
+    runs-on: windows-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - uses: actions/download-artifact@v4
+        with:
+          name: windows
+          path: package
+      - name: Test DVD meni iz Windows paketa
+        shell: pwsh
+        run: |
+          $archive = Get-ChildItem -Path package -Filter '*.zip' | Select-Object -First 1
+          Expand-Archive -LiteralPath $archive.FullName -DestinationPath player
+          $library = Get-ChildItem -Path player -Filter 'libvlc.dll' -Recurse | Select-Object -First 1
+          python tests/check_windows_iso.py $library.DirectoryName tests/interactive-iso9660-only.iso.gz
 
   release:
     needs: [mac, windows]

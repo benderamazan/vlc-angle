@@ -1,0 +1,968 @@
+From d996ab271aeb89f68f63c22a0d6ba396e11c5d71 Mon Sep 17 00:00:00 2001
+From: Codex <codex@local>
+Date: Fri, 11 Dec 2026 13:10:08 +0100
+Subject: [PATCH] dvdnav: render complete menus and open Windows optical images
+
+---
+ modules/access/Makefile.am          |   2 +-
+ modules/access/dvdnav.c             | 161 ++++++++++++++-----
+ modules/access/dvdnav_iso.c         | 234 +++++++++++++++++++++++++++
+ modules/access/dvdnav_iso.h         |  13 ++
+ modules/control/win_msg.c           |   2 +-
+ src/video_output/vout_subpictures.c | 237 +++++++++++++++-------------
+ src/win32/specific.c                |   4 +-
+ 7 files changed, 500 insertions(+), 153 deletions(-)
+ create mode 100644 modules/access/dvdnav_iso.c
+ create mode 100644 modules/access/dvdnav_iso.h
+
+diff --git a/modules/access/Makefile.am b/modules/access/Makefile.am
+index fca3b68..90d201d 100644
+--- a/modules/access/Makefile.am
++++ b/modules/access/Makefile.am
+@@ -231,7 +231,7 @@ endif
+ EXTRA_LTLIBRARIES += libvcd_plugin.la
+ access_LTLIBRARIES += $(LTLIBvcd)
+ 
+-libdvdnav_plugin_la_SOURCES = access/disc_helper.h access/dvdnav.c demux/mpeg/ps.h demux/mpeg/pes.h
++libdvdnav_plugin_la_SOURCES = access/disc_helper.h access/dvdnav.c access/dvdnav_iso.c access/dvdnav_iso.h demux/mpeg/ps.h demux/mpeg/pes.h
+ libdvdnav_plugin_la_CFLAGS = $(AM_CFLAGS) $(DVDNAV_CFLAGS)
+ libdvdnav_plugin_la_LIBADD = $(DVDNAV_LIBS)
+ libdvdnav_plugin_la_LDFLAGS = $(AM_LDFLAGS) -rpath '$(accessdir)'
+diff --git a/modules/access/dvdnav.c b/modules/access/dvdnav.c
+index 5d0ff84..ef1141c 100644
+--- a/modules/access/dvdnav.c
++++ b/modules/access/dvdnav.c
+@@ -68,6 +68,9 @@ dvdnav_status_t dvdnav_jump_to_sector_by_time(dvdnav_t *, uint64_t, int32_t);
+ #include "../demux/mpeg/ps.h"
+ 
+ #include "disc_helper.h"
++#if defined( _WIN32 ) && !VLC_WINSTORE_APP
++# include "dvdnav_iso.h"
++#endif
+ 
+ #ifndef DVDREAD_VERSION_CODE /* defined de facto in 6.0 */
+ # define DVDREAD_VERSION_CODE(major, minor, micro) (((major) * 10000) + ((minor) * 100) +  ((micro) * 1))
+@@ -137,6 +140,9 @@ vlc_module_end ()
+ struct demux_sys_t
+ {
+     dvdnav_t    *dvdnav;
++#if defined( _WIN32 ) && !VLC_WINSTORE_APP
++    HANDLE mounted_iso;
++#endif
+ 
+     /* */
+     bool        b_reset_pcr;
+@@ -156,6 +162,13 @@ struct demux_sys_t
+ 
+     /* event */
+     vout_thread_t *p_vout;
++    struct
++    {
++        vlc_mutex_t lock;
++        bool pending;
++        bool click;
++        int x, y;
++    } mouse;
+ 
+     /* palette for menus */
+     uint32_t clut[16];
+@@ -211,6 +224,7 @@ static void StillTimer( void * );
+ 
+ static int EventMouse( vlc_object_t *, char const *,
+                        vlc_value_t, vlc_value_t, void * );
++static void UpdateMouse( demux_t * );
+ static int EventIntf( vlc_object_t *, char const *,
+                       vlc_value_t, vlc_value_t, void * );
+ static int EventAngle( vlc_object_t *, char const *,
+@@ -347,6 +361,7 @@ static int CommonOpen( vlc_object_t *p_this,
+     var_Create( p_demux->p_input, "highlight-forced-only", VLC_VAR_BOOL );
+ 
+     /* catch vout creation event */
++    vlc_mutex_init( &p_sys->mouse.lock );
+     var_AddCallback( p_demux->p_input, "intf-event", EventIntf, p_demux );
+ 
+     p_sys->still.b_enabled = false;
+@@ -357,6 +372,28 @@ static int CommonOpen( vlc_object_t *p_this,
+     return VLC_SUCCESS;
+ }
+ 
++static dvdnav_t *OpenDVDPath( demux_t *p_demux, const char *psz_file )
++{
++    dvdnav_t *p_dvdnav = NULL;
++    const char *psz_path = psz_file;
++#if DVDREAD_VERSION < DVDREAD_VERSION_CODE(6, 1, 2)
++    psz_path = ToLocale( psz_file );
++    if( unlikely(psz_path == NULL) )
++        return NULL;
++#endif
++#if DVDNAV_VERSION >= 60100
++    const dvdnav_logger_cb cbs = { .pf_log = DvdNavLog };
++    dvdnav_status_t status = dvdnav_open2( &p_dvdnav, p_demux, &cbs, psz_path );
++#else
++    (void) p_demux;
++    dvdnav_status_t status = dvdnav_open( &p_dvdnav, psz_path );
++#endif
++#if DVDREAD_VERSION < DVDREAD_VERSION_CODE(6, 1, 2)
++    LocaleFree( psz_path );
++#endif
++    return status == DVDNAV_STATUS_OK ? p_dvdnav : NULL;
++}
++
+ /*****************************************************************************
+  * AccessDemuxOpen:
+  *****************************************************************************/
+@@ -365,9 +402,11 @@ static int AccessDemuxOpen ( vlc_object_t *p_this )
+     demux_t *p_demux = (demux_t*)p_this;
+     dvdnav_t *p_dvdnav = NULL;
+     char *psz_file = NULL;
+-    const char *psz_path = NULL;
+     int i_ret = VLC_EGENERIC;
+     bool forced = false;
++#if defined( _WIN32 ) && !VLC_WINSTORE_APP
++    HANDLE mounted_iso = NULL;
++#endif
+ 
+     if( !strncmp(p_demux->psz_access, "dvd", 3) )
+         forced = true;
+@@ -398,43 +437,59 @@ static int AccessDemuxOpen ( vlc_object_t *p_this )
+     if( unlikely(psz_file == NULL) )
+         return VLC_EGENERIC;
+ 
+-    /* Try some simple probing to avoid going through dvdnav_open too often */
+-    if( !forced && ProbeDVD( psz_file ) != VLC_SUCCESS )
+-        goto bailout;
+-
+     if( forced && DiscProbeMacOSPermission( p_this, psz_file ) != VLC_SUCCESS )
+         goto bailout;
+ 
+-    /* Open dvdnav */
+-#if DVDREAD_VERSION < DVDREAD_VERSION_CODE(6, 1, 2)
+-    /* In libdvdread prior to 6.1.2, UTF8 is not supported for windows and
+-     * requires a prior conversion.
+-     * For non win32/os2 platforms, this is just a no-op */
+-    psz_path = ToLocale( psz_file );
+-#else
+-    psz_path = psz_file;
+-#endif
+-#if DVDNAV_VERSION >= 60100
+-    dvdnav_logger_cb cbs;
+-    cbs.pf_log = DvdNavLog;
+-    if( dvdnav_open2( &p_dvdnav, p_demux, &cbs, psz_path  ) != DVDNAV_STATUS_OK )
+-#else
+-    if( dvdnav_open( &p_dvdnav, psz_path  ) != DVDNAV_STATUS_OK )
++    const bool b_try_raw = forced || ProbeDVD( psz_file ) == VLC_SUCCESS;
++    if( b_try_raw )
++        p_dvdnav = OpenDVDPath( p_demux, psz_file );
++
++#if defined( _WIN32 ) && !VLC_WINSTORE_APP
++    if( !p_dvdnav )
++    {
++        const char *ext = strrchr( psz_file, '.' );
++        if( ext && !strcasecmp( ext, ".iso" ) )
++        {
++            char *psz_dvd_dir = NULL;
++            DWORD status = DvdNavIsoMount( psz_file, &mounted_iso, &psz_dvd_dir );
++            if( status == ERROR_SUCCESS )
++            {
++                p_dvdnav = OpenDVDPath( p_demux, psz_dvd_dir );
++                if( p_dvdnav )
++                    msg_Dbg( p_demux, "opened DVD from Windows ISO mount at %s", psz_dvd_dir );
++                free( psz_dvd_dir );
++            }
++            else
++                msg_Dbg( p_demux, "Windows ISO mount could not open DVD (%lu)",
++                         (unsigned long)status );
++        }
++    }
+ #endif
++
++    if( !p_dvdnav )
+     {
+-        msg_Warn( p_demux, "cannot open DVD (%s)", psz_file);
++        if( b_try_raw )
++            msg_Warn( p_demux, "cannot open DVD (%s)", psz_file );
+         goto bailout;
+     }
+ 
+     i_ret = CommonOpen( p_this, p_dvdnav, !!DVD_READ_CACHE );
+     if( i_ret != VLC_SUCCESS )
+         dvdnav_close( p_dvdnav );
++#if defined( _WIN32 ) && !VLC_WINSTORE_APP
++    else
++    {
++        demux_sys_t *p_sys = p_demux->p_sys;
++        p_sys->mounted_iso = mounted_iso;
++        mounted_iso = NULL;
++    }
++#endif
+ 
+ bailout:
+     free( psz_file );
+-#if DVDREAD_VERSION < DVDREAD_VERSION_CODE(6, 1, 2)
+-    if( psz_path )
+-        LocaleFree( psz_path );
++#if defined( _WIN32 ) && !VLC_WINSTORE_APP
++    if( mounted_iso )
++        CloseHandle( mounted_iso );
+ #endif
+     return i_ret;
+ }
+@@ -562,7 +617,9 @@ static void Close( vlc_object_t *p_this )
+         msg_Warn( p_sys->p_vout, "removing dangling mouse DVD callbacks" );
+         var_DelCallback( p_sys->p_vout, "mouse-moved", EventMouse, p_demux );
+         var_DelCallback( p_sys->p_vout, "mouse-clicked", EventMouse, p_demux );
++        vlc_object_release( p_sys->p_vout );
+     }
++    vlc_mutex_destroy( &p_sys->mouse.lock );
+ 
+     /* Stop still image handler */
+     if( p_sys->still.b_created )
+@@ -595,6 +652,10 @@ static void Close( vlc_object_t *p_this )
+     TAB_CLEAN( p_sys->i_title, p_sys->title );
+ 
+     dvdnav_close( p_sys->dvdnav );
++#if defined( _WIN32 ) && !VLC_WINSTORE_APP
++    if( p_sys->mounted_iso )
++        CloseHandle( p_sys->mounted_iso );
++#endif
+     free( p_sys );
+ }
+ 
+@@ -878,6 +939,7 @@ static int Demux( demux_t *p_demux )
+     int i_len;
+     dvdnav_status_t status;
+ 
++    UpdateMouse( p_demux );
+     unsigned i_angle_req = atomic_exchange( &p_sys->angle_req, 0 );
+     if( i_angle_req > 0 )
+         AngleNext( p_demux, i_angle_req );
+@@ -1140,7 +1202,8 @@ static int Demux( demux_t *p_demux )
+         if( unlikely(!p_pci) )
+             break;
+         bool b_has_buttons = (p_pci->hli.hl_gi.hli_ss & 3) != 0 &&
+-                             p_pci->hli.hl_gi.btn_ns > 0;
++                             p_pci->hli.hl_gi.btn_ns > 0 &&
++                             p_pci->hli.hl_gi.btn_ns <= ARRAY_SIZE( p_pci->hli.btnit );
+         bool b_had_buttons = atomic_exchange( &p_sys->button_packet_valid,
+                                               b_has_buttons );
+         if( p_sys->b_spu_change || b_has_buttons != b_had_buttons ||
+@@ -1718,25 +1781,49 @@ static int EventMouse( vlc_object_t *p_vout, char const *psz_var,
+     demux_t *p_demux = p_data;
+     demux_sys_t *p_sys = p_demux->p_sys;
+ 
+-    /* FIXME? PCI usage thread safe? */
+-    pci_t *pci = dvdnav_get_current_nav_pci( p_sys->dvdnav );
+-    int x = val.coords.x;
+-    int y = val.coords.y;
+-
+-    if( psz_var[6] == 'm' ) /* mouse-moved */
+-        dvdnav_mouse_select( p_sys->dvdnav, pci, x, y );
+-    else
++    const bool b_click = psz_var[6] == 'c';
++    if( atomic_load( &p_sys->button_packet_valid ) )
+     {
+-        assert( psz_var[6] == 'c' ); /* mouse-clicked */
+-
+-        ButtonUpdate( p_demux, true );
+-        dvdnav_mouse_activate( p_sys->dvdnav, pci, x, y );
++        vlc_mutex_lock( &p_sys->mouse.lock );
++        if( !p_sys->mouse.pending || !p_sys->mouse.click || b_click )
++        {
++            p_sys->mouse.pending = true;
++            p_sys->mouse.click = b_click;
++            p_sys->mouse.x = val.coords.x;
++            p_sys->mouse.y = val.coords.y;
++        }
++        vlc_mutex_unlock( &p_sys->mouse.lock );
+     }
+     (void)p_vout;
+     (void)oldval;
+     return VLC_SUCCESS;
+ }
+ 
++static void UpdateMouse( demux_t *p_demux )
++{
++    demux_sys_t *p_sys = p_demux->p_sys;
++
++    vlc_mutex_lock( &p_sys->mouse.lock );
++    const bool b_pending = p_sys->mouse.pending;
++    const bool b_click = p_sys->mouse.click;
++    const int x = p_sys->mouse.x;
++    const int y = p_sys->mouse.y;
++    p_sys->mouse.pending = false;
++    vlc_mutex_unlock( &p_sys->mouse.lock );
++
++    if( !b_pending || !atomic_load( &p_sys->button_packet_valid ) )
++        return;
++
++    /* libdvdnav reuses the PCI buffer as the demux reads new NAV packets. */
++    pci_t *pci = dvdnav_get_current_nav_pci( p_sys->dvdnav );
++    if( !pci || dvdnav_mouse_select( p_sys->dvdnav, pci, x, y ) != DVDNAV_STATUS_OK )
++        return;
++
++    ButtonUpdate( p_demux, b_click );
++    if( b_click )
++        dvdnav_button_activate( p_sys->dvdnav, pci );
++}
++
+ static int EventIntf( vlc_object_t *p_input, char const *psz_var,
+                       vlc_value_t oldval, vlc_value_t val, void *p_data )
+ {
+diff --git a/modules/access/dvdnav_iso.c b/modules/access/dvdnav_iso.c
+new file mode 100644
+index 0000000..0ce75db
+--- /dev/null
++++ b/modules/access/dvdnav_iso.c
+@@ -0,0 +1,234 @@
++/* Windows optical image support for the DVD navigation access module. */
++#ifdef _WIN32
++
++/* Resolve all VirtDisk APIs dynamically so older Windows targets can load VLC. */
++#if !defined(_WIN32_WINNT) || _WIN32_WINNT < 0x0601
++# undef _WIN32_WINNT
++# define _WIN32_WINNT 0x0601
++#endif
++#include "dvdnav_iso.h"
++#include <winioctl.h>
++#include <virtdisk.h>
++#include <stdbool.h>
++#include <stdlib.h>
++#include <string.h>
++#include <wchar.h>
++
++#define ARRAY_SIZE(a) (sizeof(a) / sizeof((a)[0]))
++
++static char *DvdNavIsoUtf8( const wchar_t *path )
++{
++    int length = WideCharToMultiByte( CP_UTF8, 0, path, -1, NULL, 0, NULL, NULL );
++    if( !length )
++        return NULL;
++    char *utf8 = malloc( (size_t)length );
++    if( utf8 && !WideCharToMultiByte( CP_UTF8, 0, path, -1, utf8, length, NULL, NULL ) )
++    {
++        free( utf8 );
++        return NULL;
++    }
++    return utf8;
++}
++
++static DWORD DvdNavIsoDeviceNumber( const wchar_t *path,
++                                    STORAGE_DEVICE_NUMBER *number )
++{
++    HANDLE device = CreateFileW( path, 0, FILE_SHARE_READ | FILE_SHARE_WRITE |
++                                           FILE_SHARE_DELETE, NULL,
++                                 OPEN_EXISTING, 0, NULL );
++    if( device == INVALID_HANDLE_VALUE )
++        return GetLastError();
++
++    DWORD size;
++    BOOL ready = DeviceIoControl( device, IOCTL_STORAGE_GET_DEVICE_NUMBER,
++                                  NULL, 0, number, sizeof( *number ), &size, NULL );
++    DWORD error = !ready ? GetLastError() :
++                  size == sizeof( *number ) ? ERROR_SUCCESS : ERROR_INVALID_DATA;
++    CloseHandle( device );
++    return error;
++}
++
++static bool DvdNavIsoHasVideoManager( const wchar_t *path )
++{
++    HANDLE file = CreateFileW( path, GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE |
++                                                      FILE_SHARE_DELETE, NULL,
++                               OPEN_EXISTING, 0, NULL );
++    if( file == INVALID_HANDLE_VALUE )
++        return false;
++
++    static const char signature[] = "DVDVIDEO-VMG";
++    char data[sizeof( signature ) - 1];
++    DWORD size;
++    bool valid = ReadFile( file, data, sizeof( data ), &size, NULL ) &&
++                 size == sizeof( data ) && !memcmp( data, signature, size );
++    CloseHandle( file );
++    return valid;
++}
++
++static DWORD DvdNavIsoFindDvdVolume( const wchar_t *device, char **directory )
++{
++    STORAGE_DEVICE_NUMBER optical;
++    DWORD error = DvdNavIsoDeviceNumber( device, &optical );
++    if( error != ERROR_SUCCESS )
++        return error;
++
++    DWORD drives = GetLogicalDrives();
++    for( unsigned i = 0; i < 26; ++i )
++    {
++        if( !(drives & (1u << i)) )
++            continue;
++
++        wchar_t letter = (wchar_t)(L'A' + i);
++        wchar_t root[] = { letter, L':', L'\\', 0 };
++        if( GetDriveTypeW( root ) != DRIVE_CDROM )
++            continue;
++
++        wchar_t path[] = L"\\\\.\\X:";
++        path[4] = letter;
++        STORAGE_DEVICE_NUMBER candidate;
++        if( DvdNavIsoDeviceNumber( path, &candidate ) != ERROR_SUCCESS ||
++            candidate.DeviceType != optical.DeviceType ||
++            candidate.DeviceNumber != optical.DeviceNumber )
++            continue;
++
++        /* Passing VIDEO_TS instead of a drive root lets libdvdread open the
++         * files through the Windows filesystem instead of reopening the raw disc. */
++        wchar_t ifo[] = L"X:\\VIDEO_TS\\VIDEO_TS.IFO";
++        wchar_t bup[] = L"X:\\VIDEO_TS\\VIDEO_TS.BUP";
++        ifo[0] = bup[0] = letter;
++        if( DvdNavIsoHasVideoManager( ifo ) || DvdNavIsoHasVideoManager( bup ) )
++        {
++            ifo[ARRAY_SIZE( L"X:\\VIDEO_TS" ) - 1] = 0;
++            *directory = DvdNavIsoUtf8( ifo );
++            return *directory ? ERROR_SUCCESS : ERROR_OUTOFMEMORY;
++        }
++
++        /* A ready filesystem without DVD-Video files is an ordinary data disc. */
++        if( GetVolumeInformationW( root, NULL, 0, NULL, NULL, NULL, NULL, 0 ) )
++            return ERROR_UNRECOGNIZED_VOLUME;
++
++        return ERROR_NOT_READY;
++    }
++    return ERROR_NOT_READY;
++}
++
++/* The caller keeps the returned handle until after libdvdnav closes. Closing
++ * it releases our read-only attachment. It does not eject existing mounts. */
++DWORD DvdNavIsoMount( const char *path, HANDLE *mount, char **directory )
++{
++    *mount = NULL;
++    *directory = NULL;
++
++    int input_chars = MultiByteToWideChar( CP_UTF8, MB_ERR_INVALID_CHARS, path, -1, NULL, 0 );
++    if( !input_chars )
++        return GetLastError();
++    wchar_t *input = calloc( (size_t)input_chars, sizeof( *input ) );
++    if( !input )
++        return ERROR_OUTOFMEMORY;
++    if( !MultiByteToWideChar( CP_UTF8, MB_ERR_INVALID_CHARS, path, -1, input, input_chars ) )
++    {
++        DWORD error = GetLastError();
++        free( input );
++        return error;
++    }
++    DWORD capacity = GetFullPathNameW( input, 0, NULL, NULL );
++    if( !capacity )
++    {
++        DWORD error = GetLastError();
++        free( input );
++        return error;
++    }
++    wchar_t *absolute = calloc( capacity, sizeof( *absolute ) );
++    if( !absolute )
++    {
++        free( input );
++        return ERROR_OUTOFMEMORY;
++    }
++    DWORD length = GetFullPathNameW( input, capacity, absolute, NULL );
++    free( input );
++    if( !length || length >= capacity )
++    {
++        free( absolute );
++        return ERROR_INVALID_NAME;
++    }
++
++    /* Load only the OS copy of VirtDisk, even with a portable installation. */
++    static const wchar_t library[] = L"\\virtdisk.dll";
++    wchar_t library_path[MAX_PATH];
++    UINT system_length = GetSystemDirectoryW( library_path, ARRAY_SIZE( library_path ) );
++    if( !system_length || system_length > ARRAY_SIZE( library_path ) - ARRAY_SIZE( library ) )
++    {
++        free( absolute );
++        return ERROR_MOD_NOT_FOUND;
++    }
++    memcpy( library_path + system_length, library, sizeof( library ) );
++    HMODULE api = LoadLibraryW( library_path );
++    if( !api )
++    {
++        DWORD error = GetLastError();
++        free( absolute );
++        return error;
++    }
++
++    __typeof__( &OpenVirtualDisk ) open_iso = (void *)GetProcAddress( api, "OpenVirtualDisk" );
++    __typeof__( &AttachVirtualDisk ) attach_iso = (void *)GetProcAddress( api, "AttachVirtualDisk" );
++    __typeof__( &GetVirtualDiskPhysicalPath ) physical_path =
++        (void *)GetProcAddress( api, "GetVirtualDiskPhysicalPath" );
++
++    DWORD error = ERROR_PROC_NOT_FOUND;
++    HANDLE image;
++    if( !open_iso || !attach_iso || !physical_path )
++        goto out;
++
++    VIRTUAL_STORAGE_TYPE type = {
++        .DeviceId = VIRTUAL_STORAGE_TYPE_DEVICE_ISO,
++        .VendorId = { 0xec984aec, 0xa0f9, 0x47e9,
++                      { 0x90, 0x1f, 0x71, 0x41, 0x5a, 0x66, 0x34, 0x5b } },
++    };
++    OPEN_VIRTUAL_DISK_PARAMETERS open_params = {
++        .Version = OPEN_VIRTUAL_DISK_VERSION_1,
++        .Version1.RWDepth = 0,
++    };
++    /* ACCESS_READ also opens images already mounted by Explorer. */
++    error = open_iso( &type, absolute, VIRTUAL_DISK_ACCESS_READ,
++                      OPEN_VIRTUAL_DISK_FLAG_NONE, &open_params, &image );
++    if( error != ERROR_SUCCESS )
++        goto out;
++
++    ATTACH_VIRTUAL_DISK_PARAMETERS attach_params = {
++        .Version = ATTACH_VIRTUAL_DISK_VERSION_1,
++    };
++    error = attach_iso( image, NULL, ATTACH_VIRTUAL_DISK_FLAG_READ_ONLY,
++                        0, &attach_params, NULL );
++    if( error != ERROR_SUCCESS && error != ERROR_ALREADY_EXISTS )
++        goto close_image;
++
++    /* The DOS drive letter and optical filesystem can appear after attachment. */
++    for( unsigned attempt = 0; ; ++attempt )
++    {
++        wchar_t device[MAX_PATH];
++        ULONG size = sizeof( device );
++        error = physical_path( image, &size, device );
++        if( error == ERROR_SUCCESS )
++            error = DvdNavIsoFindDvdVolume( device, directory );
++        if( error == ERROR_SUCCESS )
++        {
++            *mount = image;
++            goto out;
++        }
++        if( attempt == 19 || (error != ERROR_NOT_READY && error != ERROR_DEV_NOT_EXIST &&
++                               error != ERROR_FILE_NOT_FOUND && error != ERROR_PATH_NOT_FOUND &&
++                               error != ERROR_DEVICE_NOT_CONNECTED) )
++            break;
++        Sleep( 50 );
++    }
++
++close_image:
++    CloseHandle( image );
++out:
++    FreeLibrary( api );
++    free( absolute );
++    return error;
++}
++
++#endif /* _WIN32 */
+diff --git a/modules/access/dvdnav_iso.h b/modules/access/dvdnav_iso.h
+new file mode 100644
+index 0000000..63c43f9
+--- /dev/null
++++ b/modules/access/dvdnav_iso.h
+@@ -0,0 +1,13 @@
++/* Windows optical image support for the DVD navigation access module. */
++#ifndef VLC_DVDNAV_ISO_H
++#define VLC_DVDNAV_ISO_H
++
++#ifdef _WIN32
++#include <windows.h>
++
++/* On success, close the mount handle after closing libdvdnav and free the
++ * UTF-8 VIDEO_TS path. On failure both results are NULL. */
++DWORD DvdNavIsoMount( const char *path, HANDLE *mount, char **directory );
++#endif
++
++#endif /* VLC_DVDNAV_ISO_H */
+diff --git a/modules/control/win_msg.c b/modules/control/win_msg.c
+index e73465b..617b341 100644
+--- a/modules/control/win_msg.c
++++ b/modules/control/win_msg.c
+@@ -124,7 +124,7 @@ static void *HelperThread(void *data)
+ 
+     HWND ipcwindow =
+         CreateWindow(L"STATIC",                      /* name of window class */
+-                  L"VLC ipc " TEXT(VERSION),        /* window title bar text */
++                  L"VLC Angle ipc " TEXT(VERSION),  /* window title bar text */
+                   0,                                         /* window style */
+                   0,                                 /* default X coordinate */
+                   0,                                 /* default Y coordinate */
+diff --git a/src/video_output/vout_subpictures.c b/src/video_output/vout_subpictures.c
+index 05cba29..2407930 100644
+--- a/src/video_output/vout_subpictures.c
++++ b/src/video_output/vout_subpictures.c
+@@ -61,6 +61,14 @@ typedef struct {
+     spu_heap_entry_t entry[VOUT_MAX_SUBPICTURES];
+ } spu_heap_t;
+ 
++typedef struct {
++    bool active;
++    bool forced_only;
++    int x_start, x_end;
++    int y_start, y_end;
++    uint8_t palette[4][4];
++} spu_dvd_highlight_t;
++
+ struct spu_private_t {
+     vlc_mutex_t  lock;            /* lock to protect all followings fields */
+     vlc_object_t *input;
+@@ -71,18 +79,9 @@ struct spu_private_t {
+     filter_t *text;                              /**< text renderer module */
+     filter_t *scale_yuvp;                     /**< scaling module for YUVP */
+     filter_t *scale;                    /**< scaling module (all but YUVP) */
+-    bool force_crop;                     /**< force cropping of subpicture */
+-    struct {
+-        int x;
+-        int y;
+-        int width;
+-        int height;
+-    } crop;                                                  /**< cropping */
++    spu_dvd_highlight_t dvd_highlight;
+ 
+     int     margin;                    /**< force position of a subpicture */
+-    bool    force_palette;                /**< force palette of subpicture */
+-    bool    highlight_forced_only;        /**< leave movie subtitles intact */
+-    uint8_t palette[4][4];                             /**< forced palette */
+ 
+     /* Subpiture filters */
+     char           *source_chain_current;
+@@ -652,6 +651,56 @@ static void SpuSelectSubpictures(spu_t *spu,
+ 
+ 
+ 
++static picture_t *SpuHighlightDVDPicture(const spu_dvd_highlight_t *highlight,
++                                          const subpicture_region_t *region,
++                                          video_palette_t *palette)
++{
++    const int64_t x_start = __MAX((int64_t)highlight->x_start - region->i_x, 0);
++    const int64_t y_start = __MAX((int64_t)highlight->y_start - region->i_y, 0);
++    const int64_t x_end = __MIN((int64_t)highlight->x_end - region->i_x + 1,
++                                 region->fmt.i_visible_width);
++    const int64_t y_end = __MIN((int64_t)highlight->y_end - region->i_y + 1,
++                                 region->fmt.i_visible_height);
++    if (x_end <= x_start || y_end <= y_start)
++        return NULL;
++
++    *palette = *region->fmt.p_palette;
++    memcpy(&palette->palette[4], highlight->palette, sizeof(highlight->palette));
++    palette->i_entries = 8;
++
++    bool visible_highlight = false;
++    bool visible_base = false;
++    for (int i = 0; i < 4; i++) {
++        visible_highlight |= palette->palette[i + 4][3] != 0;
++        visible_base |= palette->palette[i][3] != 0;
++    }
++
++    /* Keep the existing recovery for menus with an entirely transparent palette. */
++    if (!visible_highlight) {
++        if (visible_base)
++            return NULL;
++        for (int i = 5; i < 8; i++)
++            palette->palette[i][3] = 0x80;
++    }
++
++    video_format_t pixels_format = region->fmt;
++    pixels_format.p_palette = NULL;
++    picture_t *picture = picture_NewFromFormat(&pixels_format);
++    if (!picture)
++        return NULL;
++    picture_CopyPixels(picture, region->p_picture);
++
++    plane_t *plane = picture->p;
++    for (int64_t y = y_start; y < y_end; y++) {
++        uint8_t *pixels = plane->p_pixels +
++            (y + region->fmt.i_y_offset) * plane->i_pitch + region->fmt.i_x_offset;
++        for (int64_t x = x_start; x < x_end; x++)
++            if (pixels[x] < 4)
++                pixels[x] += 4;
++    }
++    return picture;
++}
++
+ /**
+  * It will transform the provided region into another region suitable for rendering.
+  */
+@@ -673,6 +722,8 @@ static void SpuRenderRegion(spu_t *spu,
+ 
+     video_format_t region_fmt;
+     picture_t *region_picture;
++    picture_t *highlighted_picture = NULL;
++    video_palette_t highlight_palette;
+ 
+     /* Invalidate area by default */
+     *dst_area = spu_area_create(0,0, 0,0, scale_size);
+@@ -699,22 +750,18 @@ static void SpuRenderRegion(spu_t *spu,
+ 
+     video_format_AdjustColorSpace(&region->fmt);
+ 
+-    /* Force palette if requested
+-     * FIXME b_force_palette and force_crop are applied to all subpictures using palette
+-     * instead of only the right one (being the dvd spu).
+-     */
+     const bool using_palette = region->fmt.i_chroma == VLC_CODEC_YUVP;
+-    const bool force_palette = using_palette && sys->force_palette &&
+-        (!sys->highlight_forced_only || !subpic->b_subtitle);
+-    const bool crop_requested = (force_palette && sys->force_crop) ||
+-                                region->i_max_width || region->i_max_height;
+-    bool changed_palette     = false;
++    const bool dvd_highlight = sys->dvd_highlight.active && using_palette &&
++        subpic->i_channel >= VOUT_SPU_CHANNEL_AVAIL_FIRST &&
++        region->fmt.p_palette && region->fmt.p_palette->i_entries == 4 &&
++        (!sys->dvd_highlight.forced_only || !subpic->b_subtitle);
++    const bool crop_requested = region->i_max_width || region->i_max_height;
+ 
+     /* Compute the margin which is expressed in destination pixel unit
+      * The margin is applied only to subtitle and when no forced crop is
+      * requested (dvd menu) */
+     int y_margin = 0;
+-    if (!crop_requested && subpic->b_subtitle)
++    if (!crop_requested && !dvd_highlight && subpic->b_subtitle)
+         y_margin = spu_invscale_h(sys->margin, scale_size);
+ 
+     /* Place the picture
+@@ -752,53 +799,6 @@ static void SpuRenderRegion(spu_t *spu,
+     x_offset = spu_scale_w(restrained.x, restrained.scale);
+     y_offset = spu_scale_h(restrained.y, restrained.scale);
+ 
+-    /* */
+-    if (force_palette) {
+-        video_palette_t *old_palette = region->fmt.p_palette;
+-        video_palette_t new_palette;
+-        bool b_opaque = false;
+-        bool b_old_opaque = false;
+-
+-        /* We suppose DVD palette here */
+-        new_palette.i_entries = 4;
+-        for (int i = 0; i < 4; i++)
+-        {
+-            for (int j = 0; j < 4; j++)
+-                new_palette.palette[i][j] = sys->palette[i][j];
+-            b_opaque |= (new_palette.palette[i][3] > 0x00);
+-        }
+-
+-        if (old_palette->i_entries == new_palette.i_entries) {
+-            for (int i = 0; i < old_palette->i_entries; i++)
+-            {
+-                for (int j = 0; j < 4; j++)
+-                    changed_palette |= old_palette->palette[i][j] != new_palette.palette[i][j];
+-                b_old_opaque |= (old_palette->palette[i][3] > 0x00);
+-            }
+-        } else {
+-            changed_palette = true;
+-            b_old_opaque = true;
+-        }
+-
+-        /* Reject or patch fully transparent broken palette used for dvd menus */
+-        if( !b_opaque )
+-        {
+-            if( !b_old_opaque )
+-            {
+-                /* replace with new one and fixed alpha */
+-                old_palette->palette[1][3] = 0x80;
+-                old_palette->palette[2][3] = 0x80;
+-                old_palette->palette[3][3] = 0x80;
+-            }
+-            /* keep old visible palette */
+-            else changed_palette = false;
+-        }
+-
+-        if( changed_palette )
+-            *old_palette = new_palette;
+-    }
+-
+-    /* */
+     region_fmt = region->fmt;
+     region_picture = region->p_picture;
+ 
+@@ -809,10 +809,11 @@ static void SpuRenderRegion(spu_t *spu,
+     }
+ 
+     /* Scale from rendered size to destination size */
+-    if (sys->scale && sys->scale->p_module &&
++    const bool scale_picture = sys->scale && sys->scale->p_module &&
+         (!using_palette || (sys->scale_yuvp && sys->scale_yuvp->p_module)) &&
+         (scale_size.w != SCALE_UNIT || scale_size.h != SCALE_UNIT ||
+-        using_palette || convert_chroma)) {
++        using_palette || convert_chroma);
++    if (scale_picture) {
+         const unsigned dst_width  = spu_scale_w(region->fmt.i_visible_width,  scale_size);
+         const unsigned dst_height = spu_scale_h(region->fmt.i_visible_height, scale_size);
+ 
+@@ -826,11 +827,7 @@ static void SpuRenderRegion(spu_t *spu,
+                 dst_height != private->fmt.i_visible_height)
+                 is_changed = true;
+ 
+-            /* Check forced palette changes */
+-            if (changed_palette)
+-                is_changed = true;
+-
+-            if (convert_chroma && private->fmt.i_chroma != chroma_list[0])
++            if ((convert_chroma || using_palette) && private->fmt.i_chroma != chroma_list[0])
+                 is_changed = true;
+ 
+             if (is_changed) {
+@@ -838,24 +835,40 @@ static void SpuRenderRegion(spu_t *spu,
+                 region->p_private = NULL;
+             }
+         }
++    }
++
++    if (dvd_highlight && (!scale_picture || !region->p_private)) {
++        highlighted_picture = SpuHighlightDVDPicture(&sys->dvd_highlight, region,
++                                                      &highlight_palette);
++        if (highlighted_picture) {
++            region_fmt.p_palette = &highlight_palette;
++            region_picture = highlighted_picture;
++        }
++    }
++
++    if (scale_picture) {
++        const unsigned dst_width  = spu_scale_w(region->fmt.i_visible_width,  scale_size);
++        const unsigned dst_height = spu_scale_h(region->fmt.i_visible_height, scale_size);
+ 
+         /* Scale if needed into cache */
+         if (!region->p_private && dst_width > 0 && dst_height > 0) {
+             filter_t *scale = sys->scale;
+ 
+-            picture_t *picture = region->p_picture;
++            picture_t *picture = region_picture;
+             picture_Hold(picture);
+ 
+             /* Convert YUVP to YUVA/RGBA first for better scaling quality */
+             if (using_palette) {
+                 filter_t *scale_yuvp = sys->scale_yuvp;
+ 
+-                scale_yuvp->fmt_in.video = region->fmt;
++                scale_yuvp->fmt_in.video = region_fmt;
+ 
+-                scale_yuvp->fmt_out.video = region->fmt;
++                scale_yuvp->fmt_out.video = region_fmt;
+                 scale_yuvp->fmt_out.video.i_chroma = chroma_list[0];
++                scale_yuvp->fmt_out.video.p_palette = NULL;
+ 
+                 picture = scale_yuvp->pf_video_filter(scale_yuvp, picture);
++                scale_yuvp->fmt_in.video.p_palette = NULL;
+                 if (!picture) {
+                     /* Well we will try conversion+scaling */
+                     msg_Warn(spu, "%4.4s to %4.4s conversion failed",
+@@ -915,20 +928,10 @@ static void SpuRenderRegion(spu_t *spu,
+ 
+     /* Force cropping if requested */
+     if (crop_requested) {
+-        int crop_x, crop_y, crop_width, crop_height;
+-        if(sys->force_crop){
+-            crop_x     = spu_scale_w(sys->crop.x, scale_size);
+-            crop_y     = spu_scale_h(sys->crop.y, scale_size);
+-            crop_width = spu_scale_w(sys->crop.width,  scale_size);
+-            crop_height= spu_scale_h(sys->crop.height, scale_size);
+-        }
+-        else
+-        {
+-            crop_x = x_offset;
+-            crop_y = y_offset;
+-            crop_width = region_fmt.i_visible_width;
+-            crop_height = region_fmt.i_visible_height;
+-        }
++        int crop_x = x_offset;
++        int crop_y = y_offset;
++        int crop_width = region_fmt.i_visible_width;
++        int crop_height = region_fmt.i_visible_height;
+ 
+         if(region->i_max_width && spu_scale_w(region->i_max_width, scale_size) < crop_width)
+             crop_width = spu_scale_w(region->i_max_width, scale_size);
+@@ -983,6 +986,8 @@ static void SpuRenderRegion(spu_t *spu,
+     }
+ 
+ exit:
++    if (highlighted_picture)
++        picture_Release(highlighted_picture);
+     if (restore_text) {
+         /* Some forms of subtitles need to be re-rendered more than
+          * once, eg. karaoke. We therefore restore the region to its
+@@ -1162,31 +1167,38 @@ static void UpdateSPU(spu_t *spu, vlc_object_t *object)
+ 
+     vlc_mutex_lock(&sys->lock);
+ 
+-    sys->force_palette = false;
+-    sys->force_crop = false;
+-
+-    if (var_Get(object, "highlight", &val) || !val.b_bool) {
+-        vlc_mutex_unlock(&sys->lock);
+-        return;
++    spu_dvd_highlight_t next = {0};
++    if (var_GetBool(object, "highlight") &&
++        var_Get(object, "menu-palette", &val) == VLC_SUCCESS && val.p_address) {
++        next.active = true;
++        next.forced_only = var_GetBool(object, "highlight-forced-only");
++        next.x_start = var_GetInteger(object, "x-start");
++        next.x_end = var_GetInteger(object, "x-end");
++        next.y_start = var_GetInteger(object, "y-start");
++        next.y_end = var_GetInteger(object, "y-end");
++        memcpy(next.palette, val.p_address, sizeof(next.palette));
+     }
+ 
+-    sys->force_crop = true;
+-    sys->highlight_forced_only = var_GetBool(object, "highlight-forced-only");
+-    sys->crop.x      = var_GetInteger(object, "x-start");
+-    sys->crop.y      = var_GetInteger(object, "y-start");
+-    sys->crop.width  = var_GetInteger(object, "x-end") - sys->crop.x;
+-    sys->crop.height = var_GetInteger(object, "y-end") - sys->crop.y;
+-
+-    if (var_Get(object, "menu-palette", &val) == VLC_SUCCESS) {
+-        memcpy(sys->palette, val.p_address, 16);
+-        sys->force_palette = true;
++    const spu_dvd_highlight_t *old = &sys->dvd_highlight;
++    if (next.active != old->active || (next.active &&
++        (next.forced_only != old->forced_only ||
++         next.x_start != old->x_start || next.x_end != old->x_end ||
++         next.y_start != old->y_start || next.y_end != old->y_end ||
++         memcmp(next.palette, old->palette, sizeof(next.palette))))) {
++        for (int i = 0; i < VOUT_MAX_SUBPICTURES; i++) {
++            subpicture_t *subpic = sys->heap.entry[i].subpicture;
++            if (!subpic)
++                continue;
++            for (subpicture_region_t *r = subpic->p_region; r; r = r->p_next) {
++                if (r->fmt.i_chroma == VLC_CODEC_YUVP && r->p_private) {
++                    subpicture_region_private_Delete(r->p_private);
++                    r->p_private = NULL;
++                }
++            }
++        }
+     }
++    sys->dvd_highlight = next;
+     vlc_mutex_unlock(&sys->lock);
+-
+-    msg_Dbg(object, "crop: %i,%i,%i,%i, palette forced: %i",
+-            sys->crop.x, sys->crop.y,
+-            sys->crop.width, sys->crop.height,
+-            sys->force_palette);
+ }
+ 
+ /*****************************************************************************
+@@ -1313,6 +1325,7 @@ spu_t *spu_Create(vlc_object_t *object, vout_thread_t *vout)
+     sys->text = NULL;
+     sys->scale = NULL;
+     sys->scale_yuvp = NULL;
++    sys->dvd_highlight = (spu_dvd_highlight_t){0};
+ 
+     sys->margin = var_InheritInteger(spu, "sub-margin");
+ 
+diff --git a/src/win32/specific.c b/src/win32/specific.c
+index c38890f..1716fd2 100644
+--- a/src/win32/specific.c
++++ b/src/win32/specific.c
+@@ -96,7 +96,7 @@ void system_Configure( libvlc_int_t *p_this, int i_argc, const char *const ppsz_
+         msg_Info( p_this, "one instance mode ENABLED");
+ 
+         /* Use a named mutex to check if another instance is already running */
+-        if( !( hmutex = CreateMutex( 0, TRUE, L"VLC ipc " TEXT(VERSION) ) ) )
++        if( !( hmutex = CreateMutex( 0, TRUE, L"VLC Angle ipc " TEXT(VERSION) ) ) )
+         {
+             /* Failed for some reason. Just ignore the option and go on as
+              * normal. */
+@@ -123,7 +123,7 @@ void system_Configure( libvlc_int_t *p_this, int i_argc, const char *const ppsz_
+ 
+             /* Locate the window created by the IPC helper thread of the
+              * 1st instance */
+-            if( !( ipcwindow = FindWindow( 0, L"VLC ipc " TEXT(VERSION) ) ) )
++            if( !( ipcwindow = FindWindow( 0, L"VLC Angle ipc " TEXT(VERSION) ) ) )
+             {
+                 msg_Err( p_this, "one instance mode DISABLED "
+                          "(couldn't find 1st instance of program)" );
+-- 
+2.56.1
+

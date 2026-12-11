@@ -19,6 +19,9 @@ Input/Codecs › Access modules › DVD with menus) sada stvarno bira početni u
 
 DVD-Video ISO možeš otvoriti kao običan fajl. Prepoznavanje podržava i slike
 diska koje imaju samo UDF. Za disk ili ISO možeš izabrati i *Media › Open Disc › DVD*.
+U Windows verziji VLC može da otvori `VIDEO_TS` i preko privremeno montiranog
+ISO-a kada direktno čitanje slike diska ne uspe. Ako taj pristup nije dostupan,
+u Exploreru možeš montirati ISO i u VLC-u izabrati montirani DVD uređaj.
 
 VLC prati redosled koji je autor diska zadao, pa se uvod može pustiti pre prvog menija.
 Za pokušaj preskakanja uvoda uključi *Start directly in menu* u podešavanjima modula
@@ -33,7 +36,8 @@ Otvori **Releases** (desno na stranici) i skini zip:
   Apple-a, pa je prvi put dozvoli u *System Settings › Privacy & Security ›
   Open Anyway*, ili u Terminalu:
   `xattr -dr com.apple.quarantine "/Applications/VLC Angle.app"`
-- **windows-64bit** — raspakuj bilo gde i pokreni `vlc.exe` iz foldera.
+- **windows-64bit** — raspakuj bilo gde, pokreni `vlc.exe` iz tog foldera i
+  otvori ISO iz njegovog menija *Media*.
 
 ## Kako se pravi
 

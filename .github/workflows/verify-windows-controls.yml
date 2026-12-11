@@ -24,6 +24,7 @@ jobs:
           path: package
           run-id: 48853614272
           github-token: ${{ github.token }}
+      - run: python -m pip install Pillow
       - name: Check DVD commands in the Windows VLC window
         shell: pwsh
         run: |
@@ -33,3 +34,28 @@ jobs:
           $options = @('--output', '${{ matrix.output }}')
           if ('${{ matrix.output }}' -eq 'wingdi') { $options += '--keys-only' }
           python tests/check_windows_dvd_ui.py $exe.FullName tests/numbered-dvd-frames.iso.gz @options
+  files:
+    runs-on: windows-latest
+    timeout-minutes: 6
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - uses: actions/download-artifact@v4
+        with:
+          name: windows
+          path: package
+          run-id: 48853614272
+          github-token: ${{ github.token }}
+      - run: python -m pip install Pillow
+      - name: Measure opening a new video and probe timeline scrubbing
+        shell: pwsh
+        run: |
+          $archive = Get-ChildItem -Path package -Filter '*.zip' | Select-Object -First 1
+          Expand-Archive -LiteralPath $archive.FullName -DestinationPath player
+          $exe = Get-ChildItem -Path player -Filter 'vlc.exe' -Recurse | Select-Object -First 1
+          python tests/check_windows_responsiveness.py $exe.FullName tests --check folder
+          $folderResult = $LASTEXITCODE
+          python tests/check_windows_responsiveness.py $exe.FullName tests --check seekbar
+          if ($folderResult -ne 0 -or $LASTEXITCODE -ne 0) { exit 1 }

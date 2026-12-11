@@ -7,6 +7,8 @@ import time
 from ctypes import wintypes as w
 from pathlib import Path
 
+from PIL import Image
+
 from check_windows_controls import bind, post_message, send_key, windows, VIDEO_WINDOW_CLASS
 
 
@@ -51,20 +53,11 @@ def read_pixels(hwnd, samples):
 
 
 def snapshot_pixels(path, samples):
-    with path.open('rb') as stream:
-        if stream.readline().strip() != b'P6':
-            raise ValueError('snapshot is not a binary PPM')
-        line = stream.readline()
-        while line.startswith(b'#'):
-            line = stream.readline()
-        width, height = map(int, line.split())
-        if stream.readline().strip() != b'255':
-            raise ValueError('unexpected snapshot color range')
-        pixels = stream.read()
+    with Image.open(path) as picture:
+        frame = picture.convert("RGB")
     colors = []
     for x, y in samples:
-        offset = (int(y * height) * width + int(x * width)) * 3
-        red, green, blue = pixels[offset:offset + 3]
+        red, green, blue = frame.getpixel((int(x * frame.width), int(y * frame.height)))
         colors.append(red | (green << 8) | (blue << 16))
     return tuple(colors)
 
@@ -115,8 +108,8 @@ def verify(exe, disc, output, viewport):
             "--no-qt-updates-notif", "--no-qt-system-tray", "--no-video-title-show",
             "--no-osd", "--disc-caching=80", "--file-caching=80", "--no-audio",
             "--avcodec-hw=none", f"--vout={output}", "--hotkeys-y-wheel-mode=4",
-            f"--snapshot-path={disc.parent}", "--snapshot-format=ppm", "--snapshot-sequential",
-            "--snapshot-width=256", "--snapshot-height=144", "--key-snapshot=x",
+            f"--snapshot-path={disc.parent}", "--snapshot-format=png", "--snapshot-sequential",
+            "--snapshot-width=256", "--snapshot-height=144", "--no-snapshot-preview", "--key-snapshot=F8",
             "--file-logging", f"--logfile={log}", "--verbose=2", str(disc)]
     with subprocess.Popen(args, cwd=exe.parent) as player:
         def visible(class_start, title_end=None):
@@ -137,11 +130,11 @@ def verify(exe, disc, output, viewport):
             return visible(VIDEO_WINDOW_CLASS)
 
         def snapshot(samples):
-            before = set(disc.parent.glob('*.ppm'))
-            send_key(wait_for('video window for snapshot', video), ord('X'))
+            before = set(disc.parent.glob('*.png'))
+            send_key(wait_for('video window for snapshot', video), 0x77)
 
             def loaded():
-                for path in set(disc.parent.glob('*.ppm')) - before:
+                for path in set(disc.parent.glob('*.png')) - before:
                     try:
                         return snapshot_pixels(path, samples)
                     except (OSError, ValueError):
@@ -207,7 +200,7 @@ def verify(exe, disc, output, viewport):
                 lines = log.read_text(encoding="utf-8", errors="replace").splitlines()
                 relevant = [line for line in lines if any(needle in line for needle in
                             ("using vout display", " 'key'", "control type", "DVDNAV_", "hardware",
-                             "interactive", "using access_demux", "could not", "error:"))]
+                             "interactive", "using access_demux", "could not", "error:", "snapshot", "image encoder"))]
                 print("\n".join(relevant[-40:]), flush=True)
             raise
         finally:

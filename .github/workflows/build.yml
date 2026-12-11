@@ -55,6 +55,12 @@ jobs:
           VLC_FORCE_KERNELVERSION: 19
           VLC_PREBUILT_CONTRIBS_URL: ${{ steps.contribs.outputs.url }}
         run: |
+          if ! test -f "$(brew --prefix pkgconf)/share/aclocal/pkg.m4"; then
+            HOMEBREW_NO_AUTO_UPDATE=1 brew install pkgconf
+          fi
+          PKGCONF_MACROS="$(brew --prefix pkgconf)/share/aclocal"
+          test -f "$PKGCONF_MACROS/pkg.m4"
+          export ACLOCAL_PATH="$PKGCONF_MACROS${ACLOCAL_PATH:+:$ACLOCAL_PATH}"
           export VLC_PATH="$PATH"
           FLAGS=""
           if [ -z "$VLC_PREBUILT_CONTRIBS_URL" ]; then FLAGS="-c"; fi

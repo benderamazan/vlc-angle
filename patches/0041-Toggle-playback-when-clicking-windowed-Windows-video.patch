@@ -1,0 +1,33 @@
+From 8082b286c3e9aa8106e71647a737cdef1ddd3732 Mon Sep 17 00:00:00 2001
+From: Codex <codex@openai.com>
+Date: Fri, 11 Dec 2026 18:39:16 +0100
+Subject: [PATCH] Toggle playback when clicking windowed Windows video
+
+---
+ modules/video_output/win32/events.c | 6 +++---
+ 1 file changed, 3 insertions(+), 3 deletions(-)
+
+diff --git a/modules/video_output/win32/events.c b/modules/video_output/win32/events.c
+index e1b9dcb..65f13a1 100644
+--- a/modules/video_output/win32/events.c
++++ b/modules/video_output/win32/events.c
+@@ -185,8 +185,7 @@ static inline bool isKeyEvent( WPARAM type )
+ 
+ static bool CanPlayClick( vout_display_t *vd )
+ {
+-    return var_InheritBool( vd, "fullscreen" ) &&
+-           !var_GetBool( vd->obj.parent, "dvd-interactive" );
++    return !var_GetBool( vd->obj.parent, "dvd-interactive" );
+ }
+ 
+ static bool IsPlayClickDrag( POINT start, POINT current )
+@@ -748,7 +747,8 @@ static void *EventThread( void *p_this )
+             /* The menu may have opened under a stationary cursor. */
+             if( var_GetBool( vd->obj.parent, "dvd-interactive" ) )
+                 SendVideoMousePosition( p_event, &msg );
+-            if( !(msg.wParam & (MK_CONTROL | MK_SHIFT | MK_MBUTTON | MK_RBUTTON)) &&
++            if( !p_event->use_desktop &&
++                !(msg.wParam & (MK_CONTROL | MK_SHIFT | MK_MBUTTON | MK_RBUTTON)) &&
+                 !(GetKeyState( VK_MENU ) & 0x8000) && CanPlayClick( vd ) )
+             {
+                 play_click.controller_serial = var_GetInteger( vd->obj.libvlc,

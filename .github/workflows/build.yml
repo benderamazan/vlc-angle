@@ -21,8 +21,14 @@ env:
 
 jobs:
   mac:
-    name: Mac (Apple Silicon)
-    runs-on: macos-26
+    name: Mac (Apple Silicon, ${{ matrix.runner }})
+    strategy:
+      fail-fast: false
+      matrix:
+        # The Intel runner can cross-compile an arm64 review package if the
+        # Apple Silicon queue is full. Only native runners test its playback.
+        runner: ${{ fromJSON(github.event_name == 'pull_request' && '["macos-26","macos-15-intel"]' || '["macos-26"]') }}
+    runs-on: ${{ matrix.runner }}
     timeout-minutes: 345
     steps:
       - uses: actions/checkout@v4
@@ -70,15 +76,17 @@ jobs:
 
       - uses: actions/upload-artifact@v4
         with:
-          name: mac
+          name: ${{ runner.arch == 'ARM64' && 'mac' || 'mac-cross' }}
           path: vlc/build/*.zip
           retention-days: 30
 
       - uses: actions/setup-python@v5
+        if: runner.arch == 'ARM64'
         with:
           python-version: '3.12'
 
       - name: Test DVD menija iz Mac paketa
+        if: runner.arch == 'ARM64'
         run: |
           python3 tests/check_dvd_iso.py 'vlc/build/VLC Angle.app' tests/interactive-udf-root-menu.iso.gz
 

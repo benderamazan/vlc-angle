@@ -1,0 +1,604 @@
+From de7c819cb0d6277ba45e6cd0809c6156f8fb9d17 Mon Sep 17 00:00:00 2001
+From: Codex <codex@openai.com>
+Date: Fri, 11 Dec 2026 14:56:17 +0100
+Subject: [PATCH 07/12] qt: add a minimal Windows fullscreen strip and default
+ dark palette
+
+---
+ modules/gui/qt/components/controller.cpp | 282 +++++++++++++++++++----
+ modules/gui/qt/components/controller.hpp |  10 +
+ modules/gui/qt/dialogs/toolbar.cpp       |  16 +-
+ modules/gui/qt/qt.cpp                    |  25 +-
+ modules/gui/qt/util/input_slider.cpp     |  16 +-
+ modules/gui/qt/util/input_slider.hpp     |   3 +-
+ 6 files changed, 291 insertions(+), 61 deletions(-)
+
+diff --git a/modules/gui/qt/components/controller.cpp b/modules/gui/qt/components/controller.cpp
+index e1529d2..876c9b0 100644
+--- a/modules/gui/qt/components/controller.cpp
++++ b/modules/gui/qt/components/controller.cpp
+@@ -46,7 +46,10 @@
+ 
+ #include <QToolButton>
+ #include <QHBoxLayout>
++#include <QPainter>
++#include <QProxyStyle>
+ #include <QRegion>
++#include <QSignalBlocker>
+ #include <QSignalMapper>
+ #include <QTimer>
+ #include <QApplication>
+@@ -58,6 +61,101 @@
+ 
+ //#define DEBUG_LAYOUT 1
+ 
++namespace {
++
++constexpr int fullscreenStripHeight = 24;
++constexpr int fullscreenTrackHeight = 3;
++constexpr int fullscreenVolumeWidth = 160;
++constexpr int fullscreenVolumeGap = 16;
++constexpr int fullscreenMenuWidth = 48;
++
++class FullscreenSliderStyle final : public QProxyStyle
++{
++public:
++    explicit FullscreenSliderStyle( const QColor &fill ) : fill( fill ) {}
++
++    int pixelMetric( PixelMetric metric, const QStyleOption *option,
++                     const QWidget *widget ) const override
++    {
++        if( metric == PM_SliderLength )
++            return 1;
++        return QProxyStyle::pixelMetric( metric, option, widget );
++    }
++
++    int styleHint( StyleHint hint, const QStyleOption *option,
++                   const QWidget *widget, QStyleHintReturn *result ) const override
++    {
++        if( hint == SH_Slider_AbsoluteSetButtons )
++            return Qt::LeftButton | Qt::MiddleButton;
++        if( hint == SH_Slider_PageSetButtons )
++            return Qt::NoButton;
++        return QProxyStyle::styleHint( hint, option, widget, result );
++    }
++
++    QRect subControlRect( ComplexControl control, const QStyleOptionComplex *option,
++                          SubControl subControl, const QWidget *widget ) const override
++    {
++        if( control == CC_Slider )
++        {
++            if( subControl == SC_SliderGroove )
++                return option->rect;
++            const auto *slider = qstyleoption_cast<const QStyleOptionSlider *>( option );
++            if( slider && subControl == SC_SliderHandle )
++            {
++                const QRect rect = option->rect;
++                const int x = rect.left() + sliderPositionFromValue( slider->minimum, slider->maximum,
++                        slider->sliderPosition, rect.width() - 1, slider->upsideDown );
++                return QRect( x, rect.top(), 1, rect.height() );
++            }
++        }
++        return QProxyStyle::subControlRect( control, option, subControl, widget );
++    }
++
++    void drawComplexControl( ComplexControl control, const QStyleOptionComplex *option,
++                             QPainter *painter, const QWidget *widget ) const override
++    {
++        const auto *slider = qstyleoption_cast<const QStyleOptionSlider *>( option );
++        if( control != CC_Slider || !slider )
++        {
++            QProxyStyle::drawComplexControl( control, option, painter, widget );
++            return;
++        }
++
++        const QRect rect = slider->rect;
++        const int centerY = rect.top() + rect.height() / 2;
++        QRect track( rect.left(), centerY - fullscreenTrackHeight / 2,
++                     rect.width(), fullscreenTrackHeight );
++        const int handle = subControlRect( control, option, SC_SliderHandle, widget ).x();
++        const bool enabled = slider->state & State_Enabled;
++        painter->fillRect( track, enabled ? QColor( 100, 112, 122 ) : QColor( 65, 73, 80 ) );
++        if( !enabled )
++            return;
++
++        track.setRight( handle );
++        painter->fillRect( track, fill );
++        painter->save();
++        painter->setRenderHint( QPainter::Antialiasing );
++        painter->setPen( Qt::NoPen );
++        painter->setBrush( fill );
++        painter->drawEllipse( QPointF( handle + 0.5, centerY + 0.5 ), 3.5, 3.5 );
++        painter->restore();
++    }
++
++private:
++    QColor fill;
++};
++
++void configureFullscreenSlider( QSlider *slider, const QColor &fill )
++{
++    auto *style = new FullscreenSliderStyle( fill );
++    style->setParent( slider );
++    slider->setStyle( style );
++    slider->setFixedHeight( fullscreenStripHeight );
++    slider->setFocusPolicy( Qt::NoFocus );
++}
++
++} // namespace
++
+ /**********************************************************************
+  * TEH controls
+  **********************************************************************/
+@@ -353,25 +451,8 @@ QWidget *AbstractController::createWidget( buttonType_e button, int options )
+         widget = ABButton;
+         }
+         break;
+-    case INPUT_SLIDER: {
+-        SeekSlider *slider = new SeekSlider( p_intf, Qt::Horizontal, NULL, !b_shiny );
+-        SeekPoints *chapters = new SeekPoints( this, p_intf );
+-        connect( THEMIM->getIM(), &InputManager::chapterChanged, chapters, &SeekPoints::update );
+-        slider->setChapters( chapters );
+-
+-        /* Update the position when the IM has changed */
+-        connect( THEMIM->getIM(), &InputManager::positionUpdated,
+-                slider, &SeekSlider::setPosition );
+-        /* And update the IM, when the position has changed */
+-        connect( slider, &SeekSlider::sliderDragged,
+-                 THEMIM->getIM(), &InputManager::sliderUpdate );
+-        connect( THEMIM->getIM(), &InputManager::cachingChanged,
+-                 slider, &SeekSlider::updateBuffering );
+-        /* Give hint to disable slider's interactivity when useless */
+-        connect( THEMIM->getIM(), &InputManager::inputCanSeek,
+-                 slider, &SeekSlider::setSeekable );
+-        widget = slider;
+-        }
++    case INPUT_SLIDER:
++        widget = createSeekSlider( !b_shiny );
+         break;
+     case MENU_BUTTONS:
+         widget = discFrame();
+@@ -536,6 +617,24 @@ void AbstractController::applyAttributes( QToolButton *tmpButton, bool b_flat, b
+     }
+ }
+ 
++SeekSlider *AbstractController::createSeekSlider( bool classic, bool compact )
++{
++    auto *slider = new SeekSlider( p_intf, Qt::Horizontal, nullptr, classic, compact );
++    auto *input = THEMIM->getIM();
++    if( !compact )
++    {
++        auto *chapters = new SeekPoints( this, p_intf );
++        connect( input, &InputManager::chapterChanged, chapters, &SeekPoints::update );
++        slider->setChapters( chapters );
++        connect( input, &InputManager::cachingChanged, slider, &SeekSlider::updateBuffering );
++    }
++
++    connect( input, &InputManager::positionUpdated, slider, &SeekSlider::setPosition );
++    connect( slider, &SeekSlider::sliderDragged, input, &InputManager::sliderUpdate );
++    connect( input, &InputManager::inputCanSeek, slider, &SeekSlider::setSeekable );
++    return slider;
++}
++
+ QFrame *AbstractController::discFrame()
+ {
+     /** Disc and Menus handling */
+@@ -800,24 +899,24 @@ FullscreenControllerWidget::FullscreenControllerWidget( intf_thread_t *_p_i, QWi
+ 
+     setWindowFlags( Qt::Tool | Qt::FramelessWindowHint | Qt::X11BypassWindowManagerHint );
+     setAttribute( Qt::WA_ShowWithoutActivating );
+-    setMinimumWidth( FSC_WIDTH );
+-    isWideFSC = false;
+-
+-    setFrameShape( QFrame::StyledPanel );
+-    setFrameStyle( QFrame::Sunken );
+-    setSizePolicy( QSizePolicy::Minimum, QSizePolicy::Minimum );
+-
+-    QVBoxLayout *controlLayout2 = new QVBoxLayout( this );
+-    controlLayout2->setContentsMargins( 4, 6, 4, 2 );
+-
+-    /* First line */
+-    InputControlsWidget *inputC = new InputControlsWidget( p_intf, this );
+-    controlLayout2->addWidget( inputC );
+-
+-    controlLayout = new QHBoxLayout;
+-    QString line = getSettings()->value( "MainWindow/FSCtoolbar", FSC_TB_DEFAULT ).toString();
+-    parseAndCreate( line, controlLayout );
+-    controlLayout2->addLayout( controlLayout );
++    if( useMinimalLayout )
++        createMinimalLayout();
++    else
++    {
++        setMinimumWidth( FSC_WIDTH );
++        setFrameShape( QFrame::StyledPanel );
++        setFrameStyle( QFrame::Sunken );
++        setSizePolicy( QSizePolicy::Minimum, QSizePolicy::Minimum );
++
++        auto *rows = new QVBoxLayout( this );
++        rows->setContentsMargins( 4, 6, 4, 2 );
++        rows->addWidget( new InputControlsWidget( p_intf, this ) );
++
++        controlLayout = new QHBoxLayout;
++        QString line = getSettings()->value( "MainWindow/FSCtoolbar", FSC_TB_DEFAULT ).toString();
++        parseAndCreate( line, controlLayout );
++        rows->addLayout( controlLayout );
++    }
+ 
+     /* hiding timer */
+     p_hideTimer = new QTimer( this );
+@@ -841,7 +940,7 @@ FullscreenControllerWidget::FullscreenControllerWidget( intf_thread_t *_p_i, QWi
+     /* First Move */
+     previousPosition = getSettings()->value( "FullScreen/pos" ).toPoint();
+     screenRes = getSettings()->value( "FullScreen/screen" ).toRect();
+-    isWideFSC = getSettings()->value( "FullScreen/wide" ).toBool();
++    isWideFSC = useMinimalLayout || getSettings()->value( "FullScreen/wide" ).toBool();
+ 
+     connect( this, QOverload<bool>::of(&FullscreenControllerWidget::fullscreenChanged), THEMIM, &MainInputManager::changeFullscreen );
+ 
+@@ -849,15 +948,83 @@ FullscreenControllerWidget::FullscreenControllerWidget( intf_thread_t *_p_i, QWi
+     _parent->installEventFilter( this );
+ }
+ 
++void FullscreenControllerWidget::createMinimalLayout()
++{
++    setAttribute( Qt::WA_TranslucentBackground );
++    setFixedHeight( fullscreenStripHeight );
++    auto *strip = new QHBoxLayout( this );
++    strip->setContentsMargins( 0, 0, 0, 0 );
++    strip->setSpacing( 0 );
++    controlLayout = strip;
++
++    SeekSlider *seek = createSeekSlider( true, true );
++    configureFullscreenSlider( seek, QColor( 255, 155, 64 ) );
++    seek->setAccessibleName( qtr( "Seek" ) );
++    strip->addWidget( seek, 1 );
++
++    auto *menu = new QToolButton( this );
++    menu->setFixedSize( fullscreenMenuWidth, fullscreenStripHeight );
++    menu->setFocusPolicy( Qt::NoFocus );
++    menu->setIcon( QIcon( ":/toolbar/dvd_menu.svg" ) );
++    menu->setIconSize( QSize( 16, 16 ) );
++    menu->setStyleSheet( "QToolButton { background: transparent; border: none; }"
++                         "QToolButton:hover { background: rgba(255, 255, 255, 36); }" );
++    menu->setToolTip( qtr( "DVD Menu" ) );
++    menu->setAccessibleName( menu->toolTip() );
++    menu->hide();
++    strip->addWidget( menu );
++
++    auto dvdInput = [this]() -> input_thread_t * {
++        input_thread_t *input = THEMIM->getInput();
++        /* DVDNAV also creates this variable for auto-detected DVD images. */
++        return input && var_Type( input, "dvd-angle-next" ) ? input : nullptr;
++    };
++    auto syncDvdMenu = [menu, dvdInput] {
++        menu->setVisible( dvdInput() != nullptr );
++    };
++    syncDvdMenu();
++    connect( THEMIM, &MainInputManager::inputChanged, menu, syncDvdMenu );
++    connect( THEMIM->getIM(), &InputManager::titleChanged, menu, syncDvdMenu );
++    connect( menu, &QToolButton::clicked, this, [dvdInput] {
++        if( input_thread_t *input = dvdInput() )
++            input_Control( input, INPUT_NAV_MENU );
++    } );
++
++    strip->addSpacing( fullscreenVolumeGap );
++    auto *volume = new QSlider( Qt::Horizontal, this );
++    configureFullscreenSlider( volume, QColor( 240, 239, 241 ) );
++    volume->setFixedWidth( fullscreenVolumeWidth );
++    volume->setRange( 0, var_InheritInteger( p_intf, "qt-max-volume" ) );
++    volume->setAccessibleName( qtr( "Volume" ) );
++    strip->addWidget( volume );
++
++    auto syncVolume = [this, volume] {
++        const float level = playlist_VolumeGet( THEPL );
++        const bool muted = playlist_MuteGet( THEPL ) > 0;
++        const QSignalBlocker blocker( volume );
++        volume->setValue( muted ? 0 : qRound( ( level < 0.f ? 1.f : level ) * 100.f ) );
++    };
++    syncVolume();
++    connect( THEMIM, &MainInputManager::volumeChanged, volume, syncVolume );
++    connect( THEMIM, &MainInputManager::soundMuteChanged, volume, syncVolume );
++    connect( volume, &QSlider::valueChanged, this, [this]( int value ) {
++        playlist_VolumeSet( THEPL, value / 100.f );
++        playlist_MuteSet( THEPL, false );
++    } );
++}
++
+ FullscreenControllerWidget::~FullscreenControllerWidget()
+ {
+     QWidget *wParent = parentWidget();
+     Q_ASSERT( wParent );
+     wParent->removeEventFilter( this );
+ 
+-    getSettings()->setValue( "FullScreen/pos", previousPosition );
+-    getSettings()->setValue( "FullScreen/screen", screenRes );
+-    getSettings()->setValue( "FullScreen/wide", isWideFSC );
++    if( !useMinimalLayout )
++    {
++        getSettings()->setValue( "FullScreen/pos", previousPosition );
++        getSettings()->setValue( "FullScreen/screen", screenRes );
++        getSettings()->setValue( "FullScreen/wide", isWideFSC );
++    }
+ 
+     setVoutList( NULL, 0 );
+     vlc_mutex_destroy( &lock );
+@@ -979,7 +1146,20 @@ void FullscreenControllerWidget::slowHideFSC()
+ 
+ void FullscreenControllerWidget::updateFullwidthGeometry( int number )
+ {
+-    QRect screenGeometry = QGuiApplication::screens()[ number ]->geometry();
++    auto *screen = QGuiApplication::screens().value( number, QGuiApplication::primaryScreen() );
++    if( !screen )
++        return;
++
++    QRect screenGeometry = screen->geometry();
++    if( useMinimalLayout )
++    {
++        if( QWindow *window = windowHandle() )
++            window->setScreen( screen );
++        setGeometry( screenGeometry.x(), screenGeometry.bottom() + 1 - height(),
++                     screenGeometry.width(), height() );
++        return;
++    }
++
+     setMinimumWidth( screenGeometry.width() );
+     setGeometry( screenGeometry.x(), screenGeometry.y() + screenGeometry.height() - height(), screenGeometry.width(), height() );
+     adjustSize();
+@@ -987,6 +1167,9 @@ void FullscreenControllerWidget::updateFullwidthGeometry( int number )
+ 
+ void FullscreenControllerWidget::toggleFullwidth()
+ {
++    if( useMinimalLayout )
++        return;
++
+     /* Toggle isWideFSC switch */
+     isWideFSC = !isWideFSC;
+ 
+@@ -1189,6 +1372,21 @@ void FullscreenControllerWidget::keyPressEvent( QKeyEvent *event )
+     emit keyPressed( event );
+ }
+ 
++void FullscreenControllerWidget::paintEvent( QPaintEvent *event )
++{
++    if( !useMinimalLayout )
++    {
++        QFrame::paintEvent( event );
++        return;
++    }
++
++    QLinearGradient background( 0, 0, 0, height() );
++    background.setColorAt( 0, QColor( 10, 12, 16, 48 ) );
++    background.setColorAt( 1, QColor( 10, 12, 16, 190 ) );
++    QPainter painter( this );
++    painter.fillRect( rect(), background );
++}
++
+ /* */
+ int FullscreenControllerWidget::FullscreenChanged( vlc_object_t *obj,
+         const char *, vlc_value_t, vlc_value_t new_val, void *data )
+diff --git a/modules/gui/qt/components/controller.hpp b/modules/gui/qt/components/controller.hpp
+index cbdd74c..50dc31c 100644
+--- a/modules/gui/qt/components/controller.hpp
++++ b/modules/gui/qt/components/controller.hpp
+@@ -146,6 +146,7 @@ enum
+ };
+ 
+ class AdvControlsWidget;
++class SeekSlider;
+ class AbstractController : public QFrame
+ {
+     friend class WidgetListing; /* For ToolBar Edition HACKS */
+@@ -169,6 +170,7 @@ protected:
+                                      buttonType_e i_type, int i_option );
+ 
+     QWidget *createWidget( buttonType_e, int options = WIDGET_NORMAL );
++    SeekSlider *createSeekSlider( bool classic, bool compact = false );
+ private:
+     static void setupButton( QAbstractButton * );
+     QFrame *discFrame();
+@@ -260,7 +262,14 @@ public:
+     int targetScreen();
+     void setTargetScreen( int );
+ 
++#ifdef Q_OS_WIN
++    static constexpr bool useMinimalLayout = true;
++#else
++    static constexpr bool useMinimalLayout = false;
++#endif
++
+ private:
++    void createMinimalLayout();
+     static int FullscreenChanged( vlc_object_t *obj,
+                     const char *, vlc_value_t, vlc_value_t new_val, void *data );
+ 
+@@ -284,6 +293,7 @@ protected:
+ #endif
+     void leaveEvent( QEvent *event ) Q_DECL_OVERRIDE;
+     void keyPressEvent( QKeyEvent *event ) Q_DECL_OVERRIDE;
++    void paintEvent( QPaintEvent *event ) Q_DECL_OVERRIDE;
+ 
+     void customEvent( QEvent *event ) Q_DECL_OVERRIDE;
+ 
+diff --git a/modules/gui/qt/dialogs/toolbar.cpp b/modules/gui/qt/dialogs/toolbar.cpp
+index f2c98b9..58942ed 100644
+--- a/modules/gui/qt/dialogs/toolbar.cpp
++++ b/modules/gui/qt/dialogs/toolbar.cpp
+@@ -132,10 +132,13 @@ ToolbarEditDialog::ToolbarEditDialog( QWidget *_w, intf_thread_t *_p_intf)
+     QString lineFSC = getSettings()->value( "MainWindow/FSCtoolbar",
+                                             FSC_TB_DEFAULT ).toString();
+     controllerFSC = new DroppingController( p_intf, lineFSC, this );
+-    QWidget *FSCToolbarBox = new QWidget();
++    QWidget *FSCToolbarBox = new QWidget( tabWidget );
+     FSCToolbarBox->setLayout( new QVBoxLayout() );
+     FSCToolbarBox->layout()->addWidget( controllerFSC );
+-    tabWidget->addTab( FSCToolbarBox, qtr( "Fullscreen Controller" ) );
++    if( FullscreenControllerWidget::useMinimalLayout )
++        FSCToolbarBox->hide();
++    else
++        tabWidget->addTab( FSCToolbarBox, qtr( "Fullscreen Controller" ) );
+ 
+     /* Profile */
+     QGridLayout *profileBoxLayout = new QGridLayout();
+@@ -264,14 +267,14 @@ void ToolbarEditDialog::close()
+     QString c2 = getSettings()->value( "MainWindow/MainToolbar2" ).toString();
+     QString cA = getSettings()->value( "MainWindow/AdvToolbar" ).toString();
+     QString c = getSettings()->value( "MainWindow/InputToolbar" ).toString();
+-    QString cFSC = getSettings()->value( "MainWindow/FSCToolbar" ).toString();
++    QString cFSC = getSettings()->value( "MainWindow/FSCtoolbar" ).toString();
+ 
+     if ( isChecked == positionCheckbox->isChecked()
+          && c1 == controller1->getValue()
+          && c2 == controller2->getValue()
+          && cA == controllerA->getValue()
+          && c == controller->getValue()
+-         && cFSC == controllerFSC->getValue() )
++         && ( FullscreenControllerWidget::useMinimalLayout || cFSC == controllerFSC->getValue() ) )
+     {
+         reject();
+         return;
+@@ -282,7 +285,8 @@ void ToolbarEditDialog::close()
+     getSettings()->setValue( "MainWindow/MainToolbar2", controller2->getValue() );
+     getSettings()->setValue( "MainWindow/AdvToolbar", controllerA->getValue() );
+     getSettings()->setValue( "MainWindow/InputToolbar", controller->getValue() );
+-    getSettings()->setValue( "MainWindow/FSCtoolbar", controllerFSC->getValue() );
++    if( !FullscreenControllerWidget::useMinimalLayout )
++        getSettings()->setValue( "MainWindow/FSCtoolbar", controllerFSC->getValue() );
+     getSettings()->sync();
+     accept();
+ }
+@@ -408,6 +412,8 @@ WidgetListing::WidgetListing( intf_thread_t *p_intf, QWidget *_parent )
+     /* All the buttons do not need a special rendering */
+     for( int i = 0; i < BUTTON_MAX; i++ )
+     {
++        if( FullscreenControllerWidget::useMinimalLayout && i == FULLWIDTH_BUTTON )
++            continue;
+         QListWidgetItem *widgetItem = new QListWidgetItem( this );
+         widgetItem->setText( qtr( nameL[i] ) );
+         widgetItem->setSizeHint( QSize( widgetItem->sizeHint().width(), 32 ) );
+diff --git a/modules/gui/qt/qt.cpp b/modules/gui/qt/qt.cpp
+index 841e654..11c393a 100644
+--- a/modules/gui/qt/qt.cpp
++++ b/modules/gui/qt/qt.cpp
+@@ -274,8 +274,13 @@ vlc_module_begin ()
+     add_integer( "qt-fullscreen-folder-order", MainInterface::FOLDER_BY_NAME,
+                  FULLSCREEN_FOLDER_ORDER_TEXT, FULLSCREEN_FOLDER_ORDER_LONGTEXT, false )
+             change_integer_list( i_fullscreen_folder_order, psz_fullscreen_folder_order )
++#ifdef _WIN32
++    add_bool( "qt-dark-palette", true, QT_DARK_TEXT,
++                  QT_DARK_LONGTEXT, false )
++#else
+     add_bool( "qt-dark-palette", false, QT_DARK_TEXT,
+                   QT_DARK_LONGTEXT, false )
++#endif
+ 
+ #ifdef UPDATE_CHECK
+     add_bool( "qt-updates-notif", true, UPDATER_TEXT,
+@@ -611,6 +616,17 @@ static void *ThreadPlatform( void *obj, char *platform_name )
+ #endif
+             QSettings::UserScope, "vlc", "vlc-qt-interface" );
+ 
++    QString style = getSettings()->value( "MainWindow/QtStyle" ).toString();
++    const bool darkPalette = isDarkPaletteEnabled( p_intf );
++#ifdef _WIN32
++    if( darkPalette && style.isEmpty() )
++        style = QStringLiteral( "Fusion" );
++#endif
++    if( !style.isEmpty() )
++        QApplication::setStyle( style );
++    if( darkPalette )
++        applyDarkPalette();
++
+     if( QDate::currentDate().dayOfYear() >= QT_XMAS_JOKE_DAY && var_InheritBool( p_intf, "qt-icon-change" ) )
+         app.setWindowIcon( QIcon::fromTheme( "vlc-xmas", QIcon( ":/logo/vlc128-xmas.png" ) ) );
+     else
+@@ -690,15 +706,6 @@ static void *ThreadPlatform( void *obj, char *platform_name )
+     p_sys->filepath =
+          getSettings()->value( "filedialog-path", homeUrl ).toUrl();
+ 
+-    /* Loads and tries to apply the preferred QStyle */
+-    QString s_style = getSettings()->value( "MainWindow/QtStyle", "" ).toString();
+-    if (!s_style.isEmpty())
+-        QApplication::setStyle( s_style );
+-
+-    // Apply dark palette only if dark palette is enabled
+-    if (isDarkPaletteEnabled(p_intf))
+-        applyDarkPalette();
+-
+     /* Launch */
+     app.exec();
+ 
+diff --git a/modules/gui/qt/util/input_slider.cpp b/modules/gui/qt/util/input_slider.cpp
+index a90df8a..cdf3fe4 100644
+--- a/modules/gui/qt/util/input_slider.cpp
++++ b/modules/gui/qt/util/input_slider.cpp
+@@ -65,8 +65,10 @@ namespace {
+     int const FADEOUT_DELAY = 2000;
+ }
+ 
+-SeekSlider::SeekSlider( intf_thread_t *p_intf, Qt::Orientation q, QWidget *_parent, bool _static )
+-          : QSlider( q, _parent ), p_intf( p_intf ), b_classic( _static ), animLoading( NULL )
++SeekSlider::SeekSlider( intf_thread_t *p_intf, Qt::Orientation q, QWidget *_parent,
++                        bool _static, bool compact )
++          : QSlider( q, _parent ), p_intf( p_intf ), b_classic( _static || compact ),
++            compact( compact ), animLoading( NULL )
+ {
+     isSliding = false;
+     isJumping = false;
+@@ -390,14 +392,14 @@ void SeekSlider::mouseMoveEvent( QMouseEvent *event )
+     }
+ 
+     /* Tooltip */
+-    if ( inputLength > 0 )
++    if ( !compact && inputLength > 0 )
+     {
+         int margin = handleLength();
+         int posX = qMax( rect().left() + margin, qMin( rect().right() - margin, event->x() ) );
+ 
+         QString chapterLabel;
+ 
+-        if ( orientation() == Qt::Horizontal ) /* TODO: vertical */
++        if ( chapters && orientation() == Qt::Horizontal ) /* TODO: vertical */
+         {
+             QList<SeekPoint> points = chapters->getPoints();
+             int i_selected = -1;
+@@ -442,6 +444,9 @@ void SeekSlider::enterEvent( QEnterEvent * )
+ void SeekSlider::enterEvent( QEvent * )
+ #endif
+ {
++    if ( compact )
++        return;
++
+     /* Cancel the fade-out timer */
+     hideHandleTimer->stop();
+     /* Only start the fade-in if needed */
+@@ -460,6 +465,9 @@ void SeekSlider::enterEvent( QEvent * )
+ 
+ void SeekSlider::leaveEvent( QEvent * )
+ {
++    if ( compact )
++        return;
++
+     hideHandleTimer->start();
+     /* Hide the tooltip
+        - if the mouse leave the slider rect (Note: it can still be
+diff --git a/modules/gui/qt/util/input_slider.hpp b/modules/gui/qt/util/input_slider.hpp
+index d879b44..6e4d791 100644
+--- a/modules/gui/qt/util/input_slider.hpp
++++ b/modules/gui/qt/util/input_slider.hpp
+@@ -57,7 +57,7 @@ class SeekSlider : public QSlider
+     Q_PROPERTY(qreal loadingProperty READ loading WRITE setLoading)
+ public:
+     SeekSlider( intf_thread_t *p_intf, Qt::Orientation q, QWidget *_parent = 0,
+-                bool _classic = false );
++                bool _classic = false, bool compact = false );
+     virtual ~SeekSlider();
+     void setChapters( SeekPoints * );
+ 
+@@ -101,6 +101,7 @@ private:
+     QTime bufferingStart;
+     SeekPoints* chapters;
+     bool b_classic;
++    const bool compact;
+     bool b_seekable;
+     int mHandleLength;
+ 

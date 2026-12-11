@@ -1,0 +1,205 @@
+From c5e07797a24aae0de781888e4f11236ecf6e98ea Mon Sep 17 00:00:00 2001
+From: Codex <codex@openai.com>
+Date: Fri, 11 Dec 2026 15:01:34 +0100
+Subject: [PATCH] Handle frame stepping at stream boundaries and on avformat
+ inputs
+
+---
+ modules/demux/avformat/demux.c |  8 ++++++
+ src/input/decoder.c            | 50 ++++++++++++++++++++++++----------
+ src/input/input.c              | 13 ++++-----
+ src/input/input_internal.h     |  1 -
+ 4 files changed, 50 insertions(+), 22 deletions(-)
+
+diff --git a/modules/demux/avformat/demux.c b/modules/demux/avformat/demux.c
+index 8db8dd2..795f6b0 100644
+--- a/modules/demux/avformat/demux.c
++++ b/modules/demux/avformat/demux.c
+@@ -1096,6 +1096,14 @@ static int Control( demux_t *p_demux, int i_query, va_list args )
+                 *pi64 = 0;
+             return VLC_SUCCESS;
+ 
++        case DEMUX_GET_FRAME_TIME:
++            i64 = va_arg( args, vlc_tick_t );
++            pi64 = va_arg( args, vlc_tick_t * );
++            if( i64 < VLC_TICK_0 || p_sys->ic->duration == AV_NOPTS_VALUE )
++                return VLC_EGENERIC;
++            *pi64 = i64 - VLC_TICK_0;
++            return VLC_SUCCESS;
++
+         case DEMUX_GET_TIME:
+             pi64 = va_arg( args, int64_t * );
+             *pi64 = p_sys->i_pcr;
+diff --git a/src/input/decoder.c b/src/input/decoder.c
+index eeda13e..37188b6 100644
+--- a/src/input/decoder.c
++++ b/src/input/decoder.c
+@@ -113,7 +113,7 @@ struct decoder_owner_sys_t
+     /* Preroll */
+     int64_t i_preroll_end;
+     vlc_tick_t step_boundary;
+-    picture_t *step_previous;
++    picture_t *step_candidate;
+     bool step_backward;
+     /* Pause */
+     vlc_tick_t pause_date;
+@@ -1015,10 +1015,10 @@ static int DecoderPlayVideo( decoder_t *p_dec, picture_t *p_picture,
+         if( pts == VLC_TICK_INVALID ||
+             (backward ? pts < p_owner->step_boundary : pts <= p_owner->step_boundary) )
+         {
+-            if( backward && pts != VLC_TICK_INVALID )
++            if( pts != VLC_TICK_INVALID && (backward || pts == p_owner->step_boundary) )
+             {
+-                picture_t *old = p_owner->step_previous;
+-                p_owner->step_previous = p_picture;
++                picture_t *old = p_owner->step_candidate;
++                p_owner->step_candidate = p_picture;
+                 p_picture = old;
+             }
+             vlc_mutex_unlock( &p_owner->lock );
+@@ -1027,11 +1027,16 @@ static int DecoderPlayVideo( decoder_t *p_dec, picture_t *p_picture,
+             return 0;
+         }
+ 
+-        if( p_owner->step_previous != NULL )
++        if( p_owner->step_candidate != NULL )
+         {
+-            picture_Release( p_picture );
+-            p_picture = p_owner->step_previous;
+-            p_owner->step_previous = NULL;
++            if( backward )
++            {
++                picture_Release( p_picture );
++                p_picture = p_owner->step_candidate;
++            }
++            else
++                picture_Release( p_owner->step_candidate );
++            p_owner->step_candidate = NULL;
+         }
+         p_owner->step_boundary = VLC_TICK_INVALID;
+     }
+@@ -1659,6 +1664,23 @@ static void *DecoderThread( void *p_data )
+              * queued to the output at this point. Now drain the output. */
+             if( p_owner->p_aout != NULL )
+                 aout_DecFlush( p_owner->p_aout, true );
++
++            /* At EOF, keep the current picture if there is no next frame. */
++            vlc_mutex_lock( &p_owner->lock );
++            picture_t *candidate = p_owner->step_candidate;
++            const bool restore = !p_owner->step_backward &&
++                                 p_owner->step_boundary != VLC_TICK_INVALID &&
++                                 candidate != NULL;
++            p_owner->step_candidate = NULL;
++            p_owner->step_boundary = VLC_TICK_INVALID;
++            if( restore )
++                p_owner->i_preroll_end = INT64_MIN;
++            vlc_mutex_unlock( &p_owner->lock );
++
++            if( restore )
++                DecoderQueueVideo( p_dec, candidate );
++            else if( candidate != NULL )
++                picture_Release( candidate );
+         }
+         vlc_restorecancel( canc );
+ 
+@@ -1707,7 +1729,7 @@ static decoder_t * CreateDecoder( vlc_object_t *p_parent,
+     }
+     p_owner->i_preroll_end = INT64_MIN;
+     p_owner->step_boundary = VLC_TICK_INVALID;
+-    p_owner->step_previous = NULL;
++    p_owner->step_candidate = NULL;
+     p_owner->step_backward = false;
+     p_owner->i_last_rate = INPUT_RATE_DEFAULT;
+     p_owner->p_input = p_input;
+@@ -1853,8 +1875,8 @@ static void DeleteDecoder( decoder_t * p_dec )
+     msg_Dbg( p_dec, "killing decoder fourcc `%4.4s'",
+              (char*)&p_dec->fmt_in.i_codec );
+ 
+-    if( p_owner->step_previous != NULL )
+-        picture_Release( p_owner->step_previous );
++    if( p_owner->step_candidate != NULL )
++        picture_Release( p_owner->step_candidate );
+ 
+     const bool b_flush_spu = p_dec->fmt_out.i_cat == SPU_ES;
+     UnloadDecoder( p_dec );
+@@ -2161,10 +2183,10 @@ void input_DecoderFlush( decoder_t *p_dec )
+ 
+     vlc_mutex_lock( &p_owner->lock );
+     p_owner->step_boundary = VLC_TICK_INVALID;
+-    if( p_owner->step_previous != NULL )
++    if( p_owner->step_candidate != NULL )
+     {
+-        picture_Release( p_owner->step_previous );
+-        p_owner->step_previous = NULL;
++        picture_Release( p_owner->step_candidate );
++        p_owner->step_candidate = NULL;
+     }
+     vlc_mutex_unlock( &p_owner->lock );
+ 
+diff --git a/src/input/input.c b/src/input/input.c
+index 037dec4..d7ed1fb 100644
+--- a/src/input/input.c
++++ b/src/input/input.c
+@@ -321,7 +321,6 @@ static input_thread_t *Create( vlc_object_t *p_parent, input_item_t *p_item,
+     priv->b_recording = false;
+     priv->b_next_frame = false;
+     priv->b_frame_step_seek = false;
+-    priv->frame_step_boundary = VLC_TICK_INVALID;
+     priv->i_rate = INPUT_RATE_DEFAULT;
+     memset( &priv->bookmark, 0, sizeof(priv->bookmark) );
+     TAB_INIT( priv->i_bookmark, priv->pp_bookmark );
+@@ -1848,7 +1847,6 @@ static void ControlUnpause( input_thread_t *p_input, vlc_tick_t i_control_date )
+     es_out_SetPauseState( input_priv(p_input)->p_es_out, false, false, i_control_date );
+ 
+     priv->b_frame_step_seek = false;
+-    priv->frame_step_boundary = VLC_TICK_INVALID;
+     if( resume_frame )
+     {
+         priv->b_next_frame = false;
+@@ -2062,6 +2060,9 @@ static bool Control( input_thread_t *p_input,
+     if( !p_input )
+         return b_force_update;
+ 
++    if( i_type != INPUT_CONTROL_STEP_FRAME && ControlIsSeekRequest( i_type ) )
++        input_priv(p_input)->b_frame_step_seek = false;
++
+     switch( i_type )
+     {
+         case INPUT_CONTROL_SET_POSITION:
+@@ -2434,8 +2435,9 @@ static bool Control( input_thread_t *p_input,
+                 break;
+ 
+             vlc_tick_t pts, time;
+-            const bool seekable_frame = ControlGetFrameTime( priv, &pts, &time );
+-            if( !seekable_frame && val.i_int < 0 )
++            const bool seekable_frame = var_GetBool( p_input, "can-seek" ) &&
++                                        ControlGetFrameTime( priv, &pts, &time );
++            if( !seekable_frame && (val.i_int < 0 || priv->b_frame_step_seek) )
+                 break;
+ 
+             if( priv->i_state == PLAYING_S )
+@@ -2445,12 +2447,9 @@ static bool Control( input_thread_t *p_input,
+ 
+             if( seekable_frame )
+             {
+-                if( priv->frame_step_boundary == pts )
+-                    break;
+                 if( ControlSeekFrame( p_input, pts, time, val.i_int < 0 ) )
+                 {
+                     priv->b_frame_step_seek = true;
+-                    priv->frame_step_boundary = pts;
+                     b_force_update = true;
+                 }
+             }
+diff --git a/src/input/input_internal.h b/src/input/input_internal.h
+index 6cf1d71..58d3bed 100644
+--- a/src/input/input_internal.h
++++ b/src/input/input_internal.h
+@@ -99,7 +99,6 @@ typedef struct input_thread_private_t
+     bool        b_recording;
+     bool        b_next_frame;
+     bool        b_frame_step_seek;
+-    vlc_tick_t  frame_step_boundary;
+     int         i_rate;
+ 
+     /* Playtime configuration and state */

@@ -1,0 +1,732 @@
+From 8500804ec7030f112f6936ca723af29cda8986ac Mon Sep 17 00:00:00 2001
+From: Codex <codex@openai.com>
+Date: Fri, 11 Dec 2026 14:58:27 +0100
+Subject: [PATCH 11/12] direct3d11: inspect fullscreen video at native size and
+ zoom into a region
+
+---
+ include/vlc_actions.h                   |   2 +
+ modules/control/hotkeys.c               |   7 +
+ modules/video_output/win32/common.c     |  10 +-
+ modules/video_output/win32/d3d11_quad.c | 124 ++-------
+ modules/video_output/win32/direct3d11.c |  34 +++
+ modules/video_output/win32/events.c     | 324 ++++++++++++++++++++++++
+ modules/video_output/win32/events.h     |   6 +
+ src/libvlc-module.c                     |   6 +
+ src/misc/actions.c                      |   6 +
+ src/video_output/video_output.c         |   3 +
+ 10 files changed, 411 insertions(+), 111 deletions(-)
+
+diff --git a/include/vlc_actions.h b/include/vlc_actions.h
+index 2b60e90..bdab27b 100644
+--- a/include/vlc_actions.h
++++ b/include/vlc_actions.h
+@@ -251,6 +251,8 @@ typedef enum vlc_action_id {
+     ACTIONID_EXPOSURE_DOWN,
+     ACTIONID_EXPOSURE_RESET,
+     ACTIONID_EXPOSURE_UP,
++    ACTIONID_ZOOM_FIT_SCREEN,
++    ACTIONID_ZOOM_NATIVE_PIXELS,
+ 
+ } vlc_action_id_t;
+ 
+diff --git a/modules/control/hotkeys.c b/modules/control/hotkeys.c
+index 558f3a6..313324d 100644
+--- a/modules/control/hotkeys.c
++++ b/modules/control/hotkeys.c
+@@ -1204,6 +1204,13 @@ static int PutAction( intf_thread_t *p_intf, input_thread_t *p_input,
+             }
+             break;
+ 
++        case ACTIONID_ZOOM_FIT_SCREEN:
++        case ACTIONID_ZOOM_NATIVE_PIXELS:
++            if( p_vout )
++                var_TriggerCallback( p_vout, i_action == ACTIONID_ZOOM_NATIVE_PIXELS ?
++                                     "video-inspection-native" : "video-inspection-reset" );
++            break;
++
+         case ACTIONID_ZOOM_QUARTER:
+         case ACTIONID_ZOOM_HALF:
+         case ACTIONID_ZOOM_ORIGINAL:
+diff --git a/modules/video_output/win32/common.c b/modules/video_output/win32/common.c
+index d3fcd4f..d540975 100644
+--- a/modules/video_output/win32/common.c
++++ b/modules/video_output/win32/common.c
+@@ -231,8 +231,12 @@ void UpdateRects(vout_display_t *vd,
+     vout_display_PlacePicture(&place, source, &place_cfg, false);
+ 
+ #if !VLC_WINSTORE_APP
++    video_format_t inspected_source;
+     if (likely(sys->event)) // internal rendering
+     {
++        if (EventThreadPlaceInspection(sys->event, source, &place_cfg,
++                                       &inspected_source, &place))
++            source = &inspected_source;
+         EventThreadUpdateSourceAndPlace(sys->event, source, &place);
+ 
+         if (sys->hvideownd)
+@@ -446,8 +450,10 @@ void CommonManage(vout_display_t *vd)
+     }
+ 
+     /* HasMoved means here resize or move */
+-    if (!sys->event || EventThreadGetAndResetHasMoved(sys->event))
+-        UpdateRects(vd, NULL, false);
++    const bool inspection_changed = sys->event && EventThreadInspectionChanged(sys->event,
++        vd->cfg->is_fullscreen && sys->src_fmt->projection_mode == PROJECTION_MODE_RECTANGULAR);
++    if (!sys->event || EventThreadGetAndResetHasMoved(sys->event) || inspection_changed)
++        UpdateRects(vd, NULL, inspection_changed);
+ }
+ 
+ /**
+diff --git a/modules/video_output/win32/d3d11_quad.c b/modules/video_output/win32/d3d11_quad.c
+index c3eb8fb..a17865d 100644
+--- a/modules/video_output/win32/d3d11_quad.c
++++ b/modules/video_output/win32/d3d11_quad.c
+@@ -241,122 +241,28 @@ static void SetupQuadFlat(d3d_vertex_t *dst_data, const RECT *output,
+                           const d3d_quad_t *quad,
+                           WORD *triangle_pos, video_orientation_t orientation)
+ {
+-    unsigned int src_width = quad->i_width;
+-    unsigned int src_height = quad->i_height;
+-    float MidX,MidY;
+-
+-    float top, bottom, left, right;
+-    /* find the middle of the visible part of the texture, it will be a 0,0
+-     * the rest of the visible area must correspond to -1,1 */
+-    switch (orientation)
+-    {
+-    case ORIENT_ROTATED_90: /* 90° anti clockwise */
+-        /* right/top aligned */
+-        MidY = (output->left + output->right) / 2.f;
+-        MidX = (output->top + output->bottom) / 2.f;
+-        top    =  MidY / (MidY - output->top);
+-        bottom = -(src_height - MidX) / (MidX - output->top);
+-        left   =  (MidX - src_height) / (MidX - output->left);
+-        right  =                 MidX / (MidX - (src_width - output->right));
+-        break;
+-    case ORIENT_ROTATED_180: /* 180° */
+-        /* right/top aligned */
+-        MidY = (output->top + output->bottom) / 2.f;
+-        MidX = (output->left + output->right) / 2.f;
+-        top    =  (src_height - MidY) / (output->bottom - MidY);
+-        bottom = -MidY / (MidY - output->top);
+-        left   = -MidX / (MidX - output->left);
+-        right  =  (src_width  - MidX) / (output->right - MidX);
+-        break;
+-    case ORIENT_ROTATED_270: /* 90° clockwise */
+-        /* right/top aligned */
+-        MidY = (output->left + output->right) / 2.f;
+-        MidX = (output->top + output->bottom) / 2.f;
+-        top    =  (src_width  - MidX) / (output->right - MidX);
+-        bottom = -MidY / (MidY - output->top);
+-        left   = -MidX / (MidX - output->left);
+-        right  =  (src_height - MidX) / (output->bottom - MidX);
+-        break;
+-    case ORIENT_ANTI_TRANSPOSED:
+-        MidY = (output->left + output->right) / 2.f;
+-        MidX = (output->top + output->bottom) / 2.f;
+-        top    =  (src_width  - MidX) / (output->right - MidX);
+-        bottom = -MidY / (MidY - output->top);
+-        left   = -(src_height - MidY) / (output->bottom - MidY);
+-        right  =  MidX / (MidX - output->left);
+-        break;
+-    case ORIENT_TRANSPOSED:
+-        MidY = (output->left + output->right) / 2.f;
+-        MidX = (output->top + output->bottom) / 2.f;
+-        top    =  (src_width  - MidX) / (output->right - MidX);
+-        bottom = -MidY / (MidY - output->top);
+-        left   = -MidX / (MidX - output->left);
+-        right  =  (src_height - MidY) / (output->bottom - MidY);
+-        break;
+-    case ORIENT_VFLIPPED:
+-        MidY = (output->top + output->bottom) / 2.f;
+-        MidX = (output->left + output->right) / 2.f;
+-        top    =  (src_height - MidY) / (output->bottom - MidY);
+-        bottom = -MidY / (MidY - output->top);
+-        left   = -MidX / (MidX - output->left);
+-        right  =  (src_width  - MidX) / (output->right - MidX);
+-        break;
+-    case ORIENT_HFLIPPED:
+-        MidY = (output->top + output->bottom) / 2.f;
+-        MidX = (output->left + output->right) / 2.f;
+-        top    =  MidY / (MidY - output->top);
+-        bottom = -(src_height - MidY) / (output->bottom - MidY);
+-        left   = -(src_width  - MidX) / (output->right - MidX);
+-        right  =  MidX / (MidX - output->left);
+-        break;
+-    case ORIENT_NORMAL:
+-    default:
+-        /* left/top aligned */
+-        MidY = (output->top + output->bottom) / 2.f;
+-        MidX = (output->left + output->right) / 2.f;
+-        top    =  MidY / (MidY - output->top);
+-        bottom = -(src_height - MidY) / (output->bottom - MidY);
+-        left   = -MidX / (MidX - output->left);
+-        right  =  (src_width  - MidX) / (output->right - MidX);
+-        break;
+-    }
+-
+-    const float vertices_coords[4][2] = {
+-        { left,  bottom },
+-        { right, bottom },
+-        { right, top    },
+-        { left,  top    },
++    const float left   = (float)output->left / quad->i_width;
++    const float right  = (float)output->right / quad->i_width;
++    const float top    = (float)output->top / quad->i_height;
++    const float bottom = (float)output->bottom / quad->i_height;
++    const float positions[4][2] = {
++        { -1.f, -1.f }, { 1.f, -1.f }, { 1.f, 1.f }, { -1.f, 1.f },
++    };
++    const float texture_coords[4][2] = {
++        { left, bottom }, { right, bottom }, { right, top }, { left, top },
+     };
+ 
+-    /* Compute index remapping necessary to implement the rotation. */
++    /* Rotate the positions while sampling the original texture crop. */
+     int vertex_order[4];
+     orientationVertexOrder(orientation, vertex_order);
+-
+     for (int i = 0; i < 4; ++i) {
+-        dst_data[i].position.x  = vertices_coords[vertex_order[i]][0];
+-        dst_data[i].position.y  = vertices_coords[vertex_order[i]][1];
++        dst_data[i].position.x = positions[vertex_order[i]][0];
++        dst_data[i].position.y = positions[vertex_order[i]][1];
++        dst_data[i].position.z = 0.f;
++        dst_data[i].texture.x = texture_coords[i][0];
++        dst_data[i].texture.y = texture_coords[i][1];
+     }
+ 
+-    // bottom left
+-    dst_data[0].position.z = 0.0f;
+-    dst_data[0].texture.x = 0.0f;
+-    dst_data[0].texture.y = 1.0f;
+-
+-    // bottom right
+-    dst_data[1].position.z = 0.0f;
+-    dst_data[1].texture.x = 1.0f;
+-    dst_data[1].texture.y = 1.0f;
+-
+-    // top right
+-    dst_data[2].position.z = 0.0f;
+-    dst_data[2].texture.x = 1.0f;
+-    dst_data[2].texture.y = 0.0f;
+-
+-    // top left
+-    dst_data[3].position.z = 0.0f;
+-    dst_data[3].texture.x = 0.0f;
+-    dst_data[3].texture.y = 0.0f;
+-
+     /* Make sure surfaces are facing the right way */
+     if( orientation == ORIENT_TOP_RIGHT || orientation == ORIENT_BOTTOM_LEFT
+      || orientation == ORIENT_LEFT_TOP  || orientation == ORIENT_RIGHT_BOTTOM )
+diff --git a/modules/video_output/win32/direct3d11.c b/modules/video_output/win32/direct3d11.c
+index c8ffa1d..13ed912 100644
+--- a/modules/video_output/win32/direct3d11.c
++++ b/modules/video_output/win32/direct3d11.c
+@@ -352,7 +352,11 @@ static int Open(vlc_object_t *object)
+ 
+ #if !VLC_WINSTORE_APP
+     if (!external_device)
++    {
+         EventThreadUpdateTitle(vd->sys->sys.event, VOUT_TITLE " (Direct3D11 output)");
++        if (!sys->scaleProc && !sys->tonemapProc)
++            EventThreadEnableInspection(sys->sys.event);
++    }
+ #endif
+     msg_Dbg(vd, "Direct3D11 device adapter successfully initialized");
+ 
+@@ -1078,6 +1082,32 @@ static int CreateStaging(vout_display_t *vd, ID3D11DeviceContext *shared_context
+     return VLC_SUCCESS;
+ }
+ 
++#if !VLC_WINSTORE_APP
++static void DrawInspectionSelection(vout_display_sys_t *sys)
++{
++    RECT selection;
++    if (!sys->sys.event || !EventThreadInspectionSelection(sys->sys.event, &selection))
++        return;
++
++    ID3D11DeviceContext1 *context;
++    if (FAILED(ID3D11DeviceContext_QueryInterface(sys->d3d_dev.d3dcontext,
++                                                 &IID_ID3D11DeviceContext1,
++                                                 (void **)&context)))
++        return;
++
++    const D3D11_RECT border[] = {
++        { selection.left, selection.top, selection.right, selection.top + 2 },
++        { selection.left, selection.bottom - 2, selection.right, selection.bottom },
++        { selection.left, selection.top + 2, selection.left + 2, selection.bottom - 2 },
++        { selection.right - 2, selection.top + 2, selection.right, selection.bottom - 2 },
++    };
++    const FLOAT color[] = { 0.85f, 0.85f, 0.85f, 1.0f };
++    ID3D11DeviceContext1_ClearView(context, (ID3D11View *)sys->d3drenderTargetView,
++                                  color, border, ARRAY_SIZE(border));
++    ID3D11DeviceContext1_Release(context);
++}
++#endif
++
+ static void Prepare(vout_display_t *vd, picture_t *picture, subpicture_t *subpicture)
+ {
+     vout_display_sys_t *sys = vd->sys;
+@@ -1332,6 +1362,10 @@ static void Prepare(vout_display_t *vd, picture_t *picture, subpicture_t *subpic
+         }
+     }
+ 
++#if !VLC_WINSTORE_APP
++    DrawInspectionSelection(sys);
++#endif
++
+ #ifdef HAVE_D3D11_4_H
+     if (sys->d3dcontext4)
+     {
+diff --git a/modules/video_output/win32/events.c b/modules/video_output/win32/events.c
+index 7cdd5b9..ea9c441 100644
+--- a/modules/video_output/win32/events.c
++++ b/modules/video_output/win32/events.c
+@@ -42,6 +42,7 @@
+ #include <windowsx.h>                                        /* GET_X_LPARAM */
+ #include <shellapi.h>                                         /* ExtractIcon */
+ #include <assert.h>
++#include <math.h>
+ 
+ #define vout_display_sys_win32_t vout_display_sys_t
+ 
+@@ -53,6 +54,28 @@
+ #define WM_VLC_CHANGE_TEXT  (WM_APP + 1)
+ #define VOUT_PLAY_CLICK_TIMER 1
+ 
++enum inspection_mode { INSPECTION_FIT, INSPECTION_NATIVE, INSPECTION_REGION };
++enum inspection_drag { INSPECTION_IDLE, INSPECTION_PAN, INSPECTION_SELECT };
++
++struct inspection
++{
++    bool enabled;
++    bool available;
++    bool changed;
++    enum inspection_mode mode;
++    enum inspection_drag drag;
++    bool captured; /* only accessed by the window thread */
++    RECT bounds; /* source dimensions in display orientation */
++    unsigned source_x, source_y;
++    video_orientation_t orientation;
++    RECT viewport;
++    vout_display_place_t place;
++    POINT anchor;
++    RECT drag_viewport;
++    vout_display_place_t drag_place;
++    RECT selection;
++};
++
+ struct event_thread_t
+ {
+     vout_display_t *vd;
+@@ -77,6 +100,7 @@ struct event_thread_t
+     bool play_click_pressed;
+     vlc_tick_t hide_timeout;
+     vlc_tick_t last_moved;
++    struct inspection inspection;
+ 
+     /* Gestures */
+     win32_gesture_sys_t *p_gesture;
+@@ -167,6 +191,294 @@ static bool IsPlayClickDrag( POINT start, POINT current )
+            labs( start.y - current.y ) >= GetSystemMetrics( SM_CYDRAG );
+ }
+ 
++static LONG ClampCoordinate(LONG value, LONG min, LONG max)
++{
++    return __MAX(min, __MIN(value, max));
++}
++
++static RECT MoveInspectionRect(RECT rect, RECT bounds, LONG dx, LONG dy)
++{
++    dx = ClampCoordinate(dx, -rect.left, bounds.right - rect.right);
++    dy = ClampCoordinate(dy, -rect.top, bounds.bottom - rect.bottom);
++    OffsetRect(&rect, dx, dy);
++    return rect;
++}
++
++static POINT InspectionSourcePoint(const video_format_t *source, POINT p)
++{
++    const LONG width = source->i_visible_width;
++    const LONG height = source->i_visible_height;
++    /* Invert the Direct3D 11 quad's display orientation. */
++    switch (source->orientation)
++    {
++        case ORIENT_HFLIPPED:       return (POINT){ width - p.x, p.y };
++        case ORIENT_VFLIPPED:       return (POINT){ p.x, height - p.y };
++        case ORIENT_ROTATED_180:    return (POINT){ width - p.x, height - p.y };
++        case ORIENT_TRANSPOSED:     return (POINT){ p.y, p.x };
++        case ORIENT_ROTATED_270:    return (POINT){ width - p.y, p.x };
++        case ORIENT_ROTATED_90:     return (POINT){ p.y, height - p.x };
++        case ORIENT_ANTI_TRANSPOSED: return (POINT){ width - p.y, height - p.x };
++        default:                   return p;
++    }
++}
++
++static void InspectionCrop(const video_format_t *source, RECT viewport,
++                           video_format_t *crop)
++{
++    POINT a = InspectionSourcePoint(source, (POINT){ viewport.left, viewport.top });
++    POINT b = InspectionSourcePoint(source, (POINT){ viewport.right, viewport.bottom });
++
++    *crop = *source;
++    crop->i_x_offset += __MIN(a.x, b.x);
++    crop->i_y_offset += __MIN(a.y, b.y);
++    crop->i_visible_width  = labs(b.x - a.x);
++    crop->i_visible_height = labs(b.y - a.y);
++}
++
++static void ResetInspection(struct inspection *inspection)
++{
++    inspection->mode = INSPECTION_FIT;
++    inspection->drag = INSPECTION_IDLE;
++    inspection->viewport = inspection->bounds;
++}
++
++static bool InspectionAvailable(event_thread_t *event, bool fullscreen)
++{
++    return fullscreen && !var_GetBool(event->vd->obj.parent, "dvd-interactive");
++}
++
++static int InspectionCommand(vlc_object_t *object, const char *name,
++                             vlc_value_t old_value, vlc_value_t new_value,
++                             void *opaque)
++{
++    VLC_UNUSED(object); VLC_UNUSED(old_value); VLC_UNUSED(new_value);
++    event_thread_t *event = opaque;
++    struct inspection *inspection = &event->inspection;
++
++    vlc_mutex_lock(&event->lock);
++    if (strcmp(name, "video-inspection-reset") == 0)
++        ResetInspection(inspection);
++    else if (inspection->mode != INSPECTION_NATIVE &&
++             InspectionAvailable(event, inspection->available))
++    {
++        inspection->mode = INSPECTION_NATIVE;
++        inspection->drag = INSPECTION_IDLE;
++    }
++    inspection->changed = true;
++    vlc_mutex_unlock(&event->lock);
++    return VLC_SUCCESS;
++}
++
++void EventThreadEnableInspection(event_thread_t *event)
++{
++    vlc_object_t *vout = event->vd->obj.parent;
++    if (var_Create(vout, "video-inspection-native", VLC_VAR_VOID) != VLC_SUCCESS)
++        return;
++    if (var_Create(vout, "video-inspection-reset", VLC_VAR_VOID) != VLC_SUCCESS)
++    {
++        var_Destroy(vout, "video-inspection-native");
++        return;
++    }
++    var_AddCallback(vout, "video-inspection-native", InspectionCommand, event);
++    var_AddCallback(vout, "video-inspection-reset", InspectionCommand, event);
++    vlc_mutex_lock(&event->lock);
++    event->inspection.enabled = true;
++    event->inspection.changed = true;
++    vlc_mutex_unlock(&event->lock);
++}
++
++bool EventThreadInspectionChanged(event_thread_t *event, bool fullscreen)
++{
++    vlc_mutex_lock(&event->lock);
++    struct inspection *inspection = &event->inspection;
++    bool changed = inspection->enabled && (inspection->changed ||
++                   inspection->available != InspectionAvailable(event, fullscreen));
++    vlc_mutex_unlock(&event->lock);
++    return changed;
++}
++
++bool EventThreadPlaceInspection(event_thread_t *event, const video_format_t *source,
++                               const vout_display_cfg_t *cfg, video_format_t *crop,
++                               vout_display_place_t *place)
++{
++    struct inspection *inspection = &event->inspection;
++    vlc_mutex_lock(&event->lock);
++    if (!inspection->enabled)
++    {
++        vlc_mutex_unlock(&event->lock);
++        return false;
++    }
++
++    const bool swap = ORIENT_IS_SWAP(source->orientation);
++    const RECT bounds = { 0, 0,
++        swap ? source->i_visible_height : source->i_visible_width,
++        swap ? source->i_visible_width : source->i_visible_height };
++    const bool source_changed = inspection->bounds.right != bounds.right ||
++                                inspection->bounds.bottom != bounds.bottom ||
++                                inspection->source_x != source->i_x_offset ||
++                                inspection->source_y != source->i_y_offset ||
++                                inspection->orientation != source->orientation;
++    inspection->bounds = bounds;
++    inspection->source_x = source->i_x_offset;
++    inspection->source_y = source->i_y_offset;
++    inspection->orientation = source->orientation;
++    inspection->available = InspectionAvailable(event, cfg->is_fullscreen &&
++                             source->projection_mode == PROJECTION_MODE_RECTANGULAR);
++    inspection->changed = false;
++    if (source_changed || !inspection->available)
++        ResetInspection(inspection);
++
++    if (inspection->mode == INSPECTION_NATIVE)
++    {
++        LONG width  = __MIN((LONG)cfg->display.width, bounds.right);
++        LONG height = __MIN((LONG)cfg->display.height, bounds.bottom);
++        RECT old = inspection->viewport;
++        LONG x = (old.left + old.right - width) / 2;
++        LONG y = (old.top + old.bottom - height) / 2;
++        inspection->viewport = MoveInspectionRect((RECT){ 0, 0, width, height },
++                                                  bounds, x, y);
++        place->width = width;
++        place->height = height;
++        place->x = (cfg->display.width - width) / 2;
++        place->y = (cfg->display.height - height) / 2;
++        InspectionCrop(source, inspection->viewport, crop);
++    }
++    else if (inspection->mode == INSPECTION_REGION)
++    {
++        InspectionCrop(source, inspection->viewport, crop);
++        vout_display_cfg_t fit = *cfg;
++        fit.is_display_filled = true;
++        fit.align.horizontal = VOUT_DISPLAY_ALIGN_CENTER;
++        fit.align.vertical = VOUT_DISPLAY_ALIGN_CENTER;
++        vout_display_PlacePicture(place, crop, &fit, true);
++    }
++
++    if (inspection->drag != INSPECTION_IDLE &&
++        (place->x != inspection->drag_place.x || place->y != inspection->drag_place.y ||
++         place->width != inspection->drag_place.width || place->height != inspection->drag_place.height))
++        inspection->drag = INSPECTION_IDLE;
++
++    inspection->place = *place;
++    const bool active = inspection->mode != INSPECTION_FIT;
++    vlc_mutex_unlock(&event->lock);
++    return active;
++}
++
++bool EventThreadInspectionSelection(event_thread_t *event, RECT *rect)
++{
++    vlc_mutex_lock(&event->lock);
++    struct inspection *inspection = &event->inspection;
++    *rect = inspection->selection;
++    bool visible = inspection->drag == INSPECTION_SELECT &&
++                   InspectionAvailable(event, inspection->available) &&
++                   rect->right - rect->left >= 4 && rect->bottom - rect->top >= 4;
++    if (visible)
++        OffsetRect(rect, -inspection->place.x, -inspection->place.y);
++    vlc_mutex_unlock(&event->lock);
++    return visible;
++}
++
++static void CancelInspectionDrag(event_thread_t *event)
++{
++    if (!event->inspection.captured)
++        return;
++    event->inspection.captured = false;
++    vlc_mutex_lock(&event->lock);
++    event->inspection.drag = INSPECTION_IDLE;
++    vlc_mutex_unlock(&event->lock);
++}
++
++static void UpdateInspectionDrag(struct inspection *inspection, POINT point,
++                                 bool released)
++{
++    const POINT anchor = inspection->anchor;
++    const vout_display_place_t place = inspection->drag_place;
++    RECT viewport = inspection->drag_viewport;
++    const double scale_x = (double)(viewport.right - viewport.left) / place.width;
++    const double scale_y = (double)(viewport.bottom - viewport.top) / place.height;
++
++    if (inspection->drag == INSPECTION_PAN)
++    {
++        inspection->viewport = MoveInspectionRect(viewport, inspection->bounds,
++            lround((anchor.x - point.x) * scale_x),
++            lround((anchor.y - point.y) * scale_y));
++        inspection->changed = true;
++    }
++    else if (inspection->drag == INSPECTION_SELECT)
++    {
++        point.x = ClampCoordinate(point.x, place.x, place.x + place.width);
++        point.y = ClampCoordinate(point.y, place.y, place.y + place.height);
++        RECT selection = { __MIN(anchor.x, point.x), __MIN(anchor.y, point.y),
++                           __MAX(anchor.x, point.x), __MAX(anchor.y, point.y) };
++        inspection->selection = selection;
++        if (released && selection.right - selection.left >= 4 &&
++                        selection.bottom - selection.top >= 4)
++        {
++            RECT region = {
++                viewport.left + floor((selection.left - place.x) * scale_x),
++                viewport.top + floor((selection.top - place.y) * scale_y),
++                viewport.left + ceil((selection.right - place.x) * scale_x),
++                viewport.top + ceil((selection.bottom - place.y) * scale_y),
++            };
++            region.right = __MIN(region.right, viewport.right);
++            region.bottom = __MIN(region.bottom, viewport.bottom);
++            inspection->mode = INSPECTION_REGION;
++            inspection->viewport = region;
++            inspection->changed = true;
++        }
++    }
++}
++
++static bool HandleInspectionGesture(event_thread_t *event, const MSG *msg)
++{
++    struct inspection *inspection = &event->inspection;
++    bool down = msg->message == WM_LBUTTONDOWN || msg->message == WM_LBUTTONDBLCLK;
++    bool released = msg->message == WM_LBUTTONUP;
++    if ((!down && !released && msg->message != WM_MOUSEMOVE) ||
++        (!inspection->captured && (!down || !(msg->wParam & (MK_CONTROL | MK_SHIFT)))))
++        return false;
++
++    POINT point = { GET_X_LPARAM(msg->lParam), GET_Y_LPARAM(msg->lParam) };
++    MapWindowPoints(msg->hwnd, event->hwnd, &point, 1);
++    vlc_mutex_lock(&event->lock);
++    if (inspection->captured)
++    {
++        if (inspection->drag != INSPECTION_IDLE &&
++            InspectionAvailable(event, inspection->available))
++            UpdateInspectionDrag(inspection, point, released);
++        if (released)
++        {
++            inspection->captured = false;
++            inspection->drag = INSPECTION_IDLE;
++        }
++        vlc_mutex_unlock(&event->lock);
++        if (released)
++            ReleaseCapture();
++        return true;
++    }
++
++    const vout_display_place_t place = inspection->place;
++    const bool select = (msg->wParam & MK_SHIFT) != 0;
++    const bool inside = place.width > 0 && place.height > 0 &&
++                        point.x >= place.x && point.x < place.x + (int)place.width &&
++                        point.y >= place.y && point.y < place.y + (int)place.height;
++    if (!InspectionAvailable(event, inspection->available) || !inside ||
++        (!select && inspection->mode == INSPECTION_FIT) || event->button_pressed)
++    {
++        vlc_mutex_unlock(&event->lock);
++        return false;
++    }
++
++    inspection->captured = true;
++    inspection->drag = select ? INSPECTION_SELECT : INSPECTION_PAN;
++    inspection->drag_place = place;
++    inspection->drag_viewport = inspection->viewport;
++    inspection->anchor = point;
++    SetRectEmpty(&inspection->selection);
++    vlc_mutex_unlock(&event->lock);
++    SetCapture(msg->hwnd);
++    return true;
++}
+ /*****************************************************************************
+  * EventThread: Create video window & handle its messages
+  *****************************************************************************
+@@ -272,6 +584,8 @@ static void *EventThread( void *p_this )
+             }
+             p_event->play_click_pressed = false;
+         }
++        if (HandleInspectionGesture(p_event, &msg))
++            continue;
+ 
+         /* */
+         switch( msg.message )
+@@ -563,6 +877,7 @@ event_thread_t *EventThreadCreate( vout_display_t *vd)
+ 
+     p_event->is_cursor_hidden = false;
+     p_event->button_pressed = 0;
++    p_event->inspection = (struct inspection){0};
+     p_event->psz_title = NULL;
+     p_event->source = vd->source;
+     p_event->hwnd = NULL;
+@@ -578,6 +893,14 @@ event_thread_t *EventThreadCreate( vout_display_t *vd)
+ 
+ void EventThreadDestroy( event_thread_t *p_event )
+ {
++    if (p_event->inspection.enabled)
++    {
++        vlc_object_t *vout = p_event->vd->obj.parent;
++        var_DelCallback(vout, "video-inspection-native", InspectionCommand, p_event);
++        var_DelCallback(vout, "video-inspection-reset", InspectionCommand, p_event);
++        var_Destroy(vout, "video-inspection-native");
++        var_Destroy(vout, "video-inspection-reset");
++    }
+     free( p_event->psz_title );
+     vlc_cond_destroy( &p_event->wait );
+     vlc_mutex_destroy( &p_event->lock );
+@@ -1032,6 +1355,7 @@ static long FAR PASCAL WinVoutEventProc( HWND hwnd, UINT message,
+     if( message == WM_CAPTURECHANGED )
+     {
+         p_event->play_click_pressed = false;
++        CancelInspectionDrag(p_event);
+         for( int button = 0; p_event->button_pressed; button++ )
+         {
+             unsigned m = 1 << button;
+diff --git a/modules/video_output/win32/events.h b/modules/video_output/win32/events.h
+index 635f75c..9625f96 100644
+--- a/modules/video_output/win32/events.h
++++ b/modules/video_output/win32/events.h
+@@ -60,6 +60,12 @@ void            EventThreadUpdateSourceAndPlace( event_thread_t *p_event,
+                                                  const vout_display_place_t *p_place );
+ void            EventThreadUseOverlay( event_thread_t *, bool b_used );
+ bool            EventThreadGetAndResetHasMoved( event_thread_t * );
++void            EventThreadEnableInspection( event_thread_t * );
++bool            EventThreadInspectionChanged( event_thread_t *, bool fullscreen );
++bool            EventThreadPlaceInspection( event_thread_t *, const video_format_t *,
++                                            const vout_display_cfg_t *,
++                                            video_format_t *, vout_display_place_t * );
++bool            EventThreadInspectionSelection( event_thread_t *, RECT * );
+ 
+ # ifdef __cplusplus
+ extern "C" {
+diff --git a/src/libvlc-module.c b/src/libvlc-module.c
+index 021dc05..fec6082 100644
+--- a/src/libvlc-module.c
++++ b/src/libvlc-module.c
+@@ -2688,6 +2688,12 @@ vlc_module_begin ()
+         ZOOM_ORIGINAL_KEY_TEXT, NULL, false )
+     add_key( "key-zoom-double",   KEY_ZOOM_DOUBLE,
+         ZOOM_DOUBLE_KEY_TEXT,   NULL, false )
++#ifdef _WIN32
++    add_key( "key-zoom-fit-screen", "0", N_("Fit video to screen"),
++             N_("Clear fullscreen inspection zoom"), false )
++    add_key( "key-zoom-native-pixels", "1", N_("Show video at 100% pixel size"),
++             N_("Use one screen pixel per video pixel in fullscreen"), false )
++#endif
+ 
+     set_section ( N_("Jump sizes" ), NULL )
+     add_integer( "extrashort-jump-size", 3, JIEXTRASHORT_TEXT,
+diff --git a/src/misc/actions.c b/src/misc/actions.c
+index c60cc2f..a90dd1b 100644
+--- a/src/misc/actions.c
++++ b/src/misc/actions.c
+@@ -377,7 +377,13 @@ static const struct name2action
+     { "wallpaper", ACTIONID_WALLPAPER, },
+     { "zoom", ACTIONID_ZOOM, },
+     { "zoom-double", ACTIONID_ZOOM_DOUBLE, },
++#ifdef _WIN32
++    { "zoom-fit-screen", ACTIONID_ZOOM_FIT_SCREEN, },
++#endif
+     { "zoom-half", ACTIONID_ZOOM_HALF, },
++#ifdef _WIN32
++    { "zoom-native-pixels", ACTIONID_ZOOM_NATIVE_PIXELS, },
++#endif
+     { "zoom-original", ACTIONID_ZOOM_ORIGINAL, },
+     { "zoom-quarter", ACTIONID_ZOOM_QUARTER, },
+ };
+diff --git a/src/video_output/video_output.c b/src/video_output/video_output.c
+index b483a2d..6be8970 100644
+--- a/src/video_output/video_output.c
++++ b/src/video_output/video_output.c
+@@ -231,6 +231,9 @@ vout_thread_t *vout_Request(vlc_object_t *object,
+     /* If a vout is provided, try reusing it */
+     if (vout) {
+         if (vout->p->input != cfg->input) {
++#ifdef _WIN32
++            var_TriggerCallback(vout, "video-inspection-reset");
++#endif
+             if (vout->p->input)
+                 spu_Attach(vout->p->spu, vout->p->input, false);
+             vout->p->input = cfg->input;

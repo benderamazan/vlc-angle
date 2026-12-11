@@ -1,0 +1,361 @@
+From a4d7caecc97f6bf285ce7c3a72a4286f54e3eaa6 Mon Sep 17 00:00:00 2001
+From: Codex <codex@openai.com>
+Date: Fri, 11 Dec 2026 14:57:23 +0100
+Subject: [PATCH 09/12] Toggle playback on Windows fullscreen video clicks
+
+---
+ modules/access/dvdnav.c                  | 45 ++++++++++++-
+ modules/gui/qt/components/controller.cpp | 23 ++++++-
+ modules/video_output/win32/events.c      | 84 ++++++++++++++++++++++++
+ 3 files changed, 146 insertions(+), 6 deletions(-)
+
+diff --git a/modules/access/dvdnav.c b/modules/access/dvdnav.c
+index 72c2bdb..fed2103 100644
+--- a/modules/access/dvdnav.c
++++ b/modules/access/dvdnav.c
+@@ -161,7 +161,9 @@ struct demux_sys_t
+     int         i_mux_rate;
+ 
+     /* event */
++    vlc_mutex_t vout_lock;
+     vout_thread_t *p_vout;
++    bool interactive_video;
+     struct
+     {
+         vlc_mutex_t lock;
+@@ -342,6 +344,8 @@ static int CommonOpen( vlc_object_t *p_this,
+     var_Create( p_demux->p_input, "highlight-forced-only", VLC_VAR_BOOL );
+ 
+     /* catch vout creation event */
++    p_sys->interactive_video = true;
++    vlc_mutex_init( &p_sys->vout_lock );
+     vlc_mutex_init( &p_sys->mouse.lock );
+     var_AddCallback( p_demux->p_input, "intf-event", EventIntf, p_demux );
+ 
+@@ -613,8 +617,10 @@ static void Close( vlc_object_t *p_this )
+         msg_Warn( p_sys->p_vout, "removing dangling mouse DVD callbacks" );
+         var_DelCallback( p_sys->p_vout, "mouse-moved", EventMouse, p_demux );
+         var_DelCallback( p_sys->p_vout, "mouse-clicked", EventMouse, p_demux );
++        var_Destroy( p_sys->p_vout, "dvd-interactive" );
+         vlc_object_release( p_sys->p_vout );
+     }
++    vlc_mutex_destroy( &p_sys->vout_lock );
+     vlc_mutex_destroy( &p_sys->mouse.lock );
+ 
+     /* Stop still image handler */
+@@ -930,6 +936,20 @@ static int ControlInternal( demux_t *p_demux, int i_query, ... )
+ 
+     return i_result;
+ }
++
++static void SetInteractiveVideo( demux_t *p_demux, bool interactive )
++{
++    demux_sys_t *p_sys = p_demux->p_sys;
++    vlc_mutex_lock( &p_sys->vout_lock );
++    if( p_sys->interactive_video != interactive )
++    {
++        p_sys->interactive_video = interactive;
++        if( p_sys->p_vout != NULL )
++            var_SetBool( p_sys->p_vout, "dvd-interactive", interactive );
++    }
++    vlc_mutex_unlock( &p_sys->vout_lock );
++}
++
+ /*****************************************************************************
+  * Demux:
+  *****************************************************************************/
+@@ -1137,6 +1157,7 @@ static int Demux( demux_t *p_demux )
+         msg_Dbg( p_demux, "     - vtsN=%d", event->new_vtsN );
+         msg_Dbg( p_demux, "     - domain=%d", event->new_domain );
+ 
++        SetInteractiveVideo( p_demux, true );
+         if( atomic_exchange( &p_sys->button_packet_valid, false ) )
+             ButtonUpdate( p_demux, false );
+         SetButtonStream( p_demux, 0 );
+@@ -1255,7 +1276,9 @@ static int Demux( demux_t *p_demux )
+         bool b_has_buttons = (p_pci->hli.hl_gi.hli_ss & 3) != 0 &&
+                              p_pci->hli.hl_gi.btn_ns > 0 &&
+                              p_pci->hli.hl_gi.btn_ns <= ARRAY_SIZE( p_pci->hli.btnit );
+-        if( b_has_buttons || dvdnav_is_domain_vts( p_sys->dvdnav ) == 1 )
++        const bool b_title = dvdnav_is_domain_vts( p_sys->dvdnav ) == 1;
++        SetInteractiveVideo( p_demux, b_has_buttons || !b_title );
++        if( b_has_buttons || b_title )
+             p_sys->b_retry_root_menu = false;
+         bool b_had_buttons = atomic_exchange( &p_sys->button_packet_valid,
+                                               b_has_buttons );
+@@ -1263,7 +1286,7 @@ static int Demux( demux_t *p_demux )
+             (p_pci->hli.hl_gi.hli_ss & 3) == 1 )
+         {
+             int i_button_spu_id = 0;
+-            if( b_has_buttons && dvdnav_is_domain_vts( p_sys->dvdnav ) )
++            if( b_has_buttons && b_title )
+             {
+                 /* Bit 7 means only forced graphics should be displayed. */
+                 const int i_spu = dvdnav_get_active_spu_stream( p_sys->dvdnav );
+@@ -1320,6 +1343,7 @@ static int Demux( demux_t *p_demux )
+ 
+     case DVDNAV_HOP_CHANNEL:
+         msg_Dbg( p_demux, "DVDNAV_HOP_CHANNEL" );
++        SetInteractiveVideo( p_demux, true );
+         if( atomic_exchange( &p_sys->button_packet_valid, false ) )
+             ButtonUpdate( p_demux, false );
+         SetButtonStream( p_demux, 0 );
+@@ -1890,19 +1914,34 @@ static int EventIntf( vlc_object_t *p_input, char const *psz_var,
+ 
+     if (val.i_int == INPUT_EVENT_VOUT)
+     {
++        vout_thread_t *vout = input_GetVout( (input_thread_t *)p_input );
++        vlc_mutex_lock( &p_sys->vout_lock );
++        if( p_sys->p_vout == vout )
++        {
++            vlc_mutex_unlock( &p_sys->vout_lock );
++            if( vout != NULL )
++                vlc_object_release( vout );
++            return VLC_SUCCESS;
++        }
++
+         if( p_sys->p_vout != NULL )
+         {
+             var_DelCallback( p_sys->p_vout, "mouse-moved", EventMouse, p_demux );
+             var_DelCallback( p_sys->p_vout, "mouse-clicked", EventMouse, p_demux );
++            var_Destroy( p_sys->p_vout, "dvd-interactive" );
+             vlc_object_release( p_sys->p_vout );
+         }
+ 
+-        p_sys->p_vout = input_GetVout( (input_thread_t *)p_input );
++        p_sys->p_vout = vout;
+         if( p_sys->p_vout != NULL )
+         {
++            var_Create( p_sys->p_vout, "dvd-interactive", VLC_VAR_BOOL );
++            var_SetBool( p_sys->p_vout, "dvd-interactive",
++                         p_sys->interactive_video );
+             var_AddCallback( p_sys->p_vout, "mouse-moved", EventMouse, p_demux );
+             var_AddCallback( p_sys->p_vout, "mouse-clicked", EventMouse, p_demux );
+         }
++        vlc_mutex_unlock( &p_sys->vout_lock );
+     }
+     (void) psz_var; (void) oldval;
+     return VLC_SUCCESS;
+diff --git a/modules/gui/qt/components/controller.cpp b/modules/gui/qt/components/controller.cpp
+index 876c9b0..e1bbb53 100644
+--- a/modules/gui/qt/components/controller.cpp
++++ b/modules/gui/qt/components/controller.cpp
+@@ -945,7 +945,11 @@ FullscreenControllerWidget::FullscreenControllerWidget( intf_thread_t *_p_i, QWi
+     connect( this, QOverload<bool>::of(&FullscreenControllerWidget::fullscreenChanged), THEMIM, &MainInputManager::changeFullscreen );
+ 
+     Q_ASSERT( _parent );
++#ifdef _WIN32
++    qApp->installEventFilter( this );
++#else
+     _parent->installEventFilter( this );
++#endif
+ }
+ 
+ void FullscreenControllerWidget::createMinimalLayout()
+@@ -1015,9 +1019,12 @@ void FullscreenControllerWidget::createMinimalLayout()
+ 
+ FullscreenControllerWidget::~FullscreenControllerWidget()
+ {
+-    QWidget *wParent = parentWidget();
+-    Q_ASSERT( wParent );
+-    wParent->removeEventFilter( this );
++    Q_ASSERT( parentWidget() );
++#ifdef _WIN32
++    qApp->removeEventFilter( this );
++#else
++    parentWidget()->removeEventFilter( this );
++#endif
+ 
+     if( !useMinimalLayout )
+     {
+@@ -1265,6 +1272,16 @@ bool FullscreenControllerWidget::eventFilter( QObject *watched, QEvent *event )
+     const QWidget *wParent = parentWidget();
+     Q_ASSERT( wParent );
+ 
++#ifdef _WIN32
++    if ( event->type() == QEvent::MouseButtonPress ||
++         event->type() == QEvent::MouseButtonDblClick || event->type() == QEvent::Wheel )
++    {
++        const QWidget *widget = qobject_cast<QWidget *>( watched );
++        if ( widget && ( widget == this || isAncestorOf( widget ) ) )
++            var_IncInteger( p_intf->obj.libvlc, "fullscreen-control-click-serial" );
++    }
++#endif
++
+     if ( watched == wParent && event->type() == QEvent::ActivationChange )
+     {
+         /* Hide if not active */
+diff --git a/modules/video_output/win32/events.c b/modules/video_output/win32/events.c
+index 0aad55f..7cdd5b9 100644
+--- a/modules/video_output/win32/events.c
++++ b/modules/video_output/win32/events.c
+@@ -34,6 +34,7 @@
+ #include "win32touch.h"
+ 
+ #include <vlc_common.h>
++#include <vlc_actions.h>
+ #include <vlc_vout_display.h>
+ #include <vlc_atomic.h>
+ 
+@@ -50,6 +51,7 @@
+  * Local prototypes.
+  *****************************************************************************/
+ #define WM_VLC_CHANGE_TEXT  (WM_APP + 1)
++#define VOUT_PLAY_CLICK_TIMER 1
+ 
+ struct event_thread_t
+ {
+@@ -72,6 +74,7 @@ struct event_thread_t
+     HCURSOR cursor_arrow;
+     HCURSOR cursor_empty;
+     unsigned button_pressed;
++    bool play_click_pressed;
+     vlc_tick_t hide_timeout;
+     vlc_tick_t last_moved;
+ 
+@@ -151,6 +154,19 @@ static inline bool isKeyEvent( WPARAM type )
+     return type >= WM_KEYFIRST &&
+            type <= WM_KEYLAST;
+ }
++
++static bool CanPlayClick( vout_display_t *vd )
++{
++    return var_InheritBool( vd, "fullscreen" ) &&
++           !var_GetBool( vd->obj.parent, "dvd-interactive" );
++}
++
++static bool IsPlayClickDrag( POINT start, POINT current )
++{
++    return labs( start.x - current.x ) >= GetSystemMetrics( SM_CXDRAG ) ||
++           labs( start.y - current.y ) >= GetSystemMetrics( SM_CYDRAG );
++}
++
+ /*****************************************************************************
+  * EventThread: Create video window & handle its messages
+  *****************************************************************************
+@@ -165,6 +181,9 @@ static void *EventThread( void *p_this )
+     vout_display_t *vd = p_event->vd;
+     MSG msg;
+     POINT old_mouse_pos = {0,0}, mouse_pos;
++    POINT play_click_start = {0, 0};
++    ULONGLONG play_click_deadline = 0;
++    int64_t controller_click_serial = 0;
+     int canc = vlc_savecancel ();
+ 
+     bool b_mouse_support = var_InheritBool( p_event->vd, "mouse-events" );
+@@ -189,6 +208,9 @@ static void *EventThread( void *p_this )
+         return NULL;
+     }
+ 
++    p_event->play_click_pressed = false;
++    var_Create( vd->obj.libvlc, "fullscreen-control-click-serial", VLC_VAR_INTEGER );
++
+     /* Main loop */
+     /* GetMessage will sleep if there's no message in the queue */
+     int wheel_delta = 0;
+@@ -237,10 +259,27 @@ static void *EventThread( void *p_this )
+             UpdateCursorMoved( p_event );
+         }
+ 
++        /* Any new gesture invalidates a pending click before other handlers run. */
++        if( msg.message == WM_LBUTTONDOWN || msg.message == WM_LBUTTONDBLCLK ||
++            msg.message == WM_RBUTTONDOWN || msg.message == WM_MBUTTONDOWN ||
++            msg.message == WM_MOUSEWHEEL || msg.message == WM_MOUSEHWHEEL ||
++            msg.message == WM_KEYDOWN || msg.message == WM_SYSKEYDOWN )
++        {
++            if( play_click_deadline )
++            {
++                KillTimer( p_event->hwnd, VOUT_PLAY_CLICK_TIMER );
++                play_click_deadline = 0;
++            }
++            p_event->play_click_pressed = false;
++        }
++
+         /* */
+         switch( msg.message )
+         {
+         case WM_MOUSEMOVE:
++            if( p_event->play_click_pressed && IsPlayClickDrag( play_click_start, msg.pt ) )
++                p_event->play_click_pressed = false;
++
+             vlc_mutex_lock( &p_event->lock );
+             place  = p_event->place;
+             source = p_event->source;
+@@ -265,11 +304,32 @@ static void *EventThread( void *p_this )
+             break;
+ 
+         case WM_LBUTTONDOWN:
++            if( !(msg.wParam & (MK_CONTROL | MK_SHIFT | MK_MBUTTON | MK_RBUTTON)) &&
++                !(GetKeyState( VK_MENU ) & 0x8000) && CanPlayClick( vd ) )
++            {
++                controller_click_serial = var_GetInteger( vd->obj.libvlc,
++                                                           "fullscreen-control-click-serial" );
++                play_click_start = msg.pt;
++                p_event->play_click_pressed = true;
++            }
+             MousePressed( p_event, msg.hwnd, MOUSE_BUTTON_LEFT );
+             break;
+         case WM_LBUTTONUP:
++        {
++            const bool play_click = p_event->play_click_pressed &&
++                                    !IsPlayClickDrag( play_click_start, msg.pt ) &&
++                                    CanPlayClick( vd );
++            p_event->play_click_pressed = false;
+             MouseReleased( p_event, MOUSE_BUTTON_LEFT );
++            if( play_click )
++            {
++                const UINT delay = GetDoubleClickTime();
++                const ULONGLONG deadline = GetTickCount64() + delay;
++                if( SetTimer( p_event->hwnd, VOUT_PLAY_CLICK_TIMER, delay, NULL ) )
++                    play_click_deadline = deadline;
++            }
+             break;
++        }
+         case WM_LBUTTONDBLCLK:
+             vout_display_SendEventMouseDoubleClick(vd);
+             break;
+@@ -378,6 +438,28 @@ static void *EventThread( void *p_this )
+             break;
+         }
+ 
++        case WM_TIMER:
++            if( msg.hwnd == p_event->hwnd && msg.wParam == VOUT_PLAY_CLICK_TIMER )
++            {
++                if( !play_click_deadline || GetTickCount64() < play_click_deadline )
++                    break;
++
++                KillTimer( msg.hwnd, VOUT_PLAY_CLICK_TIMER );
++                play_click_deadline = 0;
++
++                POINT cursor;
++                if( !GetCursorPos( &cursor ) )
++                    break;
++                const HWND target = WindowFromPoint( cursor );
++                if( (target == msg.hwnd || IsChild( msg.hwnd, target )) &&
++                    CanPlayClick( vd ) &&
++                    var_GetInteger( vd->obj.libvlc, "fullscreen-control-click-serial" ) ==
++                        controller_click_serial )
++                    var_SetInteger( vd->obj.libvlc, "key-action", ACTIONID_PLAY_PAUSE );
++                break;
++            }
++            /* fall through: dispatch other window timers to their callbacks */
++
+         default:
+             /* Messages we don't handle directly are dispatched to the
+              * window procedure */
+@@ -398,6 +480,7 @@ static void *EventThread( void *p_this )
+ 
+     msg_Dbg( vd, "Win32 Vout EventThread terminating" );
+ 
++    var_Destroy( vd->obj.libvlc, "fullscreen-control-click-serial" );
+     Win32VoutCloseWindow( p_event );
+     vlc_restorecancel(canc);
+     return NULL;
+@@ -948,6 +1031,7 @@ static long FAR PASCAL WinVoutEventProc( HWND hwnd, UINT message,
+ #endif
+     if( message == WM_CAPTURECHANGED )
+     {
++        p_event->play_click_pressed = false;
+         for( int button = 0; p_event->button_pressed; button++ )
+         {
+             unsigned m = 1 << button;

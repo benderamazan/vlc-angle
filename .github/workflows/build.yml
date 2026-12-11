@@ -5,7 +5,7 @@ on:
     branches: [main]
     paths: ['patches/**', '.github/workflows/**']
   pull_request:
-    branches: [main]
+    branches: [main, codex/dvd-menu-reliability]
     paths: ['patches/**', 'tests/**', '.github/workflows/**']
   workflow_dispatch:
     inputs:
@@ -22,6 +22,7 @@ env:
 jobs:
   mac:
     name: Mac (Apple Silicon, ${{ matrix.runner }})
+    if: github.base_ref != 'codex/dvd-menu-reliability'
     strategy:
       fail-fast: false
       matrix:

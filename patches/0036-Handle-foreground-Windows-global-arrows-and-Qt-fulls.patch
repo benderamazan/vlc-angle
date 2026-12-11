@@ -1,0 +1,168 @@
+From 3b3772ee908aabe21724b40545bf38e94463a297 Mon Sep 17 00:00:00 2001
+From: Codex <codex@openai.com>
+Date: Fri, 11 Dec 2026 18:25:20 +0100
+Subject: [PATCH] Handle foreground Windows global arrows and Qt fullscreen
+ state
+
+---
+ modules/control/globalhotkeys/win32.c | 14 ++++++++++++++
+ modules/gui/qt/main_interface.cpp     | 15 ++++++++-------
+ modules/gui/qt/main_interface.hpp     |  2 ++
+ src/misc/actions.c                    | 15 ++++++++++-----
+ 4 files changed, 34 insertions(+), 12 deletions(-)
+
+diff --git a/modules/control/globalhotkeys/win32.c b/modules/control/globalhotkeys/win32.c
+index f575735..48f4842 100644
+--- a/modules/control/globalhotkeys/win32.c
++++ b/modules/control/globalhotkeys/win32.c
+@@ -294,6 +294,20 @@ LRESULT CALLBACK WMHOTKEYPROC( HWND hwnd, UINT uMsg, WPARAM wParam,
+ 
+                 LONG_PTR ret = GetWindowLongPtr( hwnd, GWLP_USERDATA );
+                 intf_thread_t *p_intf = (intf_thread_t*)ret;
++
++                /* RegisterHotKey removes these keys from the normal window
++                 * message queue. Apply fullscreen commands when VLC is in front. */
++                const WORD key = HIWORD( lParam );
++                if( LOWORD( lParam ) == 0 && ( key == VK_LEFT || key == VK_RIGHT ) )
++                {
++                    DWORD process = 0;
++                    GetWindowThreadProcessId( GetForegroundWindow(), &process );
++                    if( process == GetCurrentProcessId() &&
++                        var_SetInteger( p_intf->obj.libvlc, "foreground-global-key-pressed",
++                                        key == VK_LEFT ? KEY_LEFT : KEY_RIGHT ) == VLC_SUCCESS )
++                        return 1;
++                }
++
+                 strcpy( psz_atomName, "key-" );
+ 
+                 if( !GlobalGetAtomNameA(
+diff --git a/modules/gui/qt/main_interface.cpp b/modules/gui/qt/main_interface.cpp
+index 43b7ca8..8831075 100644
+--- a/modules/gui/qt/main_interface.cpp
++++ b/modules/gui/qt/main_interface.cpp
+@@ -103,7 +103,7 @@ int MainInterface::filterFullscreenArrow( vlc_object_t *, const char *, vlc_valu
+         return VLC_SUCCESS;
+ 
+     vout_thread_t *vout = input_GetVout( input );
+-    if( vout && var_GetBool( vout, "fullscreen" ) )
++    if( vout && ( var_GetBool( vout, "fullscreen" ) || window->fullscreenWindow.load() ) )
+     {
+         const bool left = event->key == KEY_LEFT;
+         if( var_GetBool( vout, "dvd-interactive" ) )
+@@ -111,8 +111,7 @@ int MainInterface::filterFullscreenArrow( vlc_object_t *, const char *, vlc_valu
+             input_Control( input, left ? INPUT_NAV_LEFT : INPUT_NAV_RIGHT, NULL );
+             event->handled = true;
+         }
+-        else if( input_GetItem( input )->i_type == ITEM_TYPE_FILE &&
+-                 var_Type( input, "dvd-angle-next" ) == 0 &&
++        else if( var_Type( input, "dvd-angle-next" ) == 0 &&
+                  var_InheritInteger( window->p_intf, "qt-fullscreen-folder-order" ) != FOLDER_NAVIGATION_DISABLED )
+         {
+             char *uri = input_item_GetURI( input_GetItem( input ) );
+@@ -1564,6 +1563,8 @@ void MainInterface::changeEvent(QEvent *event)
+         QWindowStateChangeEvent *windowStateChangeEvent = static_cast<QWindowStateChangeEvent*>(event);
+         Qt::WindowStates newState = windowState();
+         Qt::WindowStates oldState = windowStateChangeEvent->oldState();
++        fullscreenWindow.store( newState.testFlag( Qt::WindowFullScreen ) &&
++                                !newState.testFlag( Qt::WindowMinimized ) );
+ 
+         /* b_maximizedView stores if the window was maximized before entering fullscreen.
+          * It is set when entering maximized mode, unset when leaving it to normal mode.
+@@ -1798,8 +1799,7 @@ void MainInterface::playAdjacentFolderFile( const QUrl &source, int direction )
+         return;
+ 
+     input_thread_t *input = THEMIM->getInput();
+-    if( !input || input_GetItem( input )->i_type != ITEM_TYPE_FILE ||
+-        var_Type( input, "dvd-angle-next" ) != 0 )
++    if( !input || var_Type( input, "dvd-angle-next" ) != 0 )
+         return;
+ 
+     vout_thread_t *vout = input_GetVout( input );
+@@ -1807,7 +1807,7 @@ void MainInterface::playAdjacentFolderFile( const QUrl &source, int direction )
+         return;
+     const bool fullscreen = var_GetBool( vout, "fullscreen" );
+     vlc_object_release( vout );
+-    if( !fullscreen )
++    if( !fullscreen && !fullscreenWindow.load() )
+         return;
+ 
+     char *uri = input_item_GetURI( input_GetItem( input ) );
+@@ -1845,7 +1845,8 @@ void MainInterface::playAdjacentFolderFile( const QUrl &source, int direction )
+     if( targetMrl.isEmpty() )
+         return;
+ 
+-    var_SetBool( THEPL, "fullscreen", true );
++    if( fullscreen )
++        var_SetBool( THEPL, "fullscreen", true );
+     {
+         const QByteArray targetUri = targetMrl.toUtf8();
+         vlc_playlist_locker lock( THEPL );
+diff --git a/modules/gui/qt/main_interface.hpp b/modules/gui/qt/main_interface.hpp
+index 5311854..1837436 100644
+--- a/modules/gui/qt/main_interface.hpp
++++ b/modules/gui/qt/main_interface.hpp
+@@ -31,6 +31,7 @@
+ 
+ #include <QSystemTrayIcon>
+ #include <QStackedWidget>
++#include <atomic>
+ 
+ #ifdef _WIN32
+ # include <shobjidl.h>
+@@ -205,6 +206,7 @@ protected:
+ 
+     static const Qt::Key kc[10]; /* easter eggs */
+     int i_kc_offset;
++    std::atomic_bool fullscreenWindow { false };
+ 
+     static int filterFullscreenArrow( vlc_object_t *, const char *,
+                                       vlc_value_t, vlc_value_t, void * );
+diff --git a/src/misc/actions.c b/src/misc/actions.c
+index 67177b8..b86808f 100644
+--- a/src/misc/actions.c
++++ b/src/misc/actions.c
+@@ -427,9 +427,9 @@ static int vlc_key_to_action (vlc_object_t *obj, const char *varname,
+     return var_SetInteger (obj, "key-action", (*pent)->action);
+ }
+ 
+-static int vlc_local_key_to_action (vlc_object_t *obj, const char *varname,
+-                                    vlc_value_t prevkey, vlc_value_t curkey,
+-                                    void *data)
++static int vlc_filtered_key_to_action (vlc_object_t *obj, const char *varname,
++                                       vlc_value_t prevkey, vlc_value_t curkey,
++                                       void *data)
+ {
+     if (curkey.i_int == KEY_LEFT || curkey.i_int == KEY_RIGHT)
+     {
+@@ -547,6 +547,7 @@ int libvlc_InternalActionsInit (libvlc_int_t *libvlc)
+ 
+     var_Create (obj, "key-pressed", VLC_VAR_INTEGER);
+     var_Create (obj, "global-key-pressed", VLC_VAR_INTEGER);
++    var_Create (obj, "foreground-global-key-pressed", VLC_VAR_INTEGER);
+     var_Create (obj, "key-action", VLC_VAR_INTEGER);
+ 
+     /* Initialize from configuration */
+@@ -580,9 +581,11 @@ int libvlc_InternalActionsInit (libvlc_int_t *libvlc)
+                          var_InheritInteger (obj, "hotkeys-y-wheel-mode"));
+ 
+     libvlc_priv(libvlc)->actions = as;
+-    var_AddCallback (obj, "key-pressed", vlc_local_key_to_action, &as->map);
++    var_AddCallback (obj, "key-pressed", vlc_filtered_key_to_action, &as->map);
+     var_AddCallback (obj, "global-key-pressed", vlc_key_to_action,
+                      &as->global_map);
++    var_AddCallback (obj, "foreground-global-key-pressed",
++                     vlc_filtered_key_to_action, &as->global_map);
+     return VLC_SUCCESS;
+ }
+ 
+@@ -599,7 +602,9 @@ void libvlc_InternalActionsClean (libvlc_int_t *libvlc)
+ 
+     var_DelCallback (libvlc, "global-key-pressed", vlc_key_to_action,
+                      &as->global_map);
+-    var_DelCallback (libvlc, "key-pressed", vlc_local_key_to_action, &as->map);
++    var_DelCallback (libvlc, "key-pressed", vlc_filtered_key_to_action, &as->map);
++    var_DelCallback (libvlc, "foreground-global-key-pressed",
++                     vlc_filtered_key_to_action, &as->global_map);
+ 
+     tdestroy (as->global_map, free);
+     tdestroy (as->map, free);

@@ -168,6 +168,8 @@ jobs:
           Expand-Archive -LiteralPath $archive.FullName -DestinationPath player
           $library = Get-ChildItem -Path player -Filter 'libvlc.dll' -Recurse | Select-Object -First 1
           python tests/check_dvd_iso.py $library.DirectoryName tests/interactive-iso9660-only.iso.gz
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          python tests/check_mp4_sample.py $library.FullName tests/zero-size-moov.mp4.gz
 
   release:
     needs: [mac, windows]

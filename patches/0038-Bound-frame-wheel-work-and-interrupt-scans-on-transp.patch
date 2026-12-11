@@ -1,0 +1,790 @@
+From e67a7a6d8656af7118e467cdabfffba0001d62ca Mon Sep 17 00:00:00 2001
+From: Codex <codex@openai.com>
+Date: Fri, 11 Dec 2026 18:29:10 +0100
+Subject: [PATCH] Bound frame wheel work and interrupt scans on transport input
+
+---
+ modules/control/hotkeys.c       |  14 +++-
+ src/input/decoder.c             |  65 ++++++++++++++-
+ src/input/decoder.h             |   4 +-
+ src/input/es_out.c              |  67 +++++++++++++---
+ src/input/es_out.h              |   2 +
+ src/input/es_out_timeshift.c    |   2 +
+ src/input/input.c               | 137 +++++++++++++++++++++++++++-----
+ src/input/input_internal.h      |   7 ++
+ src/input/var.c                 |   4 +
+ src/video_output/control.h      |   1 +
+ src/video_output/video_output.c |  13 ++-
+ src/video_output/vout_control.h |   1 +
+ 12 files changed, 277 insertions(+), 40 deletions(-)
+
+diff --git a/modules/control/hotkeys.c b/modules/control/hotkeys.c
+index 313324d..9a26657 100644
+--- a/modules/control/hotkeys.c
++++ b/modules/control/hotkeys.c
+@@ -602,8 +602,16 @@ static int PutAction( intf_thread_t *p_intf, input_thread_t *p_input,
+         case ACTIONID_FRAME_NEXT:
+             if( p_input )
+             {
+-                var_TriggerCallback( p_input, "frame-next" );
+-                DisplayMessage( p_vout, _("Next frame") );
++                if( p_vout && var_Type( p_vout, "dvd-interactive" ) )
++                {
++                    if( !var_GetBool( p_vout, "dvd-interactive" ) )
++                        var_SetInteger( p_input, "frame-step", 1 );
++                }
++                else
++                {
++                    var_TriggerCallback( p_input, "frame-next" );
++                    DisplayMessage( p_vout, _("Next frame") );
++                }
+             }
+             break;
+ 
+@@ -1040,6 +1048,8 @@ static int PutAction( intf_thread_t *p_intf, input_thread_t *p_input,
+         }
+ 
+         case ACTIONID_LEAVE_FULLSCREEN:
++            if( p_input )
++                var_TriggerCallback( p_input, "frame-step-cancel" );
+             if( p_vout )
+                 var_SetBool( p_vout, "fullscreen", false );
+             var_SetBool( p_playlist, "fullscreen", false );
+diff --git a/src/input/decoder.c b/src/input/decoder.c
+index 97e502c..b02b033 100644
+--- a/src/input/decoder.c
++++ b/src/input/decoder.c
+@@ -126,6 +126,8 @@ struct decoder_owner_sys_t
+     vlc_tick_t step_boundary;
+     picture_t *step_candidate;
+     bool step_backward;
++    unsigned step_generation;
++    bool step_canceled;
+     vlc_tick_t step_last_decoded_pts;
+     frame_step_cache_entry_t step_cache[FRAME_STEP_CACHE_COUNT];
+     unsigned step_cache_count;
+@@ -1040,8 +1042,18 @@ static void DecoderCacheFrame( decoder_owner_sys_t *owner, const picture_t *sour
+ 
+     /* Cache only software pictures close to this paused step. Hardware
+      * pictures pin reference surfaces, so only the decoder may retain those. */
++    vlc_tick_t window = CLOCK_FREQ / 4;
++    if( source->format.i_frame_rate && source->format.i_frame_rate_base )
++    {
++        /* Keep cache copies bounded at GoPro-style slow-motion timebases.
++         * Use this only to size the cache, never to choose a frame. */
++        const vlc_tick_t nominal = (vlc_tick_t)(FRAME_STEP_CACHE_COUNT + 2) *
++                                   CLOCK_FREQ * source->format.i_frame_rate_base /
++                                   source->format.i_frame_rate;
++        window = __MIN( window, nominal );
++    }
+     if( source->context != NULL || source->i_planes == 0 ||
+-        pts < owner->step_boundary - CLOCK_FREQ / 4 )
++        pts < owner->step_boundary - window )
+         return;
+ 
+     size_t bytes = 0;
+@@ -1087,6 +1099,19 @@ static int DecoderPlayVideo( decoder_t *p_dec, picture_t *p_picture,
+     bool prerolled;
+ 
+     vlc_mutex_lock( &p_owner->lock );
++    if( p_owner->step_canceled ||
++        (p_owner->step_generation != 0 &&
++         p_owner->step_generation != atomic_load( &input_priv(p_owner->p_input)->frame_step_generation )) )
++    {
++        vlc_fifo_Lock( p_owner->p_fifo );
++        if( p_owner->paused )
++            p_owner->frames_countdown = 0;
++        vlc_fifo_Unlock( p_owner->p_fifo );
++        vlc_mutex_unlock( &p_owner->lock );
++        picture_Release( p_picture );
++        return 0;
++    }
++
+     if( p_owner->step_boundary != VLC_TICK_INVALID )
+     {
+         /* A callback already running when the input requests a seek still
+@@ -1131,6 +1156,7 @@ static int DecoderPlayVideo( decoder_t *p_dec, picture_t *p_picture,
+             p_owner->step_candidate = NULL;
+         }
+         p_owner->step_boundary = VLC_TICK_INVALID;
++        p_owner->step_generation = 0;
+     }
+     else if( p_owner->i_preroll_end > p_picture->date )
+     {
+@@ -1762,9 +1788,12 @@ static void *DecoderThread( void *p_data )
+             picture_t *candidate = p_owner->step_candidate;
+             const bool restore = !p_owner->step_backward &&
+                                  p_owner->step_boundary != VLC_TICK_INVALID &&
+-                                 candidate != NULL;
++                                 candidate != NULL &&
++                                 (p_owner->step_generation == 0 ||
++                                  p_owner->step_generation == atomic_load( &input_priv(p_owner->p_input)->frame_step_generation ));
+             p_owner->step_candidate = NULL;
+             p_owner->step_boundary = VLC_TICK_INVALID;
++            p_owner->step_generation = 0;
+             if( restore )
+                 p_owner->i_preroll_end = INT64_MIN;
+             vlc_mutex_unlock( &p_owner->lock );
+@@ -1823,6 +1852,8 @@ static decoder_t * CreateDecoder( vlc_object_t *p_parent,
+     p_owner->step_boundary = VLC_TICK_INVALID;
+     p_owner->step_candidate = NULL;
+     p_owner->step_backward = false;
++    p_owner->step_generation = 0;
++    p_owner->step_canceled = false;
+     p_owner->step_last_decoded_pts = VLC_TICK_INVALID;
+     p_owner->step_cache_count = 0;
+     p_owner->step_cache_bytes = 0;
+@@ -2279,6 +2310,8 @@ void input_DecoderFlush( decoder_t *p_dec )
+ 
+     vlc_mutex_lock( &p_owner->lock );
+     p_owner->step_boundary = VLC_TICK_INVALID;
++    p_owner->step_generation = 0;
++    p_owner->step_canceled = false;
+     DecoderClearFrameCache( p_owner );
+     if( p_owner->step_candidate != NULL )
+     {
+@@ -2508,7 +2541,7 @@ bool input_DecoderStepBuffered( decoder_t *dec, vlc_tick_t current,
+ 
+     vlc_mutex_lock( &owner->lock );
+     vout_thread_t *vout = owner->p_vout;
+-    if( vout != NULL )
++    if( vout != NULL && !var_GetBool( vout, "dvd-interactive" ) )
+     {
+         for( unsigned i = 0; i < owner->step_cache_count; ++i )
+         {
+@@ -2528,13 +2561,37 @@ bool input_DecoderStepBuffered( decoder_t *dec, vlc_tick_t current,
+     return moved;
+ }
+ 
+-void input_DecoderSeekFrame( decoder_t *p_dec, vlc_tick_t boundary, bool backward )
++void input_DecoderCancelFramePreview( decoder_t *p_dec )
++{
++    decoder_owner_sys_t *owner = p_dec->p_owner;
++    vlc_mutex_lock( &owner->lock );
++    owner->step_canceled = owner->step_generation != 0;
++    owner->step_boundary = VLC_TICK_INVALID;
++    if( owner->step_candidate != NULL )
++    {
++        picture_Release( owner->step_candidate );
++        owner->step_candidate = NULL;
++    }
++
++    vlc_fifo_Lock( owner->p_fifo );
++    if( owner->paused )
++        owner->frames_countdown = 0;
++    vlc_fifo_Unlock( owner->p_fifo );
++    if( owner->p_vout != NULL )
++        vout_CancelFrameStep( owner->p_vout );
++    vlc_mutex_unlock( &owner->lock );
++}
++
++void input_DecoderSeekFrame( decoder_t *p_dec, vlc_tick_t boundary, bool backward,
++                             unsigned generation )
+ {
+     decoder_owner_sys_t *p_owner = p_dec->p_owner;
+ 
+     vlc_mutex_lock( &p_owner->lock );
+     p_owner->step_boundary = boundary;
+     p_owner->step_backward = backward;
++    p_owner->step_generation = generation;
++    p_owner->step_canceled = false;
+     vlc_mutex_unlock( &p_owner->lock );
+ }
+ 
+diff --git a/src/input/decoder.h b/src/input/decoder.h
+index 8522991..31f8afc 100644
+--- a/src/input/decoder.h
++++ b/src/input/decoder.h
+@@ -86,7 +86,9 @@ void input_DecoderGetCcDesc( decoder_t *, decoder_cc_desc_t * );
+ void input_DecoderFrameNext( decoder_t *p_dec, vlc_tick_t *pi_duration );
+ void input_DecoderRequestPicture( decoder_t *p_dec );
+ vlc_tick_t input_DecoderGetDisplayedMediaPts( decoder_t *p_dec, unsigned *serial );
+-void input_DecoderSeekFrame( decoder_t *p_dec, vlc_tick_t boundary, bool backward );
++void input_DecoderSeekFrame( decoder_t *p_dec, vlc_tick_t boundary, bool backward,
++                             unsigned generation );
++void input_DecoderCancelFramePreview( decoder_t *p_dec );
+ bool input_DecoderStepBuffered( decoder_t *, vlc_tick_t current, bool backward,
+                                 bool *ready_forward, bool allow_decode,
+                                 bool *needs_decode );
+diff --git a/src/input/es_out.c b/src/input/es_out.c
+index ce34536..8869d8f 100644
+--- a/src/input/es_out.c
++++ b/src/input/es_out.c
+@@ -164,6 +164,7 @@ struct es_out_sys_t
+     /* */
+     bool        b_paused;
+     es_out_id_t *p_next_frame_es;
++    es_out_id_t *p_buffered_step_es;
+     bool        b_frame_seek;
+     vlc_tick_t  i_pause_date;
+ 
+@@ -415,7 +416,7 @@ static vlc_tick_t EsOutGetWakeup( es_out_t *out )
+     if( !input_priv(p_input)->b_can_pace_control ||
+         input_priv(p_input)->b_out_pace_control ||
+         p_sys->b_buffering ||
+-        p_sys->p_next_frame_es != NULL )
++        p_sys->p_next_frame_es != NULL || p_sys->p_buffered_step_es != NULL )
+         return 0;
+ 
+     return input_clock_GetWakeup( p_sys->p_pgrm->p_clock );
+@@ -579,6 +580,7 @@ static void EsOutChangePause( es_out_t *out, bool b_paused, vlc_tick_t i_date )
+     }
+     else
+     {
++        p_sys->p_buffered_step_es = NULL;
+         if( p_sys->p_next_frame_es != NULL )
+             EsOutStopNextFrame( out );
+ 
+@@ -649,6 +651,7 @@ static void EsOutChangePosition( es_out_t *out )
+ 
+     p_sys->b_buffering = true;
+     p_sys->b_frame_seek = false;
++    p_sys->p_buffered_step_es = NULL;
+     p_sys->i_buffering_extra_initial = 0;
+     p_sys->i_buffering_extra_stream = 0;
+     p_sys->i_buffering_extra_system = 0;
+@@ -1830,6 +1833,8 @@ static void EsUnselect( es_out_t *out, es_out_id_t *es, bool b_update )
+ 
+     if( p_sys->p_next_frame_es == es )
+         EsOutStopNextFrame( out );
++    if( p_sys->p_buffered_step_es == es )
++        p_sys->p_buffered_step_es = NULL;
+ 
+     if( es->p_master )
+     {
+@@ -2772,14 +2777,13 @@ static int EsOutControlLocked( es_out_t *out, int i_query, va_list args )
+         *pb = p_sys->b_buffering;
+         if( p_sys->b_buffering )
+             *pb = true;
+-        else if( p_sys->p_next_frame_es != NULL )
++        else if( p_sys->p_next_frame_es != NULL || p_sys->p_buffered_step_es != NULL )
+         {
+-            /* The input thread will continue to call demux() if this control
+-             * returns true. In case of next-frame, ask the input thread to
+-             * continue to demux() until the vout has a picture to display. */
++            /* Let the input process enough demux packets for the paused frame. */
++            es_out_id_t *step = p_sys->p_next_frame_es != NULL
++                              ? p_sys->p_next_frame_es : p_sys->p_buffered_step_es;
+             assert( p_sys->b_paused );
+-            *pb = p_sys->p_next_frame_es->p_dec != NULL
+-                && input_DecoderIsEmpty( p_sys->p_next_frame_es->p_dec );
++            *pb = step->p_dec != NULL && input_DecoderIsEmpty( step->p_dec );
+         }
+         else
+             *pb = false;
+@@ -2853,16 +2857,19 @@ static int EsOutControlLocked( es_out_t *out, int i_query, va_list args )
+     }
+ 
+     case ES_OUT_BUFFERED_FRAME_DRAINED:
+-        return p_sys->p_next_frame_es != NULL && !p_sys->b_buffering &&
+-               p_sys->p_next_frame_es->p_dec != NULL &&
+-               input_DecoderIsEmpty( p_sys->p_next_frame_es->p_dec )
+-               ? VLC_SUCCESS : VLC_EGENERIC;
++    {
++        es_out_id_t *step = p_sys->p_next_frame_es != NULL
++                          ? p_sys->p_next_frame_es : p_sys->p_buffered_step_es;
++        return step != NULL && !p_sys->b_buffering && step->p_dec != NULL &&
++               input_DecoderIsEmpty( step->p_dec ) ? VLC_SUCCESS : VLC_EGENERIC;
++    }
+ 
+     case ES_OUT_STEP_BUFFERED_FRAME:
+     {
+         const vlc_tick_t pts = va_arg( args, vlc_tick_t );
+         const bool backward = va_arg( args, int );
+         bool *ready_forward = va_arg( args, bool * );
++        const bool preserve_tracks = va_arg( args, int );
+         es_out_id_t *es = p_sys->video.p_main_es;
+         if( es == NULL || es->p_dec == NULL )
+             return VLC_EGENERIC;
+@@ -2876,15 +2883,49 @@ static int EsOutControlLocked( es_out_t *out, int i_query, va_list args )
+         if( !needs_decode )
+             return VLC_EGENERIC;
+ 
+-        p_sys->p_next_frame_es = es;
++        if( preserve_tracks )
++            p_sys->p_buffered_step_es = es;
++        else
++            p_sys->p_next_frame_es = es;
+         input_DecoderRequestPicture( es->p_dec );
+         return VLC_SUCCESS;
+     }
+ 
++    case ES_OUT_FINISH_FRAME_PREVIEW:
++        p_sys->p_buffered_step_es = NULL;
++        return VLC_SUCCESS;
++
++    case ES_OUT_CANCEL_FRAME_PREVIEW:
++    {
++        es_out_id_t *es = p_sys->video.p_main_es;
++        if( es != NULL && es->p_dec != NULL )
++            input_DecoderCancelFramePreview( es->p_dec );
++
++        p_sys->p_next_frame_es = NULL;
++        p_sys->p_buffered_step_es = NULL;
++        if( p_sys->b_frame_seek && p_sys->b_buffering )
++        {
++            p_sys->b_buffering = false;
++            p_sys->i_preroll_end = -1;
++            input_SendEventCache( p_sys->p_input, 1.0 );
++            for( int i = 0; i < p_sys->i_es; ++i )
++            {
++                es_out_id_t *track = p_sys->es[i];
++                if( track->p_dec != NULL )
++                    input_DecoderStopWait( track->p_dec );
++                if( track->p_dec_record != NULL )
++                    input_DecoderStopWait( track->p_dec_record );
++            }
++        }
++        p_sys->b_frame_seek = false;
++        return VLC_SUCCESS;
++    }
++
+     case ES_OUT_SEEK_FRAME:
+     {
+         const vlc_tick_t boundary = va_arg( args, vlc_tick_t );
+         const bool backward = va_arg( args, int );
++        const unsigned generation = va_arg( args, unsigned );
+         es_out_id_t *es = p_sys->video.p_main_es;
+         if( es == NULL || es->p_dec == NULL )
+             return VLC_EGENERIC;
+@@ -2892,7 +2933,7 @@ static int EsOutControlLocked( es_out_t *out, int i_query, va_list args )
+         p_sys->p_next_frame_es = NULL;
+         p_sys->b_frame_seek = true;
+         p_sys->i_preroll_end = boundary;
+-        input_DecoderSeekFrame( es->p_dec, boundary, backward );
++        input_DecoderSeekFrame( es->p_dec, boundary, backward, generation );
+         return VLC_SUCCESS;
+     }
+ 
+diff --git a/src/input/es_out.h b/src/input/es_out.h
+index 18145a7..a66a743 100644
+--- a/src/input/es_out.h
++++ b/src/input/es_out.h
+@@ -77,6 +77,8 @@ enum es_out_query_private_e
+     /* Set next frame */
+     ES_OUT_GET_DISPLAYED_MEDIA_PTS,
+     ES_OUT_SEEK_FRAME,
++    ES_OUT_CANCEL_FRAME_PREVIEW,
++    ES_OUT_FINISH_FRAME_PREVIEW,
+     ES_OUT_STEP_BUFFERED_FRAME,
+     ES_OUT_BUFFERED_FRAME_DRAINED,
+     ES_OUT_SET_FRAME_NEXT,                          /*                          res=can fail */
+diff --git a/src/input/es_out_timeshift.c b/src/input/es_out_timeshift.c
+index 908bd91..2bc5fcc 100644
+--- a/src/input/es_out_timeshift.c
++++ b/src/input/es_out_timeshift.c
+@@ -721,6 +721,8 @@ static int ControlLocked( es_out_t *p_out, int i_query, va_list args )
+ 
+     case ES_OUT_GET_DISPLAYED_MEDIA_PTS:
+     case ES_OUT_SEEK_FRAME:
++    case ES_OUT_CANCEL_FRAME_PREVIEW:
++    case ES_OUT_FINISH_FRAME_PREVIEW:
+     case ES_OUT_STEP_BUFFERED_FRAME:
+     case ES_OUT_BUFFERED_FRAME_DRAINED:
+     case ES_OUT_GET_PCR_SYSTEM:
+diff --git a/src/input/input.c b/src/input/input.c
+index 0dbd5e9..d2086b5 100644
+--- a/src/input/input.c
++++ b/src/input/input.c
+@@ -69,7 +69,8 @@ static  int             Init    ( input_thread_t *p_input );
+ static void             End     ( input_thread_t *p_input );
+ static void             MainLoop( input_thread_t *p_input, bool b_interactive );
+ 
+-static inline int ControlPop( input_thread_t *, int *, vlc_value_t *, vlc_tick_t i_deadline, bool b_postpone_seek, bool step_pending );
++static inline int ControlPop( input_thread_t *, input_control_t *, vlc_tick_t i_deadline,
++                              bool b_postpone_seek, bool step_pending );
+ static void       ControlRelease( int i_type, vlc_value_t val );
+ static bool       ControlIsSeekRequest( int i_type );
+ static bool       Control( input_thread_t *, int, vlc_value_t );
+@@ -208,6 +209,7 @@ void input_Stop( input_thread_t *p_input )
+         ControlRelease( ctrl->i_type, ctrl->val );
+     }
+     sys->i_control = 0;
++    atomic_fetch_add( &sys->frame_step_generation, 1 );
+     sys->is_stopped = true;
+     vlc_cond_signal( &sys->wait_control );
+     vlc_mutex_unlock( &sys->lock_control );
+@@ -323,6 +325,10 @@ static input_thread_t *Create( vlc_object_t *p_parent, input_item_t *p_item,
+     priv->b_frame_step_seek = false;
+     priv->b_frame_step_forward_queue = false;
+     priv->frame_step_serial = 0;
++    priv->frame_step_active_generation = 0;
++    priv->frame_step_dispatch_generation = 0;
++    atomic_init( &priv->frame_step_generation, 1 );
++    priv->frame_step_direction = 0;
+     priv->frame_step_deadline = VLC_TICK_INVALID;
+     priv->i_rate = INPUT_RATE_DEFAULT;
+     memset( &priv->bookmark, 0, sizeof(priv->bookmark) );
+@@ -694,6 +700,14 @@ static bool FrameStepPending( input_thread_private_t *priv, vlc_tick_t now )
+     if( priv->frame_step_deadline == VLC_TICK_INVALID )
+         return false;
+ 
++    if( atomic_load( &priv->frame_step_generation ) != priv->frame_step_active_generation )
++    {
++        es_out_Control( priv->p_es_out, ES_OUT_CANCEL_FRAME_PREVIEW );
++        priv->b_frame_step_forward_queue = false;
++        priv->frame_step_deadline = VLC_TICK_INVALID;
++        return false;
++    }
++
+     unsigned serial;
+     vlc_tick_t pts;
+     if( now < priv->frame_step_deadline &&
+@@ -704,6 +718,7 @@ static bool FrameStepPending( input_thread_private_t *priv, vlc_tick_t now )
+         serial == priv->frame_step_serial )
+         return true;
+ 
++    es_out_Control( priv->p_es_out, ES_OUT_FINISH_FRAME_PREVIEW );
+     priv->frame_step_deadline = VLC_TICK_INVALID;
+     return false;
+ }
+@@ -818,10 +833,8 @@ static void MainLoop( input_thread_t *p_input, bool b_interactive )
+             if( step_pending && (i_deadline < 0 || i_deadline > now + 20000) )
+                 i_deadline = now + 20000;
+ 
+-            int i_type;
+-            vlc_value_t val;
+-
+-            if( ControlPop( p_input, &i_type, &val, i_deadline, b_postpone,
++            input_control_t command;
++            if( ControlPop( p_input, &command, i_deadline, b_postpone,
+                             step_pending ) )
+             {
+                 if( b_postpone && !step_pending )
+@@ -830,11 +843,12 @@ static void MainLoop( input_thread_t *p_input, bool b_interactive )
+             }
+ 
+ #ifndef NDEBUG
+-            msg_Dbg( p_input, "control type=%d", i_type );
++            msg_Dbg( p_input, "control type=%d", command.i_type );
+ #endif
+-            if( Control( p_input, i_type, val ) )
++            input_priv(p_input)->frame_step_dispatch_generation = command.step_generation;
++            if( Control( p_input, command.i_type, command.val ) )
+             {
+-                if( ControlIsSeekRequest( i_type ) )
++                if( ControlIsSeekRequest( command.i_type ) )
+                     i_last_seek_mdate = mdate();
+                 i_intf_update = 0;
+             }
+@@ -1625,12 +1639,53 @@ do { \
+ /*****************************************************************************
+  * Control
+  *****************************************************************************/
++static void InvalidateFrameStepsLocked( input_thread_private_t *sys )
++{
++    int remaining = 0;
++    for( int i = 0; i < sys->i_control; ++i )
++        if( sys->control[i].i_type != INPUT_CONTROL_STEP_FRAME )
++            sys->control[remaining++] = sys->control[i];
++
++    sys->i_control = remaining;
++    unsigned generation = atomic_load( &sys->frame_step_generation ) + 1;
++    atomic_store( &sys->frame_step_generation, generation ? generation : 1 );
++}
++
+ void input_ControlPush( input_thread_t *p_input,
+                         int i_type, vlc_value_t *p_val )
+ {
+     input_thread_private_t *sys = input_priv(p_input);
+ 
+     vlc_mutex_lock( &sys->lock_control );
++    if( !sys->is_stopped && i_type == INPUT_CONTROL_STEP_FRAME )
++    {
++        assert( p_val != NULL );
++        const int direction = p_val->i_int < 0 ? -1 : 1;
++        if( sys->frame_step_direction != direction )
++        {
++            InvalidateFrameStepsLocked( sys );
++            sys->frame_step_direction = direction;
++        }
++
++        /* Keep at most one waiting detent while the current picture decodes. */
++        for( int i = 0; i < sys->i_control; ++i )
++            if( sys->control[i].i_type == INPUT_CONTROL_STEP_FRAME )
++                goto unlock;
++    }
++    else if( !sys->is_stopped && sys->frame_step_direction != 0 &&
++             (i_type == INPUT_CONTROL_CANCEL_FRAME_STEP ||
++              i_type == INPUT_CONTROL_SET_STATE || i_type == INPUT_CONTROL_SET_RATE ||
++              i_type == INPUT_CONTROL_SET_PROGRAM || i_type == INPUT_CONTROL_SET_ES ||
++              ControlIsSeekRequest( i_type )) )
++    {
++        InvalidateFrameStepsLocked( sys );
++        sys->frame_step_direction = 0;
++        vlc_cond_signal( &sys->wait_control );
++    }
++
++    if( i_type == INPUT_CONTROL_CANCEL_FRAME_STEP )
++        goto unlock;
++
+     if( sys->is_stopped || sys->i_control >= INPUT_CONTROL_FIFO_SIZE )
+     {
+         if( sys->is_stopped )
+@@ -1646,6 +1701,7 @@ void input_ControlPush( input_thread_t *p_input,
+     {
+         input_control_t c;
+         c.i_type = i_type;
++        c.step_generation = atomic_load( &sys->frame_step_generation );
+         if( p_val )
+             c.val = *p_val;
+         else
+@@ -1655,6 +1711,7 @@ void input_ControlPush( input_thread_t *p_input,
+ 
+         vlc_cond_signal( &sys->wait_control );
+     }
++unlock:
+     vlc_mutex_unlock( &sys->lock_control );
+ }
+ 
+@@ -1694,7 +1751,7 @@ static int ControlGetReducedIndexLocked( input_thread_t *p_input )
+ 
+ 
+ static inline int ControlPop( input_thread_t *p_input,
+-                              int *pi_type, vlc_value_t *p_val,
++                              input_control_t *command,
+                               vlc_tick_t i_deadline, bool b_postpone_seek,
+                               bool step_pending )
+ {
+@@ -1734,8 +1791,7 @@ static inline int ControlPop( input_thread_t *p_input,
+     }
+ 
+     /* */
+-    *pi_type = p_sys->control[i_index].i_type;
+-    *p_val   = p_sys->control[i_index].val;
++    *command = p_sys->control[i_index];
+ 
+     p_sys->i_control -= i_index + 1;
+     if( p_sys->i_control > 0 )
+@@ -1832,7 +1888,7 @@ static bool ControlGetFrameTime( input_thread_private_t *priv, vlc_tick_t *pts,
+ }
+ 
+ static bool ControlSeekFrame( input_thread_t *input, vlc_tick_t pts,
+-                              vlc_tick_t time, bool backward )
++                              vlc_tick_t time, bool backward, unsigned generation )
+ {
+     input_thread_private_t *priv = input_priv( input );
+     demux_t *demux = priv->master->p_demux;
+@@ -1847,7 +1903,8 @@ static bool ControlSeekFrame( input_thread_t *input, vlc_tick_t pts,
+         return false;
+ 
+     if( es_out_SetTime( priv->p_es_out, -1 ) != VLC_SUCCESS ||
+-        es_out_Control( priv->p_es_out, ES_OUT_SEEK_FRAME, pts, backward ) != VLC_SUCCESS )
++        es_out_Control( priv->p_es_out, ES_OUT_SEEK_FRAME, pts, backward,
++                        generation ) != VLC_SUCCESS )
+         return false;
+ 
+     if( priv->i_slave > 0 )
+@@ -1881,7 +1938,7 @@ static void ControlUnpause( input_thread_t *p_input, vlc_tick_t i_control_date )
+     if( resume_frame )
+     {
+         priv->b_next_frame = false;
+-        ControlSeekFrame( p_input, step_pts - 1, step_time, false );
++        ControlSeekFrame( p_input, step_pts - 1, step_time, false, 0 );
+     }
+ 
+     /* Flush the paused seek before allowing the outputs to play again. */
+@@ -2469,9 +2526,50 @@ static bool Control( input_thread_t *p_input,
+         case INPUT_CONTROL_STEP_FRAME:
+         {
+             input_thread_private_t *priv = input_priv( p_input );
++            const unsigned generation = priv->frame_step_dispatch_generation;
++            if( generation != atomic_load( &priv->frame_step_generation ) )
++                break;
++
+             demux_t *demux = priv->master->p_demux;
+-            if( demux->s == NULL || !priv->b_can_pause || priv->b_recording ||
+-                (priv->p_item->i_type != ITEM_TYPE_FILE || priv->p_item->b_net) )
++            if( !priv->b_can_pause || priv->b_recording )
++                break;
++
++            const bool backward = val.i_int < 0;
++            const char *module = demux->p_module != NULL
++                               ? module_get_object( demux->p_module ) : "";
++            const bool dvd = strcmp( module, "dvdnav" ) == 0;
++            if( dvd )
++            {
++                vout_thread_t *vout = input_resource_HoldVout( priv->p_resource );
++                if( vout == NULL )
++                    break;
++                const bool menu = var_GetBool( vout, "dvd-interactive" );
++                vlc_object_release( vout );
++                if( backward || menu )
++                    break;
++
++                vlc_tick_t pts;
++                unsigned serial;
++                if( es_out_Control( priv->p_es_out, ES_OUT_GET_DISPLAYED_MEDIA_PTS,
++                                    &pts, &serial ) != VLC_SUCCESS )
++                    break;
++                if( priv->i_state == PLAYING_S )
++                    ControlPause( p_input, i_control_date );
++                bool ready_forward = true;
++                if( priv->i_state == PAUSE_S &&
++                    es_out_Control( priv->p_es_out, ES_OUT_STEP_BUFFERED_FRAME, pts,
++                                    false, &ready_forward, true ) == VLC_SUCCESS )
++                {
++                    priv->frame_step_serial = serial;
++                    priv->frame_step_active_generation = generation;
++                    priv->frame_step_deadline = i_control_date + 5 * CLOCK_FREQ;
++                    b_force_update = true;
++                }
++                break;
++            }
++
++            if( demux->s == NULL || priv->p_item->i_type != ITEM_TYPE_FILE ||
++                priv->p_item->b_net )
+                 break;
+ 
+             vlc_tick_t pts, time;
+@@ -2488,16 +2586,17 @@ static bool Control( input_thread_t *p_input,
+ 
+             if( seekable_frame )
+             {
+-                const bool backward = val.i_int < 0;
+                 bool buffered = es_out_Control( priv->p_es_out, ES_OUT_STEP_BUFFERED_FRAME,
+                                                pts, backward,
+-                                               &priv->b_frame_step_forward_queue ) == VLC_SUCCESS;
+-                if( buffered || ControlSeekFrame( p_input, pts, time, backward ) )
++                                               &priv->b_frame_step_forward_queue,
++                                               false ) == VLC_SUCCESS;
++                if( buffered || ControlSeekFrame( p_input, pts, time, backward, generation ) )
+                 {
+                     if( !buffered )
+                         priv->b_frame_step_forward_queue = !backward;
+                     priv->b_frame_step_seek = true;
+                     priv->frame_step_serial = serial;
++                    priv->frame_step_active_generation = generation;
+                     priv->frame_step_deadline = i_control_date + 5 * CLOCK_FREQ;
+                     b_force_update = true;
+                 }
+diff --git a/src/input/input_internal.h b/src/input/input_internal.h
+index ff6c60e..aae40e4 100644
+--- a/src/input/input_internal.h
++++ b/src/input/input_internal.h
+@@ -27,6 +27,7 @@
+ #include <stddef.h>
+ 
+ #include <vlc_access.h>
++#include <vlc_atomic.h>
+ #include <vlc_demux.h>
+ #include <vlc_input.h>
+ #include <vlc_viewpoint.h>
+@@ -79,6 +80,7 @@ typedef struct
+ {
+     int         i_type;
+     vlc_value_t val;
++    unsigned    step_generation;
+ } input_control_t;
+ 
+ /** Private input fields */
+@@ -101,6 +103,10 @@ typedef struct input_thread_private_t
+     bool        b_frame_step_seek;
+     bool        b_frame_step_forward_queue;
+     unsigned    frame_step_serial;
++    unsigned    frame_step_active_generation;
++    unsigned    frame_step_dispatch_generation;
++    atomic_uint frame_step_generation;
++    int         frame_step_direction; /* Protected by lock_control. */
+     vlc_tick_t  frame_step_deadline;
+     int         i_rate;
+ 
+@@ -237,6 +243,7 @@ enum input_control_e
+ 
+     INPUT_CONTROL_SET_FRAME_NEXT,
+     INPUT_CONTROL_STEP_FRAME,
++    INPUT_CONTROL_CANCEL_FRAME_STEP,
+ 
+     INPUT_CONTROL_SET_RENDERER,
+ };
+diff --git a/src/input/var.c b/src/input/var.c
+index f223609..c8fa9d8 100644
+--- a/src/input/var.c
++++ b/src/input/var.c
+@@ -109,6 +109,7 @@ static const vlc_input_callback_t p_input_callbacks[] =
+     CALLBACK( "record", RecordCallback ),
+     CALLBACK( "frame-next", FrameNextCallback ),
+     CALLBACK( "frame-step", FrameNextCallback ),
++    CALLBACK( "frame-step-cancel", FrameNextCallback ),
+ 
+     CALLBACK( NULL, NULL )
+ };
+@@ -142,6 +143,7 @@ void input_ControlVarInit ( input_thread_t *p_input )
+ 
+     var_Create( p_input, "frame-next", VLC_VAR_VOID );
+     var_Create( p_input, "frame-step", VLC_VAR_INTEGER );
++    var_Create( p_input, "frame-step-cancel", VLC_VAR_VOID );
+ 
+     /* Position */
+     var_Create( p_input, "position",  VLC_VAR_FLOAT );
+@@ -849,6 +851,8 @@ static int FrameNextCallback( vlc_object_t *p_this, char const *psz_cmd,
+ 
+     if( strcmp( psz_cmd, "frame-step" ) == 0 )
+         input_ControlPush( p_input, INPUT_CONTROL_STEP_FRAME, &newval );
++    else if( strcmp( psz_cmd, "frame-step-cancel" ) == 0 )
++        input_ControlPush( p_input, INPUT_CONTROL_CANCEL_FRAME_STEP, NULL );
+     else
+         input_ControlPush( p_input, INPUT_CONTROL_SET_FRAME_NEXT, NULL );
+ 
+diff --git a/src/video_output/control.h b/src/video_output/control.h
+index 5d37e2d..feb1c3f 100644
+--- a/src/video_output/control.h
++++ b/src/video_output/control.h
+@@ -53,6 +53,7 @@ enum {
+     VOUT_CONTROL_STEP,                  /* time_ptr */
+     VOUT_CONTROL_STEP_PICTURE,          /* picture */
+     VOUT_CONTROL_STEP_READY,            /* step */
++    VOUT_CONTROL_STEP_CANCEL,
+ 
+     VOUT_CONTROL_FULLSCREEN,            /* bool */
+     VOUT_CONTROL_WINDOW_STATE,          /* unsigned */
+diff --git a/src/video_output/video_output.c b/src/video_output/video_output.c
+index 710efd5..8b6deeb 100644
+--- a/src/video_output/video_output.c
++++ b/src/video_output/video_output.c
+@@ -430,6 +430,11 @@ bool vout_StepReadyPicture(vout_thread_t *vout, vlc_tick_t expected_pts,
+     return shown;
+ }
+ 
++void vout_CancelFrameStep(vout_thread_t *vout)
++{
++    vout_control_PushVoid(&vout->p->control, VOUT_CONTROL_STEP_CANCEL);
++}
++
+ void vout_DisplayTitle(vout_thread_t *vout, const char *title)
+ {
+     assert(title);
+@@ -1263,7 +1268,10 @@ static int ThreadDisplayPicture(vout_thread_t *vout, vlc_tick_t *deadline)
+ {
+     bool paused = vout->p->pause.is_on;
+     const vlc_tick_t requested = vout->p->step.requested_pts;
+-    if (deadline && requested != VLC_TICK_INVALID && paused &&
++    if (deadline && requested != VLC_TICK_INVALID &&
++        var_GetBool(vout, "dvd-interactive"))
++        vout->p->step.requested_pts = VLC_TICK_INVALID;
++    else if (deadline && requested != VLC_TICK_INVALID && paused &&
+         vout->p->displayed.current != NULL &&
+         vout->p->displayed.current->media_pts == requested) {
+         if (vout->p->displayed.next == NULL)
+@@ -1866,6 +1874,9 @@ static int ThreadControl(vout_thread_t *vout, vout_control_cmd_t cmd)
+             *cmd.u.step.shown = ThreadDisplayPicture(vout, NULL) == VLC_SUCCESS;
+         break;
+     }
++    case VOUT_CONTROL_STEP_CANCEL:
++        vout->p->step.requested_pts = VLC_TICK_INVALID;
++        break;
+     case VOUT_CONTROL_FULLSCREEN:
+         ThreadChangeFullscreen(vout, cmd.u.boolean);
+         break;
+diff --git a/src/video_output/vout_control.h b/src/video_output/vout_control.h
+index ff51a41..1102a15 100644
+--- a/src/video_output/vout_control.h
++++ b/src/video_output/vout_control.h
+@@ -62,6 +62,7 @@ void vout_Cancel( vout_thread_t *p_vout, bool b_canceled );
+ void vout_NextPicture( vout_thread_t *p_vout, vlc_tick_t *pi_duration );
+ vlc_tick_t vout_GetDisplayedMediaPts( vout_thread_t *p_vout, unsigned *serial );
+ bool vout_DisplayCachedPicture( vout_thread_t *vout, const picture_t *cached );
++void vout_CancelFrameStep( vout_thread_t *vout );
+ bool vout_StepReadyPicture( vout_thread_t *vout, vlc_tick_t expected_pts,
+                             bool allow_decode, bool *needs_decode );
+ 

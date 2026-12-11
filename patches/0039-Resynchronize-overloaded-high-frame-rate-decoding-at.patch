@@ -1,0 +1,168 @@
+From 4f475c03aa1d91649811df0eb8c5b37626bafddc Mon Sep 17 00:00:00 2001
+From: Codex <codex@openai.com>
+Date: Fri, 11 Dec 2026 18:29:27 +0100
+Subject: [PATCH] Resynchronize overloaded high-frame-rate decoding at clean
+ IDRs
+
+---
+ modules/codec/avcodec/video.c | 91 +++++++++++++++++++++++++++++++++--
+ 1 file changed, 86 insertions(+), 5 deletions(-)
+
+diff --git a/modules/codec/avcodec/video.c b/modules/codec/avcodec/video.c
+index e2543b6..1ab8f4b 100644
+--- a/modules/codec/avcodec/video.c
++++ b/modules/codec/avcodec/video.c
+@@ -49,6 +49,9 @@
+ 
+ #include "../../packetizer/av1_obu.h"
+ #include "../../packetizer/av1.h"
++#include "../../packetizer/hxxx_nal.h"
++#include "../../packetizer/h264_nal.h"
++#include "../../packetizer/hevc_nal.h"
+ #include "../codec/cc.h"
+ 
+ /*****************************************************************************
+@@ -70,6 +73,7 @@ struct decoder_sys_t
+     bool b_show_corrupted;
+     bool b_from_preroll;
+     bool b_hardware_only;
++    bool b_waiting_for_idr;
+     enum AVDiscard i_skip_frame;
+ 
+     /* how many decoded frames are late */
+@@ -855,6 +859,7 @@ static void Flush( decoder_t *p_dec )
+ 
+     date_Set(&p_sys->pts, VLC_TICK_INVALID); /* To make sure we recover properly */
+     p_sys->i_late_frames = 0;
++    p_sys->b_waiting_for_idr = false;
+     p_sys->b_draining = false;
+     cc_Flush( &p_sys->cc );
+ 
+@@ -893,7 +898,8 @@ static bool check_block_validity( decoder_sys_t *p_sys, block_t *block )
+     return true;
+ }
+ 
+-static bool check_block_being_late( decoder_sys_t *p_sys, block_t *block, vlc_tick_t current_time)
++static bool check_block_being_late( decoder_sys_t *p_sys, block_t *block,
++                                  vlc_tick_t current_time, bool preserve_references )
+ {
+     if( !block )
+         return false;
+@@ -907,7 +913,7 @@ static bool check_block_being_late( decoder_sys_t *p_sys, block_t *block, vlc_ti
+         p_sys->i_last_late_delay = INT64_MAX;
+     }
+ 
+-    if( p_sys->i_late_frames <= 0 )
++    if( preserve_references || p_sys->i_late_frames <= 0 )
+         return false;
+ 
+     if( current_time - p_sys->i_late_frames_start > (5*CLOCK_FREQ))
+@@ -942,6 +948,60 @@ static bool check_frame_should_be_dropped( decoder_sys_t *p_sys, AVCodecContext
+     return false;
+ }
+ 
++static bool packet_has_idr( const AVCodecContext *context, const block_t *block )
++{
++    const bool hevc = context->codec_id == AV_CODEC_ID_HEVC;
++    const uint8_t *extra = context->extradata;
++    const size_t extra_size = context->extradata_size;
++    uint8_t length_size = 0;
++    if( hevc && hevc_ishvcC( extra, extra_size ) )
++        length_size = hevc_getNALLengthSize( extra );
++    else if( !hevc && extra_size >= H264_MIN_AVCC_SIZE && extra[0] == 1 )
++        length_size = (extra[4] & 3) + 1;
++
++    hxxx_iterator_ctx_t iterator;
++    hxxx_iterator_init( &iterator, block->p_buffer, block->i_buffer, length_size );
++    const uint8_t *nal;
++    size_t size;
++    while( length_size ? hxxx_iterate_next( &iterator, &nal, &size )
++                       : hxxx_annexb_iterate_next( &iterator, &nal, &size ) )
++    {
++        if( hevc && size >= 2 && hevc_getNALLayer( nal ) == 0 )
++        {
++            const uint8_t type = hevc_getNALType( nal );
++            if( type == HEVC_NAL_IDR_W_RADL || type == HEVC_NAL_IDR_N_LP )
++                return true;
++        }
++        else if( !hevc && size > 0 && (nal[0] & 0x1f) == H264_NAL_SLICE_IDR )
++            return true;
++    }
++    return false;
++}
++
++static bool skip_late_video_gop( decoder_t *dec, block_t *block, vlc_tick_t now )
++{
++    decoder_sys_t *sys = dec->p_sys;
++    if( !block || (!sys->b_waiting_for_idr && sys->i_late_frames <= 4) )
++        return false;
++
++    const vlc_tick_t pts = block->i_pts > VLC_TICK_INVALID ? block->i_pts : block->i_dts;
++    const vlc_tick_t date = decoder_GetDisplayDate( dec, pts );
++    const bool timed = date > VLC_TICK_INVALID;
++    if( !sys->b_waiting_for_idr && (!timed || now - date <= VLC_TICK_FROM_MS(120)) )
++        return false;
++
++    /* Leave the old picture on screen until the next usable IDR instead
++     * of feeding pictures whose references we discarded to the decoder. */
++    if( (!timed || date >= now) && packet_has_idr( sys->p_context, block ) )
++    {
++        Flush( dec );
++        return false;
++    }
++
++    sys->b_waiting_for_idr = true;
++    return true;
++}
++
+ static vlc_tick_t interpolate_next_pts( decoder_t *p_dec, AVFrame *frame )
+ {
+     decoder_sys_t *p_sys = p_dec->p_sys;
+@@ -1146,7 +1206,16 @@ static picture_t *DecodeBlock( decoder_t *p_dec, block_t **pp_block, bool *error
+         return NULL;
+ 
+     current_time = mdate();
+-    if( p_dec->b_frame_drop_allowed &&  check_block_being_late( p_sys, p_block, current_time) )
++    const video_format_t *video = &p_dec->fmt_in.video;
++    /* A short delay makes many pictures late in high-speed recordings.
++     * Discarding compressed packets here can also discard reference frames
++     * and corrupt every dependent picture until the next random access point. */
++    const bool preserve_references = (p_context->codec_id == AV_CODEC_ID_H264 ||
++                                      p_context->codec_id == AV_CODEC_ID_HEVC) &&
++                                     video->i_frame_rate_base > 0 &&
++                                     video->i_frame_rate >= UINT64_C(120) * video->i_frame_rate_base;
++    if( p_dec->b_frame_drop_allowed &&
++        check_block_being_late( p_sys, p_block, current_time, preserve_references ) )
+     {
+         msg_Err( p_dec, "more than 5 seconds of late video -> "
+                  "dropping frame (computer too slow ?)" );
+@@ -1170,8 +1239,14 @@ static picture_t *DecodeBlock( decoder_t *p_dec, block_t **pp_block, bool *error
+ 
+         /* Check also if we should/can drop the block and move to next block
+             as trying to catchup the speed*/
+-        if( p_dec->b_frame_drop_allowed &&
+-            check_frame_should_be_dropped( p_sys, p_context, &b_need_output_picture ) )
++        if( p_dec->b_frame_drop_allowed && preserve_references && p_sys->i_late_frames > 4 )
++        {
++            /* Let libavcodec identify disposable pictures. The vout can
++             * still drop decoded pictures that miss their presentation time. */
++            p_context->skip_frame = __MAX( p_context->skip_frame, AVDISCARD_NONREF );
++        }
++        else if( p_dec->b_frame_drop_allowed && !preserve_references &&
++                 check_frame_should_be_dropped( p_sys, p_context, &b_need_output_picture ) )
+         {
+             if( p_block )
+                 block_Release( p_block );
+@@ -1179,6 +1254,12 @@ static picture_t *DecodeBlock( decoder_t *p_dec, block_t **pp_block, bool *error
+             return NULL;
+         }
+     }
++    if( p_dec->b_frame_drop_allowed && preserve_references && p_sys->b_hurry_up &&
++        skip_late_video_gop( p_dec, p_block, current_time ) )
++    {
++        block_Release( p_block );
++        return NULL;
++    }
+     if( !b_need_output_picture )
+     {
+         p_context->skip_frame = __MAX( p_context->skip_frame,

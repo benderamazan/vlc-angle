@@ -1,0 +1,28 @@
+From 625c70a2a79775ccc1bc9a581a6af39c5b8ad23e Mon Sep 17 00:00:00 2001
+From: Codex <codex@openai.com>
+Date: Fri, 11 Dec 2026 18:33:03 +0100
+Subject: [PATCH] Keep paused seek frame allowance across an in-flight decoder
+ flush
+
+---
+ src/input/decoder.c | 7 +++++++
+ 1 file changed, 7 insertions(+)
+
+diff --git a/src/input/decoder.c b/src/input/decoder.c
+index b02b033..c071277 100644
+--- a/src/input/decoder.c
++++ b/src/input/decoder.c
+@@ -1214,6 +1214,13 @@ static int DecoderPlayVideo( decoder_t *p_dec, picture_t *p_picture,
+     /* FIXME: The *input* FIFO should not be locked here. This will not work
+      * properly if/when pictures are queued asynchronously. */
+     vlc_fifo_Lock( p_owner->p_fifo );
++    if( p_owner->flushing )
++    {
++        /* This callback belongs to the old timeline. Leave the paused
++         * seek's frame allowance for its first new decoded picture. */
++        vlc_fifo_Unlock( p_owner->p_fifo );
++        goto discard;
++    }
+     if( unlikely(p_owner->paused) && likely(p_owner->frames_countdown > 0) )
+         p_owner->frames_countdown--;
+     vlc_fifo_Unlock( p_owner->p_fifo );

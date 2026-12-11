@@ -23,9 +23,11 @@ U Windows verziji VLC može da otvori `VIDEO_TS` i preko privremeno montiranog
 ISO-a kada direktno čitanje slike diska ne uspe. Ako taj pristup nije dostupan,
 u Exploreru možeš montirati ISO i u VLC-u izabrati montirani DVD uređaj.
 
-VLC prati redosled koji je autor diska zadao, pa se uvod može pustiti pre prvog menija.
-Za pokušaj preskakanja uvoda uključi *Start directly in menu* u podešavanjima modula
-*DVD with menus*. Dugmad i isticanje u meniju ne zahtevaju izbor trake titlova.
+Podešavanje *Start directly in menu* u modulu *DVD with menus* uključeno je
+podrazumevano. VLC pokušava da preskoči uvod i otvori glavni meni. Ako početni
+meni bez dugmadi traži dugo zadržavanje slike, VLC pokušava da otvori drugi
+glavni meni diska. Isključi podešavanje ako želiš da odgledaš autorski uvod.
+Dugmad i isticanje u meniju rade i kada je obična traka titlova isključena.
 
 ## Instalacija
 

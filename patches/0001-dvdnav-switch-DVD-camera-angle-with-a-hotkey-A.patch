@@ -1,9 +1,10 @@
-From 98d7039a48fef9ee1e3da62751a3173ee3cdd174 Mon Sep 17 00:00:00 2001
+From ca9e2481fa0b36c40d9bd152cd61c7e6476cf2ed Mon Sep 17 00:00:00 2001
 From: Claude <claude@local>
 Date: Fri, 11 Dec 2026 09:22:07 +0100
-Subject: [PATCH] dvdnav: switch DVD camera angle with a hotkey (A)
+Subject: [PATCH] dvdnav: switch DVD camera angle with a hotkey (U)
 
-- new hotkey action key-angle-next (default A); aspect ratio moves to Alt+A
+- new hotkey action key-angle-next, default U (a key VLC does not use on
+  any platform); changeable in Preferences > Hotkeys
 - dvdnav: cycle through the angles of a multi-angle title with
   dvdnav_angle_change(), on-screen 'Angle n/m'
 - dvdnav: the 'DVD angle' preference (dvdnav-angle) is now applied
@@ -11,9 +12,9 @@ Subject: [PATCH] dvdnav: switch DVD camera angle with a hotkey (A)
  include/vlc_actions.h     |   2 +
  modules/access/dvdnav.c   | 106 ++++++++++++++++++++++++++++++++++++++
  modules/control/hotkeys.c |   6 +++
- src/libvlc-module.c       |  10 +++-
+ src/libvlc-module.c       |   6 +++
  src/misc/actions.c        |   1 +
- 5 files changed, 123 insertions(+), 2 deletions(-)
+ 5 files changed, 121 insertions(+)
 
 diff --git a/include/vlc_actions.h b/include/vlc_actions.h
 index 404c166..9fa7221 100644
@@ -219,7 +220,7 @@ index 4f40182..9531599 100644
              if( p_input )
                  input_Control( p_input, INPUT_NAV_ACTIVATE, NULL );
 diff --git a/src/libvlc-module.c b/src/libvlc-module.c
-index 5634252..775da59 100644
+index 5634252..0c7e408 100644
 --- a/src/libvlc-module.c
 +++ b/src/libvlc-module.c
 @@ -1302,6 +1302,8 @@ static const char *const mouse_wheel_texts[] = {
@@ -231,23 +232,19 @@ index 5634252..775da59 100644
  #define DISC_MENU_TEXT N_("Go to the DVD menu")
  #define DISC_MENU_LONGTEXT N_("Select the key to take you to the DVD menu")
  #define TITLE_PREV_TEXT N_("Select previous DVD title")
-@@ -2270,7 +2272,8 @@ vlc_module_begin ()
- #   define KEY_SUBTITLE_REVTRACK  "Alt+s"
+@@ -2271,6 +2273,7 @@ vlc_module_begin ()
  #   define KEY_PROGRAM_SID_NEXT   "x"
  #   define KEY_PROGRAM_SID_PREV   "Shift+x"
--#   define KEY_ASPECT_RATIO       "a"
-+#   define KEY_ASPECT_RATIO       "Alt+a"
-+#   define KEY_DVD_ANGLE_NEXT     "a"
+ #   define KEY_ASPECT_RATIO       "a"
++#   define KEY_DVD_ANGLE_NEXT     "u"
  #   define KEY_CROP               "c"
  #   define KEY_TOGGLE_AUTOSCALE   "o"
  #   define KEY_SCALE_UP           "Alt+o"
-@@ -2413,7 +2416,8 @@ vlc_module_begin ()
- #   define KEY_SUBTITLE_REVTRACK  "Alt+v"
+@@ -2414,6 +2417,7 @@ vlc_module_begin ()
  #   define KEY_PROGRAM_SID_NEXT   "x"
  #   define KEY_PROGRAM_SID_PREV   "Shift+x"
--#   define KEY_ASPECT_RATIO       "a"
-+#   define KEY_ASPECT_RATIO       "Alt+a"
-+#   define KEY_DVD_ANGLE_NEXT     "a"
+ #   define KEY_ASPECT_RATIO       "a"
++#   define KEY_DVD_ANGLE_NEXT     "u"
  #   define KEY_CROP               "c"
  #   define KEY_TOGGLE_AUTOSCALE   "o"
  #   define KEY_SCALE_UP           "Alt+o"

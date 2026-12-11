@@ -8,7 +8,7 @@ from pathlib import Path
 
 from check_windows_controls import LEFT, RIGHT, VIDEO_WINDOW_CLASS, send_key, windows
 from check_windows_dvd_ui import MK_LBUTTON, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE
-from check_windows_dvd_ui import message, point, remote_connect, remote_port, snapshot_pixels
+from check_windows_dvd_ui import message, point, read_pixels, remote_connect, remote_port, set_foreground, snapshot_pixels
 
 
 def color_family(color):
@@ -42,7 +42,7 @@ class Player:
     def video(self):
         return self.find(VIDEO_WINDOW_CLASS)
 
-    def snapshot(self, locations):
+    def snapshot(self, locations, timeout=2):
         existing = set(self.folder.glob("*.png"))
         wait_for("video window disappeared", self.video)
         self.remote.sendall(b'snapshot\n')
@@ -55,7 +55,7 @@ class Player:
                     continue
             return None
 
-        return wait_for("VLC has not saved a snapshot", read, 2)
+        return wait_for("VLC has not saved a snapshot", read, timeout)
 
     def open(self, expected):
         wait_for(f"player did not show {expected}", lambda: self.qt(f"{expected}.mp4 - VLC media player"))
@@ -105,7 +105,11 @@ def verify(exe, folder, check, strict):
 
 def folder_speed(player, strict):
     sample = [(0.05, 0.15)]
-    expected = player.snapshot(sample)[0]
+    set_foreground(player.qt())
+    initial = player.snapshot(sample)[0]
+    screen = read_pixels(player.video(), sample)
+    direct = screen is not None and color_family(screen[0]) == initial
+    print(f"Folder timing observation: {'screen pixels' if direct else 'decoded snapshots'}", flush=True)
     elapsed = []
 
     for index in range(6):
@@ -117,13 +121,19 @@ def folder_speed(player, strict):
         player.open("04-sample" if right else "03-sample")
 
         def changed():
-            try:
-                color = player.snapshot(sample)[0]
-                return color if color != expected else None
-            except RuntimeError:
+            expected = (1,) if right else (0,)
+            window = player.video()
+            if direct and window is not None:
+                screen = read_pixels(window, sample)
+                if screen and color_family(screen[0]) == expected:
+                    return True
                 return None
+            try:
+                return player.snapshot(sample, timeout=0.31)[0] == expected
+            except RuntimeError:
+                return False
 
-        expected = wait_for("no new picture after folder arrow", changed)
+        wait_for("no new picture after folder arrow", changed)
         elapsed.append((time.monotonic() - start) * 1000)
 
     print("Folder arrows to a new decoded picture in milliseconds: "

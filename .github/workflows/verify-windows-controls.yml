@@ -1,4 +1,4 @@
-name: Verify new Windows VLC controls
+name: Measure old and new Windows folder navigation
 on:
   push:
     branches: [codex/windows-controls-validation]
@@ -6,22 +6,17 @@ permissions:
   contents: read
   actions: read
 jobs:
-  dvd:
+  files:
     strategy:
       fail-fast: false
       matrix:
         include:
-          - output: direct3d11
-            disc: bov
-            fixture: numbered-bov.iso.gz
-          - output: wingdi
-            disc: iso
-            fixture: numbered-dvd-frames.iso.gz
-          - output: direct3d9
-            disc: simple
-            fixture: numbered-dvd-frames.iso.gz
+          - build: previous
+            run: 48853614272
+          - build: current
+            run: 48868146080
     runs-on: windows-latest
-    timeout-minutes: 6
+    timeout-minutes: 5
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
@@ -31,38 +26,15 @@ jobs:
         with:
           name: windows
           path: package
-          run-id: 48868146080
+          run-id: ${{ matrix.run }}
           github-token: ${{ github.token }}
       - run: python -m pip install Pillow
-      - name: Check DVD gestures and exact frame steps
+      - name: Time first video picture after file navigation
         shell: pwsh
         run: |
           $archive = Get-ChildItem -Path package -Filter '*.zip' | Select-Object -First 1
           Expand-Archive -LiteralPath $archive.FullName -DestinationPath player
           $exe = Get-ChildItem -Path player -Filter 'vlc.exe' -Recurse | Select-Object -First 1
-          python tests/check_windows_dvd_ui.py $exe.FullName 'tests/${{ matrix.fixture }}' --output '${{ matrix.output }}' --disc-mode '${{ matrix.disc }}'
-  files:
-    runs-on: windows-latest
-    timeout-minutes: 6
-    steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-python@v5
-        with:
-          python-version: '3.12'
-      - uses: actions/download-artifact@v4
-        with:
-          name: windows
-          path: package
-          run-id: 48868146080
-          github-token: ${{ github.token }}
-      - run: python -m pip install Pillow
-      - name: Verify fast file switching and seekbar responsiveness
-        shell: pwsh
-        run: |
-          $archive = Get-ChildItem -Path package -Filter '*.zip' | Select-Object -First 1
-          Expand-Archive -LiteralPath $archive.FullName -DestinationPath player
-          $exe = Get-ChildItem -Path player -Filter 'vlc.exe' -Recurse | Select-Object -First 1
-          python tests/check_windows_responsiveness.py $exe.FullName tests --check folder --strict
-          $folderResult = $LASTEXITCODE
-          python tests/check_windows_responsiveness.py $exe.FullName tests --check seekbar --strict
-          if ($folderResult -ne 0 -or $LASTEXITCODE -ne 0) { exit 1 }
+          $options = @('--check', 'folder')
+          if ('${{ matrix.build }}' -eq 'current') { $options += '--strict' }
+          python tests/check_windows_responsiveness.py $exe.FullName tests @options

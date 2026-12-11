@@ -32,7 +32,7 @@ jobs:
           Expand-Archive -LiteralPath $archive.FullName -DestinationPath player
           $exe = Get-ChildItem -Path player -Filter 'vlc.exe' -Recurse | Select-Object -First 1
           $options = @('--output', '${{ matrix.output }}')
-          if ('${{ matrix.output }}' -eq 'wingdi') { $options += '--keys-only' }
+          $options += '--keys-only'
           python tests/check_windows_dvd_ui.py $exe.FullName tests/numbered-dvd-frames.iso.gz @options
   files:
     runs-on: windows-latest

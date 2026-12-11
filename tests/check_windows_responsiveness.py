@@ -71,7 +71,7 @@ def verify(exe, folder, check, strict):
             "--key-jump+short=Right", "--key-jump-short=Left",
             "--qt-fullscreen-folder-order=1", f"--snapshot-path={folder}", "--snapshot-format=png",
             "--snapshot-sequential", "--snapshot-width=160", "--snapshot-height=96",
-            "--no-snapshot-preview", "--extraintf=rc", f"--rc-host=127.0.0.1:{port}",
+            "--no-snapshot-preview", "--extraintf=rc", "--rc-quiet", f"--rc-host=127.0.0.1:{port}",
             "--file-logging", f"--logfile={log}", "--verbose=2", str(folder / "03-sample.mp4")]
     with subprocess.Popen(args, cwd=exe.parent) as process:
         try:
@@ -140,7 +140,8 @@ def folder_speed(player, strict):
         print(f"PASS: eight rapid Windows arrows reached the eighth file in "
               f"{1000 * (time.monotonic() - start):.0f} ms", flush=True)
     except RuntimeError:
-        print(f"Eight rapid Windows arrows stopped at window {windows(player.process.pid)[0][2]}", flush=True)
+        titles = [window[2] for window in windows(player.process.pid) if " - VLC media player" in window[2]]
+        print(f"Eight rapid Windows arrows stopped at {titles}", flush=True)
         if strict:
             raise
 

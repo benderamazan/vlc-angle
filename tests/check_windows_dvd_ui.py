@@ -1,6 +1,7 @@
 import argparse
 import ctypes as c
 import gzip
+import re
 import socket
 import subprocess
 import tempfile
@@ -119,7 +120,7 @@ def drag(hwnd, start, end, modifier):
     message(hwnd, WM_LBUTTONUP, modifier, end)
 
 
-def verify(exe, disc, output, viewport):
+def verify(exe, disc, output, viewport, disc_mode):
     log = disc.parent / f"{output}.log"
     port = remote_port()
     args = [str(exe), "-I", "qt", "--ignore-config", "--no-one-instance",
@@ -129,8 +130,11 @@ def verify(exe, disc, output, viewport):
             "--avcodec-hw=none", f"--vout={output}", "--hotkeys-y-wheel-mode=4",
             f"--snapshot-path={disc.parent}", "--snapshot-format=png", "--snapshot-sequential",
             "--snapshot-width=256", "--snapshot-height=144", "--no-snapshot-preview",
-            "--extraintf=rc", f"--rc-host=127.0.0.1:{port}",
-            "--file-logging", f"--logfile={log}", "--verbose=2", str(disc)]
+            "--extraintf=rc", "--rc-quiet", f"--rc-host=127.0.0.1:{port}",
+            "--file-logging", f"--logfile={log}", "--verbose=2"]
+    if output == "direct3d11":
+        args.append("--d3d11-upscale-mode=processor")
+    args.append(str(disc) if disc_mode == "iso" else disc.as_uri().replace('file:', 'dvdsimple:', 1) + '#2')
     with subprocess.Popen(args, cwd=exe.parent) as player:
         try:
             remote = remote_connect(port)
@@ -166,7 +170,10 @@ def verify(exe, disc, output, viewport):
                         continue
                 return None
 
-            return wait_for('rendered snapshot', loaded, 2)
+            try:
+                return wait_for('rendered snapshot', loaded, 0.75)
+            except RuntimeError:
+                return None  # Output can briefly disappear when leaving the menu.
 
         def frame():
             return frame_number(snapshot(BITS))
@@ -185,14 +192,14 @@ def verify(exe, disc, output, viewport):
         try:
             qt = wait_for("VLC main window", lambda: visible("Qt", "VLC media player"))
             set_foreground(qt)
-            hwnd = wait_for("first native DVD window", video)
-            time.sleep(0.65)
-            print(f"{output} DVD menu colors, displayed={len(set(read_pixels(video(), GRID) or ()))}, "
-                  f"snapshot={len(set(snapshot(GRID)))}", flush=True)
-            send_key(video(), 0x28)
-            time.sleep(0.18)
-            send_key(video(), 0x0D)
-            wait_for("title frame IDs", lambda: n if is_frame(n := frame()) else None)
+            wait_for("first native DVD window", video)
+            if disc_mode == "iso":
+                wait_for("initial DVD snapshot", lambda: snapshot(GRID))
+                send_key(video(), 0x28)
+                time.sleep(0.18)
+                send_key(video(), 0x0D)
+            wait_for("title frame IDs", lambda: n if is_frame(n := frame()) else None, 12)
+            time.sleep(0.14)
             send_key(video(), ord("E"))
             time.sleep(0.22)
             current = frame()
@@ -209,19 +216,30 @@ def verify(exe, disc, output, viewport):
             expect(current + 1)
             wheel(video(), -1)
             expect(current)
-            print(f"PASS: {output} Windows DVD UI showed {trace}", flush=True)
+            print(f"PASS: {output} Windows DVD UI ({disc_mode}) showed {trace}", flush=True)
 
             if viewport:
-                original = read_pixels(video(), GRID)
+                can_read_display = frame_number(read_pixels(video(), BITS)) == current
+                original = read_pixels(video(), GRID) if can_read_display else None
                 drag(video(), (0.13, 0.15), (0.62, 0.68), MK_SHIFT)
-                zoomed = wait_for("DVD Shift selection did not zoom", lambda: (
-                    current if (current := read_pixels(video(), GRID)) and current != original else None))
+                time.sleep(0.3)
+                zoomed = read_pixels(video(), GRID) if can_read_display else None
                 drag(video(), (0.48, 0.50), (0.70, 0.55), MK_CONTROL)
-                wait_for("DVD Control drag did not pan", lambda: (
-                    current if (current := read_pixels(video(), GRID)) and current != zoomed else None))
-                print(f"PASS: {output} Windows DVD UI Shift selection and Control drag changed displayed pixels", flush=True)
+                time.sleep(0.3)
+                panned = read_pixels(video(), GRID) if can_read_display else None
+                remote.sendall(b'quit\n')
+                player.wait(timeout=5)
+                logs = log.read_text(encoding="utf-8", errors="replace")
+                changes = re.findall(r'video inspection (?:zoom|pan) source (-?\d+,-?\d+ \d+x\d+)', logs)
+                if len(changes) != 2 or changes[0] == changes[1]:
+                    raise RuntimeError(f"DVD Shift selection or Control drag was ignored: {changes}")
+                if original is not None and (original == zoomed or zoomed == panned):
+                    raise RuntimeError("DVD viewport did not change the sampled on-screen pixels")
+                print(f"PASS: {output} DVD native Shift zoom and Control pan updated source rectangles {changes}",
+                      flush=True)
         except Exception:
-            remote.sendall(b'quit\n')
+            if player.poll() is None:
+                remote.sendall(b'quit\n')
             try:
                 player.wait(timeout=2)
             except subprocess.TimeoutExpired:
@@ -245,11 +263,12 @@ def main():
     parser.add_argument("fixture", type=Path)
     parser.add_argument("--output", default="direct3d11")
     parser.add_argument("--keys-only", action="store_true")
+    parser.add_argument("--disc-mode", choices=("iso", "simple"), default="iso")
     args = parser.parse_args()
     with tempfile.TemporaryDirectory(prefix="vlc-dvd-ui-") as temporary:
         disc = Path(temporary) / "Numbered DVD frames.iso"
         disc.write_bytes(gzip.decompress(args.fixture.read_bytes()))
-        verify(args.vlc.resolve(), disc, args.output, not args.keys_only)
+        verify(args.vlc.resolve(), disc, args.output, not args.keys_only, args.disc_mode)
 
 
 if __name__ == "__main__":

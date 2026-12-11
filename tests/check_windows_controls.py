@@ -120,18 +120,11 @@ def verify(exe, folder, order, expected, test_escape):
 
         def playing(stem):
             def matches(items):
-                if not log.exists():
+                if video(items) is None:
                     return None
-                has_picture = False
-                for line in reversed(log.read_text(encoding="utf-8", errors="replace").splitlines()):
-                    if "Received first picture" in line:
-                        has_picture = True
-                    if "Creating an input for '" in line:
-                        if not has_picture or stem not in line:
-                            return None
-                        return max((entry for entry in items if "Qt" in entry[1]
-                                    and stem in entry[2]), key=lambda entry: entry[3], default=None)
-                return None
+                return max((entry for entry in items if "Qt" in entry[1] and
+                            entry[2].startswith(stem) and entry[2].endswith(" - VLC media player")),
+                           key=lambda entry: entry[3], default=None)
 
             return wait_for(f"player never opened {stem}", matches)
 
@@ -191,7 +184,7 @@ def main():
             sample.write_bytes(clip)
             os.utime(sample, (1700000000 + seconds, 1700000000 + seconds))
         verify(args.vlc.resolve(), folder, 1, "03-last", True)
-        verify(args.vlc.resolve(), folder, 2, "01-first", False)
+        verify(args.vlc.resolve(), folder, 2, "01-first č", False)
 
 
 if __name__ == "__main__":

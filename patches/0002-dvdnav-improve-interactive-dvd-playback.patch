@@ -1,4 +1,4 @@
-From 479d2a64777c26db6fe6bc826212b63c9f25a796 Mon Sep 17 00:00:00 2001
+From 42e6666aea8ae0876795cffe7415822ad82822ba Mon Sep 17 00:00:00 2001
 From: Codex <codex@local>
 Date: Fri, 11 Dec 2026 12:13:22 +0100
 Subject: [PATCH] dvdnav: preserve DVD menus and recognize UDF-only images
@@ -7,9 +7,9 @@ Subject: [PATCH] dvdnav: preserve DVD menus and recognize UDF-only images
  include/vlc_es.h                    |   1 +
  modules/access/dvdnav.c             | 249 +++++++++++++++++-----------
  modules/codec/spudec/parse.c        |   3 +
- src/input/es_out.c                  |  20 ++-
+ src/input/es_out.c                  |  27 ++-
  src/video_output/vout_subpictures.c |   5 +-
- 5 files changed, 179 insertions(+), 99 deletions(-)
+ 5 files changed, 183 insertions(+), 102 deletions(-)
 
 diff --git a/include/vlc_es.h b/include/vlc_es.h
 index 3c8e04e..4bc35c7 100644
@@ -469,7 +469,7 @@ index 7e22531..1f25fca 100644
      p_spu = decoder_NewSubpicture( p_dec, NULL );
      if( !p_spu ) return;
 diff --git a/src/input/es_out.c b/src/input/es_out.c
-index d64ce58..f45c055 100644
+index d64ce58..35ecf44 100644
 --- a/src/input/es_out.c
 +++ b/src/input/es_out.c
 @@ -977,9 +977,17 @@ static void EsOutESVarUpdateGeneric( es_out_t *out, int i_id,
@@ -490,6 +490,15 @@ index d64ce58..f45c055 100644
      EsOutESVarUpdateGeneric( out, es->i_id, &es->fmt, es->psz_language, b_delete );
  }
  
+@@ -1614,7 +1622,7 @@ static es_out_id_t *EsOutAddSlave( es_out_t *out, const es_format_t *fmt, es_out
+ 
+     case SPU_ES:
+         es->fmt.i_codec = vlc_fourcc_GetCodec( es->fmt.i_cat, es->fmt.i_codec );
+-        es->i_channel = p_sys->sub.i_count++;
++        es->i_channel = EsIsDVDButtonStream( es ) ? -1 : p_sys->sub.i_count++;
+         break;
+ 
+     default:
 @@ -1771,9 +1779,11 @@ static void EsSelect( es_out_t *out, es_out_id_t *es )
              return;
      }
@@ -514,7 +523,26 @@ index d64ce58..f45c055 100644
          return;
  
      /* Mark it as unselected */
-@@ -2386,6 +2396,8 @@ static int EsOutControlLocked( es_out_t *out, int i_query, va_list args )
+@@ -2212,7 +2222,7 @@ static void EsOutDel( es_out_t *out, es_out_id_t *es )
+         EsOutProgramUpdateScrambled( out, es->p_pgrm );
+ 
+     /* */
+-    if( p_esprops )
++    if( p_esprops && !EsIsDVDButtonStream( es ) )
+     {
+         if( p_esprops->p_main_es == es )
+         {
+@@ -2227,7 +2237,8 @@ static void EsOutDel( es_out_t *out, es_out_id_t *es )
+     {
+         for( i = 0; i < p_sys->i_es; i++ )
+         {
+-            if( es->fmt.i_cat == p_sys->es[i]->fmt.i_cat )
++            if( es->fmt.i_cat == p_sys->es[i]->fmt.i_cat &&
++                !EsIsDVDButtonStream( p_sys->es[i] ) )
+             {
+                 if( EsIsSelected(p_sys->es[i]) )
+                 {
+@@ -2386,6 +2397,8 @@ static int EsOutControlLocked( es_out_t *out, int i_query, va_list args )
              }
              else
              {

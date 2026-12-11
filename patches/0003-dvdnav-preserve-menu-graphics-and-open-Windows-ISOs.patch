@@ -1,35 +1,36 @@
-From d996ab271aeb89f68f63c22a0d6ba396e11c5d71 Mon Sep 17 00:00:00 2001
+From bea1ace8fdffa40b30ce56e3af7dcd283ee1c3b3 Mon Sep 17 00:00:00 2001
 From: Codex <codex@local>
 Date: Fri, 11 Dec 2026 13:10:08 +0100
 Subject: [PATCH] dvdnav: render complete menus and open Windows optical images
 
 ---
- modules/access/Makefile.am          |   2 +-
- modules/access/dvdnav.c             | 161 ++++++++++++++-----
+ modules/access/Makefile.am          |   3 +
+ modules/access/dvdnav.c             | 176 ++++++++++++++++-----
  modules/access/dvdnav_iso.c         | 234 +++++++++++++++++++++++++++
  modules/access/dvdnav_iso.h         |  13 ++
  modules/control/win_msg.c           |   2 +-
  src/video_output/vout_subpictures.c | 237 +++++++++++++++-------------
  src/win32/specific.c                |   4 +-
- 7 files changed, 500 insertions(+), 153 deletions(-)
+ 7 files changed, 517 insertions(+), 152 deletions(-)
  create mode 100644 modules/access/dvdnav_iso.c
  create mode 100644 modules/access/dvdnav_iso.h
 
 diff --git a/modules/access/Makefile.am b/modules/access/Makefile.am
-index fca3b68..90d201d 100644
+index fca3b68..a4cfa0c 100644
 --- a/modules/access/Makefile.am
 +++ b/modules/access/Makefile.am
-@@ -231,7 +231,7 @@ endif
- EXTRA_LTLIBRARIES += libvcd_plugin.la
+@@ -232,6 +232,9 @@ EXTRA_LTLIBRARIES += libvcd_plugin.la
  access_LTLIBRARIES += $(LTLIBvcd)
  
--libdvdnav_plugin_la_SOURCES = access/disc_helper.h access/dvdnav.c demux/mpeg/ps.h demux/mpeg/pes.h
-+libdvdnav_plugin_la_SOURCES = access/disc_helper.h access/dvdnav.c access/dvdnav_iso.c access/dvdnav_iso.h demux/mpeg/ps.h demux/mpeg/pes.h
+ libdvdnav_plugin_la_SOURCES = access/disc_helper.h access/dvdnav.c demux/mpeg/ps.h demux/mpeg/pes.h
++if HAVE_WIN32_DESKTOP
++libdvdnav_plugin_la_SOURCES += access/dvdnav_iso.c access/dvdnav_iso.h
++endif
  libdvdnav_plugin_la_CFLAGS = $(AM_CFLAGS) $(DVDNAV_CFLAGS)
  libdvdnav_plugin_la_LIBADD = $(DVDNAV_LIBS)
  libdvdnav_plugin_la_LDFLAGS = $(AM_LDFLAGS) -rpath '$(accessdir)'
 diff --git a/modules/access/dvdnav.c b/modules/access/dvdnav.c
-index 5d0ff84..ef1141c 100644
+index 5d0ff84..04435fb 100644
 --- a/modules/access/dvdnav.c
 +++ b/modules/access/dvdnav.c
 @@ -68,6 +68,9 @@ dvdnav_status_t dvdnav_jump_to_sector_by_time(dvdnav_t *, uint64_t, int32_t);
@@ -124,7 +125,7 @@ index 5d0ff84..ef1141c 100644
  
      if( !strncmp(p_demux->psz_access, "dvd", 3) )
          forced = true;
-@@ -398,43 +437,59 @@ static int AccessDemuxOpen ( vlc_object_t *p_this )
+@@ -398,43 +437,74 @@ static int AccessDemuxOpen ( vlc_object_t *p_this )
      if( unlikely(psz_file == NULL) )
          return VLC_EGENERIC;
  
@@ -155,6 +156,21 @@ index 5d0ff84..ef1141c 100644
 +        p_dvdnav = OpenDVDPath( p_demux, psz_file );
 +
 +#if defined( _WIN32 ) && !VLC_WINSTORE_APP
++    if( !p_dvdnav )
++    {
++        /* A separately mounted image may expose only an ISO 9660 filesystem. */
++        if( strlen( psz_file ) == 2 && psz_file[1] == ':' )
++        {
++            wchar_t root[] = L"X:\\";
++            root[0] = (unsigned char)psz_file[0];
++            if( GetDriveTypeW( root ) == DRIVE_CDROM )
++            {
++                char psz_dvd_dir[] = "X:\\VIDEO_TS";
++                psz_dvd_dir[0] = psz_file[0];
++                p_dvdnav = OpenDVDPath( p_demux, psz_dvd_dir );
++            }
++        }
++    }
 +    if( !p_dvdnav )
 +    {
 +        const char *ext = strrchr( psz_file, '.' );
@@ -207,7 +223,7 @@ index 5d0ff84..ef1141c 100644
  #endif
      return i_ret;
  }
-@@ -562,7 +617,9 @@ static void Close( vlc_object_t *p_this )
+@@ -562,7 +632,9 @@ static void Close( vlc_object_t *p_this )
          msg_Warn( p_sys->p_vout, "removing dangling mouse DVD callbacks" );
          var_DelCallback( p_sys->p_vout, "mouse-moved", EventMouse, p_demux );
          var_DelCallback( p_sys->p_vout, "mouse-clicked", EventMouse, p_demux );
@@ -217,7 +233,7 @@ index 5d0ff84..ef1141c 100644
  
      /* Stop still image handler */
      if( p_sys->still.b_created )
-@@ -595,6 +652,10 @@ static void Close( vlc_object_t *p_this )
+@@ -595,6 +667,10 @@ static void Close( vlc_object_t *p_this )
      TAB_CLEAN( p_sys->i_title, p_sys->title );
  
      dvdnav_close( p_sys->dvdnav );
@@ -228,7 +244,7 @@ index 5d0ff84..ef1141c 100644
      free( p_sys );
  }
  
-@@ -878,6 +939,7 @@ static int Demux( demux_t *p_demux )
+@@ -878,6 +954,7 @@ static int Demux( demux_t *p_demux )
      int i_len;
      dvdnav_status_t status;
  
@@ -236,7 +252,7 @@ index 5d0ff84..ef1141c 100644
      unsigned i_angle_req = atomic_exchange( &p_sys->angle_req, 0 );
      if( i_angle_req > 0 )
          AngleNext( p_demux, i_angle_req );
-@@ -1140,7 +1202,8 @@ static int Demux( demux_t *p_demux )
+@@ -1140,7 +1217,8 @@ static int Demux( demux_t *p_demux )
          if( unlikely(!p_pci) )
              break;
          bool b_has_buttons = (p_pci->hli.hl_gi.hli_ss & 3) != 0 &&
@@ -246,7 +262,7 @@ index 5d0ff84..ef1141c 100644
          bool b_had_buttons = atomic_exchange( &p_sys->button_packet_valid,
                                                b_has_buttons );
          if( p_sys->b_spu_change || b_has_buttons != b_had_buttons ||
-@@ -1718,25 +1781,49 @@ static int EventMouse( vlc_object_t *p_vout, char const *psz_var,
+@@ -1718,25 +1796,49 @@ static int EventMouse( vlc_object_t *p_vout, char const *psz_var,
      demux_t *p_demux = p_data;
      demux_sys_t *p_sys = p_demux->p_sys;
  

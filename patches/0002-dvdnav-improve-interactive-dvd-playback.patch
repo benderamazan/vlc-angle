@@ -1,15 +1,15 @@
-From 42e6666aea8ae0876795cffe7415822ad82822ba Mon Sep 17 00:00:00 2001
+From 8fa65b3a23a7321a0e96f535da1169fd31acd69f Mon Sep 17 00:00:00 2001
 From: Codex <codex@local>
 Date: Fri, 11 Dec 2026 12:13:22 +0100
 Subject: [PATCH] dvdnav: preserve DVD menus and recognize UDF-only images
 
 ---
  include/vlc_es.h                    |   1 +
- modules/access/dvdnav.c             | 249 +++++++++++++++++-----------
+ modules/access/dvdnav.c             | 262 +++++++++++++++++-----------
  modules/codec/spudec/parse.c        |   3 +
  src/input/es_out.c                  |  27 ++-
  src/video_output/vout_subpictures.c |   5 +-
- 5 files changed, 183 insertions(+), 102 deletions(-)
+ 5 files changed, 191 insertions(+), 107 deletions(-)
 
 diff --git a/include/vlc_es.h b/include/vlc_es.h
 index 3c8e04e..4bc35c7 100644
@@ -24,7 +24,7 @@ index 3c8e04e..4bc35c7 100644
          /* the width of the original movie the spu was extracted from */
          int i_original_frame_width;
 diff --git a/modules/access/dvdnav.c b/modules/access/dvdnav.c
-index 8dee82e..28e0c34 100644
+index 8dee82e..5d0ff84 100644
 --- a/modules/access/dvdnav.c
 +++ b/modules/access/dvdnav.c
 @@ -87,6 +87,9 @@ dvdnav_status_t dvdnav_jump_to_sector_by_time(dvdnav_t *, uint64_t, int32_t);
@@ -167,7 +167,34 @@ index 8dee82e..28e0c34 100644
      for( int i = 0; i < PS_TK_COUNT; i++ )
      {
          ps_track_t *tk = &p_sys->tk[i];
-@@ -949,7 +962,10 @@ static int Demux( demux_t *p_demux )
+@@ -887,6 +900,14 @@ static int Demux( demux_t *p_demux )
+         return -1;
+     }
+ 
++    /* A NAV packet can carry a pack's clock before the first video block. */
++    if( p_sys->b_reset_pcr &&
++        (i_event == DVDNAV_BLOCK_OK || i_event == DVDNAV_NAV_PACKET) )
++    {
++        es_out_Control( p_demux->out, ES_OUT_RESET_PCR );
++        p_sys->b_reset_pcr = false;
++    }
++
+     switch( i_event )
+     {
+     case DVDNAV_BLOCK_OK:   /* mpeg block */
+@@ -894,11 +915,6 @@ static int Demux( demux_t *p_demux )
+         vlc_timer_schedule( p_sys->still.timer, false, 0, 0 );
+         p_sys->still.b_enabled = false;
+         vlc_mutex_unlock( &p_sys->still.lock );
+-        if( p_sys->b_reset_pcr )
+-        {
+-            es_out_Control( p_demux->out, ES_OUT_RESET_PCR );
+-            p_sys->b_reset_pcr = false;
+-        }
+         DemuxBlock( p_demux, packet, i_len );
+         if( p_sys->i_vobu_index > 0 )
+         {
+@@ -949,7 +965,10 @@ static int Demux( demux_t *p_demux )
  
          msg_Dbg( p_demux, "DVDNAV_SPU_CLUT_CHANGE" );
          /* Update color lookup table (16 *uint32_t in packet) */
@@ -179,7 +206,7 @@ index 8dee82e..28e0c34 100644
  
          /* HACK to get the SPU tracks registered in the right order */
          for( i = 0; i < 0x1f; i++ )
-@@ -975,7 +991,8 @@ static int Demux( demux_t *p_demux )
+@@ -975,7 +994,8 @@ static int Demux( demux_t *p_demux )
          msg_Dbg( p_demux, "     - physical_pan_scan=%d",
                   event->physical_pan_scan );
  
@@ -189,7 +216,7 @@ index 8dee82e..28e0c34 100644
          p_sys->b_spu_change = true;
  
          /* HACK to get the SPU tracks registered in the right order */
-@@ -1009,6 +1026,10 @@ static int Demux( demux_t *p_demux )
+@@ -1009,6 +1029,10 @@ static int Demux( demux_t *p_demux )
          msg_Dbg( p_demux, "     - vtsN=%d", event->new_vtsN );
          msg_Dbg( p_demux, "     - domain=%d", event->new_domain );
  
@@ -200,7 +227,7 @@ index 8dee82e..28e0c34 100644
          /* reset PCR */
          es_out_Control( p_demux->out, ES_OUT_RESET_PCR );
  
-@@ -1115,6 +1136,25 @@ static int Demux( demux_t *p_demux )
+@@ -1115,6 +1139,25 @@ static int Demux( demux_t *p_demux )
          const pci_t *p_pci = dvdnav_get_current_nav_pci( p_sys->dvdnav );
          if( unlikely(!p_pci) )
              break;
@@ -226,7 +253,7 @@ index 8dee82e..28e0c34 100644
          const pci_gi_t *p_pci_gi = &p_pci->pci_gi;
          if( p_pci_gi->vobu_se_e_ptm != 0 && p_pci_gi->vobu_se_e_ptm < p_pci_gi->vobu_e_ptm )
          {
-@@ -1139,11 +1179,6 @@ static int Demux( demux_t *p_demux )
+@@ -1139,11 +1182,6 @@ static int Demux( demux_t *p_demux )
           *  - ...
           */
          DemuxBlock( p_demux, packet, i_len );
@@ -238,7 +265,7 @@ index 8dee82e..28e0c34 100644
          break;
      }
  
-@@ -1166,6 +1201,9 @@ static int Demux( demux_t *p_demux )
+@@ -1166,6 +1204,9 @@ static int Demux( demux_t *p_demux )
  
      case DVDNAV_HOP_CHANNEL:
          msg_Dbg( p_demux, "DVDNAV_HOP_CHANNEL" );
@@ -248,7 +275,7 @@ index 8dee82e..28e0c34 100644
          p_sys->i_vobu_index = 0;
          p_sys->i_vobu_flush = 0;
          es_out_Control( p_demux->out, ES_OUT_RESET_PCR );
-@@ -1321,30 +1359,17 @@ static void DemuxTitles( demux_t *p_demux )
+@@ -1321,30 +1362,17 @@ static void DemuxTitles( demux_t *p_demux )
  static void ButtonUpdate( demux_t *p_demux, bool b_mode )
  {
      demux_sys_t *p_sys = p_demux->p_sys;
@@ -289,7 +316,7 @@ index 8dee82e..28e0c34 100644
      if( b_button_ok )
      {
          for( unsigned i = 0; i < 4; i++ )
-@@ -1358,56 +1383,37 @@ static void ButtonUpdate( demux_t *p_demux, bool b_mode )
+@@ -1358,56 +1386,37 @@ static void ButtonUpdate( demux_t *p_demux, bool b_mode )
              p_sys->palette[i][3] = i_alpha;
          }
  
@@ -352,7 +379,7 @@ index 8dee82e..28e0c34 100644
      }
      else
      {
-@@ -1423,6 +1429,55 @@ static void ESSubtitleUpdate( demux_t *p_demux )
+@@ -1423,6 +1432,55 @@ static void ESSubtitleUpdate( demux_t *p_demux )
      }
  }
  
@@ -408,7 +435,7 @@ index 8dee82e..28e0c34 100644
  /*****************************************************************************
   * DemuxBlock: demux a given block
   *****************************************************************************/
-@@ -1500,6 +1555,8 @@ static int DemuxBlock( demux_t *p_demux, const uint8_t *p, int len )
+@@ -1500,6 +1558,8 @@ static int DemuxBlock( demux_t *p_demux, const uint8_t *p, int len )
                          else tk->i_next_block_flags = BLOCK_FLAG_CELL_DISCONTINUITY;
                      }
                      p_pkt->i_flags |= i_next_block_flags;
@@ -417,7 +444,7 @@ index 8dee82e..28e0c34 100644
                      es_out_Send( p_demux->out, tk->es, p_pkt );
                  }
                  else
-@@ -1806,20 +1863,24 @@ static int ProbeDVD( const char *psz_name )
+@@ -1806,20 +1866,24 @@ static int ProbeDVD( const char *psz_name )
          goto bailout;
      }
  

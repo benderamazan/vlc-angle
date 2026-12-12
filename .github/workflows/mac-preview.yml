@@ -53,6 +53,9 @@ jobs:
           test -f "$PKGCONF_MACROS/pkg.m4"
           export ACLOCAL_PATH="$PKGCONF_MACROS${ACLOCAL_PATH:+:$ACLOCAL_PATH}"
           export VLC_PATH="$PATH"
+          # Set Apple Silicon's deployment target after resolving the upstream contrib revision.
+          sed -i '' 's/^MINIMAL_OSX_VERSION="10.7"/MINIMAL_OSX_VERSION="11.0"/' extras/package/macosx/build.sh
+          grep -q '^MINIMAL_OSX_VERSION="11.0"' extras/package/macosx/build.sh
           mkdir -p build && cd build
           ../extras/package/macosx/build.sh -a aarch64
 

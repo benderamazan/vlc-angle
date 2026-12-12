@@ -1,0 +1,60 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: VLC Angle <dev@localhost>
+Date: Sat, 12 Dec 2026 21:09:59 +0100
+Subject: [PATCH] macOS: guard the DVD icon and use a compatible color for
+ region selection
+
+---
+ modules/gui/macosx/VLCFSPanelController.m | 22 +++++++++++++---------
+ modules/gui/macosx/VLCVoutView.m          |  2 +-
+ 2 files changed, 14 insertions(+), 10 deletions(-)
+
+diff --git a/modules/gui/macosx/VLCFSPanelController.m b/modules/gui/macosx/VLCFSPanelController.m
+index a3d13b0..d68c005 100644
+--- a/modules/gui/macosx/VLCFSPanelController.m
++++ b/modules/gui/macosx/VLCFSPanelController.m
+@@ -179,15 +179,19 @@ static const CGFloat VLCReviewHeight = 24.;
+     _dvdMenu.hidden = YES;
+     _dvdMenu.title = _NS("DVD Menu");
+     _dvdMenu.toolTip = _dvdMenu.title;
+-    _dvdMenu.imagePosition = NSImageOnly;
+-    _dvdMenu.image = [NSImage imageWithSize:NSMakeSize(16, 16) flipped:NO drawingHandler:^BOOL(NSRect bounds) {
+-        [[NSColor whiteColor] setStroke];
+-        [[NSBezierPath bezierPathWithRoundedRect:NSInsetRect(bounds, 0.5, 1.5)
+-                                         xRadius:2. yRadius:2.] stroke];
+-        for (CGFloat y = 5.5; y <= 11.5; y += 3.)
+-            [NSBezierPath strokeLineFromPoint:NSMakePoint(4., y) toPoint:NSMakePoint(12., y)];
+-        return YES;
+-    }];
++    if (@available(macOS 10.8, *)) {
++        _dvdMenu.imagePosition = NSImageOnly;
++        _dvdMenu.image = [NSImage imageWithSize:NSMakeSize(16, 16) flipped:NO drawingHandler:^BOOL(NSRect bounds) {
++            [[NSColor whiteColor] setStroke];
++            [[NSBezierPath bezierPathWithRoundedRect:NSInsetRect(bounds, 0.5, 1.5)
++                                             xRadius:2. yRadius:2.] stroke];
++            for (CGFloat y = 5.5; y <= 11.5; y += 3.)
++                [NSBezierPath strokeLineFromPoint:NSMakePoint(4., y) toPoint:NSMakePoint(12., y)];
++            return YES;
++        }];
++    } else {
++        _dvdMenu.title = @"DVD";
++    }
+     _dvdMenu.target = self;
+     _dvdMenu.action = @selector(showDVDMenu:);
+     [panel.contentView addSubview:_dvdMenu];
+diff --git a/modules/gui/macosx/VLCVoutView.m b/modules/gui/macosx/VLCVoutView.m
+index ee2f2af..c57110f 100644
+--- a/modules/gui/macosx/VLCVoutView.m
++++ b/modules/gui/macosx/VLCVoutView.m
+@@ -516,7 +516,7 @@
+             _reviewOutline.borderType = NSLineBorder;
+             _reviewOutline.borderColor = [NSColor whiteColor];
+             _reviewOutline.borderWidth = 1.5;
+-            _reviewOutline.fillColor = [NSColor colorWithWhite:1 alpha:0.10];
++            _reviewOutline.fillColor = [NSColor colorWithCalibratedWhite:1 alpha:0.10];
+             [self addSubview:_reviewOutline positioned:NSWindowAbove relativeTo:nil];
+         }
+         _reviewOutline.frame = box;
+-- 
+2.56.1
+

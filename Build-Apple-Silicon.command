@@ -38,6 +38,9 @@ curl --fail --location --retry 5 --retry-all-errors --connect-timeout 30 \
     "https://artifacts.videolan.org/vlc-3.0/macos-arm64/vlc-contrib-aarch64-apple-darwin19-${revision}.tar.zst"
 zstd -t "$work/contribs.tar.zst"
 export VLC_PREBUILT_CONTRIBS_URL="file://$work/contribs.tar.zst"
+# Upstream defaults to an Intel-era deployment target even for arm64.
+sed -i '' 's/^MINIMAL_OSX_VERSION="10.7"/MINIMAL_OSX_VERSION="11.0"/' extras/package/macosx/build.sh
+grep -q '^MINIMAL_OSX_VERSION="11.0"' extras/package/macosx/build.sh
 mkdir build && cd build
 ../extras/package/macosx/build.sh -a aarch64
 app="VLC Angle.app"

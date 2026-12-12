@@ -9,8 +9,12 @@ env:
   VLC_TAG: "3.0.24"
 jobs:
   mac:
-    name: Apple Silicon native build and playback
-    runs-on: macos-26
+    name: Apple Silicon (${{ matrix.runner }})
+    strategy:
+      fail-fast: false
+      matrix:
+        runner: [macos-15, macos-15-intel]
+    runs-on: ${{ matrix.runner }}
     timeout-minutes: 340
     steps:
       - uses: actions/checkout@v4
@@ -19,21 +23,22 @@ jobs:
         run: |
           sw_vers
           uname -m
-          test "$(uname -m)" = arm64
           sysctl -n machdep.cpu.brand_string
           git clone --filter=blob:none --branch "$VLC_TAG" https://github.com/videolan/vlc.git vlc
           cd vlc
           git -c user.name=ci -c user.email=ci@localhost am ../patches/*.patch
 
-      - name: Gotove biblioteke od VideoLAN-a (ako postoje)
+      - name: Fetch and verify matching arm64 VideoLAN dependencies
         id: contribs
         working-directory: vlc
         run: |
           SHA=$(git rev-list -1 HEAD -- extras/tools contrib extras/ci extras/package/macosx)
           URL="https://artifacts.videolan.org/vlc-3.0/macos-arm64/vlc-contrib-aarch64-apple-darwin19-${SHA}.tar.zst"
           echo "contrib SHA: $SHA"
-          if curl -sfIL "$URL" > /dev/null; then echo "url=$URL" >> "$GITHUB_OUTPUT"; echo "gotove: $URL";
-          else echo "url=" >> "$GITHUB_OUTPUT"; echo "nema gotovih, gradim sve (sporije)"; fi
+          curl --fail --location --retry 5 --retry-all-errors --connect-timeout 30 \
+            -o "$RUNNER_TEMP/contribs.tar.zst" "$URL"
+          zstd -t "$RUNNER_TEMP/contribs.tar.zst"
+          echo "url=file://$RUNNER_TEMP/contribs.tar.zst" >> "$GITHUB_OUTPUT"
 
       - name: Build
         working-directory: vlc
@@ -48,10 +53,8 @@ jobs:
           test -f "$PKGCONF_MACROS/pkg.m4"
           export ACLOCAL_PATH="$PKGCONF_MACROS${ACLOCAL_PATH:+:$ACLOCAL_PATH}"
           export VLC_PATH="$PATH"
-          FLAGS=""
-          if [ -z "$VLC_PREBUILT_CONTRIBS_URL" ]; then FLAGS="-c"; fi
           mkdir -p build && cd build
-          ../extras/package/macosx/build.sh $FLAGS -a aarch64
+          ../extras/package/macosx/build.sh -a aarch64
 
       - name: Pakovanje
         working-directory: vlc/build

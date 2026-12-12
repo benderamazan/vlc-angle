@@ -1,0 +1,67 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: VLC Angle <dev@localhost>
+Date: Sat, 12 Dec 2026 20:26:46 +0100
+Subject: [PATCH] macOS: preserve keyboard focus and the inspected region
+ during redraw
+
+---
+ modules/gui/macosx/VLCVoutView.m |  4 +++-
+ modules/video_output/macosx.m    | 26 +++++++++++++++++---------
+ 2 files changed, 20 insertions(+), 10 deletions(-)
+
+diff --git a/modules/gui/macosx/VLCVoutView.m b/modules/gui/macosx/VLCVoutView.m
+index 161a4f5..ee2f2af 100644
+--- a/modules/gui/macosx/VLCVoutView.m
++++ b/modules/gui/macosx/VLCVoutView.m
+@@ -602,7 +602,9 @@
+ 
+ -(void)didAddSubview:(NSView *)subview
+ {
+-    [[self window] makeFirstResponder: subview];
++    // The selection overlay must not steal focus from the video surface.
++    if (subview != _reviewOutline)
++        [[self window] makeFirstResponder:subview];
+ }
+ 
+ - (void)magnifyWithEvent:(NSEvent *)event
+diff --git a/modules/video_output/macosx.m b/modules/video_output/macosx.m
+index 44d5e0e..7d5c864 100644
+--- a/modules/video_output/macosx.m
++++ b/modules/video_output/macosx.m
+@@ -633,16 +633,24 @@ static void OpenglSwap (vlc_gl_t *gl)
+     if ([self canSkipRendering])
+         return;
+ 
+-    BOOL hasFirstFrame;
+-    @synchronized(self) { // vd can be accessed from multiple threads
+-        hasFirstFrame = vd && vd->sys->has_first_frame;
++    /* The GL lock is already held by drawRect. Hold the view guard until
++     * drawing completes so setVoutDisplay:nil cannot retire this display. */
++    @synchronized(self) {
++        if (!vd || !vd->sys->has_first_frame) {
++            glClear(GL_COLOR_BUFFER_BIT);
++            return;
++        }
++        NSRect pixels = [self convertRectToBacking:self.bounds];
++        vout_display_cfg_t cfg = *vd->cfg;
++        cfg.display.width = NSWidth(pixels);
++        cfg.display.height = NSHeight(pixels);
++        vout_display_place_t place;
++        vout_display_PlacePicture(&place, &vd->source, &cfg, false);
++        MacReviewApply(&vd->sys->review, vd, vd->sys->vgl, &cfg, &place);
++        vout_display_opengl_Viewport(vd->sys->vgl, place.x,
++            cfg.display.height - (place.y + place.height), place.width, place.height);
++        vout_display_opengl_Display(vd->sys->vgl, &vd->source);
+     }
+-
+-    if (hasFirstFrame)
+-        // This will lock gl.
+-        vout_display_opengl_Display (vd->sys->vgl, &vd->source);
+-    else
+-        glClear (GL_COLOR_BUFFER_BIT);
+ }
+ 
+ /**
+-- 
+2.56.1
+

@@ -10,7 +10,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        test: [focus-timing, focus-full, focus-right, angle-window, shift-exit, ctrl-rotate]
+        test: [snapshot, volume, angle, angle-window]
     runs-on: windows-latest
     timeout-minutes: 6
     steps:
@@ -22,7 +22,7 @@ jobs:
         with:
           name: windows
           path: package
-          run-id: 48976476479
+          run-id: 48977642479
           github-token: ${{ github.token }}
       - run: python -m pip install Pillow
       - name: Run pixel and control checks on the packaged Windows player
@@ -32,7 +32,11 @@ jobs:
           Expand-Archive -LiteralPath $archive.FullName -DestinationPath player
           $exe = Get-ChildItem -Path player -Filter 'vlc.exe' -Recurse | Select-Object -First 1
           $test = '${{ matrix.test }}'
-          if ($test -eq 'focus-timing') {
+          if ($test -eq 'snapshot') {
+            python tests/check_windows_snapshot.py $exe.FullName tests/effects.mp4.gz
+          } elseif ($test -eq 'volume') {
+            python tests/check_windows_volume.py $exe.FullName
+          } elseif ($test -eq 'focus-timing') {
             python tests/check_windows_playback_focus.py $exe.FullName tests/effects.mp4.gz --case timing --case timing-fullscreen
           } elseif ($test -eq 'focus-right') {
             python tests/check_windows_playback_focus.py $exe.FullName tests/effects.mp4.gz --case right --case native

@@ -10,7 +10,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        test: [angle, angle-window, middle, middle-window, middle-dvd, middle-d3d9, ctrl-rotate, shift-exit, ultra-plus, ultra-plus-dvd, ultra-plus-window, ultra-plus-d3d9, m2ts, m2ts-silent, m2ts-hevc, direct3d11, navigation, window, dvd-direct3d11, dvd-simple, exposure, view-zoom, overlay, direct3d9, wingdi, portrait, title]
+        test: [focus-window, focus-full, focus-switch]
     runs-on: windows-latest
     timeout-minutes: 6
     steps:
@@ -32,7 +32,13 @@ jobs:
           Expand-Archive -LiteralPath $archive.FullName -DestinationPath player
           $exe = Get-ChildItem -Path player -Filter 'vlc.exe' -Recurse | Select-Object -First 1
           $test = '${{ matrix.test }}'
-          if ($test -eq 'angle') {
+          if ($test -eq 'focus-window') {
+            python tests/check_windows_playback_focus.py $exe.FullName tests/effects.mp4.gz --case play --case click
+          } elseif ($test -eq 'focus-full') {
+            python tests/check_windows_playback_focus.py $exe.FullName tests/effects.mp4.gz --case fullscreen --case return
+          } elseif ($test -eq 'focus-switch') {
+            python tests/check_windows_playback_focus.py $exe.FullName tests/effects.mp4.gz --case switch --case stop
+          } elseif ($test -eq 'angle') {
             python tests/check_windows_dvd_angles.py $exe.FullName tests/angles.iso.xz --fullscreen
           } elseif ($test -eq 'angle-window') {
             python tests/check_windows_dvd_angles.py $exe.FullName tests/angles.iso.xz

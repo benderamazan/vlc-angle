@@ -31,6 +31,7 @@ def frame(player):
     width = fit
     row = ImageGrab.grab(bbox=(x, y+height//2, x+width, y+height//2+2)).convert("L")
     values = [row.getpixel((round(width*(58+48*i)/548), 0)) for i in range(10)]
+    frame.values = values
     if values[0] < 200 or values[9] > 55 or any(55 < v < 200 for v in values):
         return None
     number = sum((v > 150) << i for i,v in enumerate(values[1:-1]))
@@ -47,6 +48,9 @@ def expect(player, label, lo, hi, timeout=5):
     start = time.monotonic()
     try:
         return wait_for(f"{label} did not reach frames {lo}..{hi}", check, timeout=timeout)[0]
+    except RuntimeError:
+        print("Last observed luminance samples:", getattr(frame, "values", None), flush=True)
+        raise
     finally:
         print(f"{label} in {time.monotonic()-start:.2f}s, displayed frames {previous[-12:]}", flush=True)
 
@@ -130,7 +134,7 @@ def check(player, remote, require_audio):
         raise RuntimeError(f"Unexpected VLC duration {seconds}s")
     if require_audio:
         audio_track(remote)
-    for target in (11,4,13):
+    for target in (11,4,9,13):
         remote.sendall(f"seek {target}\n".encode())
         expect(player, f"Playing seek to {target}s", target*10-4, target*10+5)
     remote.sendall(b"pause\n")
@@ -151,7 +155,7 @@ def check(player, remote, require_audio):
         raise RuntimeError("Old scrub request replaced the selected frame")
     remote.sendall(b"pause\n")
     expect(player, "Resume from last paused position", actual+5, actual+17)
-    print("PASS: valid M2TS duration, visual progression, 3 running seeks, 5 paused seekbar clicks, drag and resume", flush=True)
+    print("PASS: valid M2TS duration, visual progression, 4 running seeks, 5 paused seekbar clicks, drag and resume", flush=True)
 
 
 def main():

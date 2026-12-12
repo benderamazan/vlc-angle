@@ -21,6 +21,14 @@ def main():
          '-c:a','aac','-f','mpegts','-mpegts_m2ts_mode','1',str(dest)]
     subprocess.run(cmd,input=frames,check=True)
     dest.with_suffix('.m2ts.gz').write_bytes(gzip.compress(dest.read_bytes(),mtime=0))
+    # Open-GOP CRA with a leading picture that sorts before it in display order.
+    hevc = dest.with_name("chart-hevc.m2ts")
+    subprocess.run(['ffmpeg', '-loglevel', 'error', '-y', '-i', str(dest),
+                    '-map', '0:v:0', '-map', '0:a:0', '-c:v', 'libx265',
+                    '-preset', 'ultrafast', '-x265-params',
+                    'pools=2:frame-threads=2:scenecut=0:keyint=90:log-level=error',
+                    '-c:a', 'ac3', '-f', 'mpegts', '-mpegts_m2ts_mode', '1', str(hevc)], check=True)
+    hevc.with_suffix('.m2ts.gz').write_bytes(gzip.compress(hevc.read_bytes(),mtime=0))
 
 if __name__=='__main__':
     main()

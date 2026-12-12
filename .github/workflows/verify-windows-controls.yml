@@ -22,7 +22,7 @@ jobs:
         with:
           name: windows
           path: package
-          run-id: 48961153213
+          run-id: 48961841611
           github-token: ${{ github.token }}
       - run: python -m pip install Pillow
       - name: Run pixel and control checks on the packaged Windows player
@@ -34,6 +34,8 @@ jobs:
           $test = '${{ matrix.test }}'
           if ($test -eq 'm2ts') {
             python tests/check_windows_m2ts.py $exe.FullName tests/chart.m2ts.gz --require-audio
+          } elseif ($test -eq 'm2ts-hevc') {
+            python tests/check_windows_m2ts.py $exe.FullName tests/chart-hevc.m2ts.gz
           } elseif ($test -eq 'm2ts-silent') {
             python tests/check_windows_m2ts.py $exe.FullName tests/chart.m2ts.gz --silent
           } elseif ($test -eq 'navigation') {

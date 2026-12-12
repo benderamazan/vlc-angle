@@ -1,4 +1,4 @@
-name: Check compact player startup and opening titles on Windows
+name: Check startup, title sizing, duration and automatic loops on Windows
 on:
   push:
     branches: [codex/windows-controls-validation]
@@ -10,7 +10,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        test: [startup, direct3d11, wingdi]
+        test: [startup, direct3d11, wingdi, loops]
     runs-on: windows-latest
     timeout-minutes: 6
     steps:
@@ -22,7 +22,7 @@ jobs:
         with:
           name: windows
           path: package
-          run-id: 48944575622
+          run-id: 48945700841
           github-token: ${{ github.token }}
       - run: python -m pip install Pillow
         if: matrix.test != 'startup'
@@ -34,7 +34,9 @@ jobs:
           $exe = Get-ChildItem -Path player -Filter 'vlc.exe' -Recurse | Select-Object -First 1
           if ('${{ matrix.test }}' -eq 'startup') {
             python tests/check_windows_startup.py $exe.FullName
+          } elseif ('${{ matrix.test }}' -eq 'loops') {
+            python tests/check_windows_loop_title.py $exe.FullName tests/loop-title.mp4.gz --mode all
           } else {
-            python tests/check_windows_title.py $exe.FullName tests/matte.mp4.gz --output ${{ matrix.test }}
+            python tests/check_windows_title.py $exe.FullName tests --output ${{ matrix.test }}
           }
           exit $LASTEXITCODE

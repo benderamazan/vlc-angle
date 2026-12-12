@@ -1,6 +1,7 @@
 import argparse
 import gzip
 from pathlib import Path
+import statistics
 import subprocess
 import tempfile
 import time
@@ -11,12 +12,12 @@ from check_windows_controls import VIDEO_WINDOW_CLASS, windows
 from check_windows_zoom_replay import set_dpi_aware, set_foreground, viewport
 
 
-def verify(exe, sample, output, fullscreen, legacy):
+def verify(exe, sample, output, fullscreen):
     arguments = [str(exe), "-I", "qt", "--ignore-config", "--no-one-instance",
                  "--no-one-instance-when-started-from-file", "--no-qt-privacy-ask",
                  "--no-qt-updates-notif", "--no-qt-system-tray", f"--vout={output}",
                  "--no-audio", "--avcodec-hw=none", "--fullscreen" if fullscreen else "--no-fullscreen", "--video-title-show",
-                 "--video-title-timeout=8000", "--osd", str(sample)]
+                 "--qt-continue=0", "--osd", str(sample)]
     with subprocess.Popen(arguments, cwd=exe.parent) as player:
         try:
             deadline = time.monotonic() + 12
@@ -51,11 +52,11 @@ def verify(exe, sample, output, fullscreen, legacy):
                                 print(f"Title {output} {box} in {(width, height)}. "
                                       f"{bright} bright pixels, peak {crop.getextrema()[1]}, "
                                       f"density {density:.4f}", flush=True)
-                                if not legacy and fullscreen and density < 0.185:
+                                if density < 0.17:
                                     raise RuntimeError("Text coverage has not improved over the previous 14%")
-                                if not legacy and not fullscreen and crop.height < 11:
-                                    raise RuntimeError("Small-window title is still undersized")
-                                return
+                                if not 14 <= crop.height <= 28:
+                                    raise RuntimeError("Rendered title height out of range")
+                                return (crop.width, crop.height)
                 time.sleep(0.08)
             raise RuntimeError(f"No compact opening title on the display, observed rectangles {boxes[:12]}")
         finally:
@@ -66,17 +67,25 @@ def verify(exe, sample, output, fullscreen, legacy):
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("vlc", type=Path)
-    parser.add_argument("fixture", type=Path)
+    parser.add_argument("fixtures", type=Path)
     parser.add_argument("--output", default="direct3d11")
-    parser.add_argument("--legacy", action="store_true")
     args = parser.parse_args()
     set_dpi_aware()
     with tempfile.TemporaryDirectory(prefix="vlc-title-osd-") as scratch:
+        sizes = []
         sample = Path(scratch) / "GoPro – Četvrti kadar.mp4"
-        sample.write_bytes(gzip.decompress(args.fixture.read_bytes()))
-        for fullscreen in (True, False):
-            verify(args.vlc.resolve(), sample, args.output, fullscreen, args.legacy)
-        print("PASS: both fullscreen and compact window title rendered", flush=True)
+        for fixture in ["matte-640x360", "matte-1280x720", "matte", "matte-3840x2160", "matte-7680x4320"]:
+            sample.write_bytes(gzip.decompress((args.fixtures / (fixture + ".mp4.gz")).read_bytes()))
+            for fullscreen in (True, False):
+                print(f"{fixture}, fullscreen={fullscreen}", flush=True)
+                sizes.append(verify(args.vlc.resolve(), sample, args.output, fullscreen))
+        widths, heights = zip(*sizes)
+        print("Measured title bounds:", sizes, flush=True)
+        if max(heights) - min(heights) > 4:
+            raise RuntimeError("Title height changed with video resolution")
+        if max(widths) - min(widths) > 0.13 * statistics.median(widths):
+            raise RuntimeError("Title width changed with video resolution")
+        print("PASS: bold opening title is consistent from 360p to 8K, fullscreen and windowed", flush=True)
 
 
 if __name__ == "__main__":

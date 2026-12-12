@@ -106,22 +106,23 @@ def orientation(player, fullscreen):
         expect(player, label, expected, fullscreen)
 
     check("R alone", NORMAL, "R")
-    check("Y alone", NORMAL, "Y")
+    check("3 alone", NORMAL, "3")
     check("R+up", CW, "R", 1)
     check("R+up x2", HALF, "R", 1)
     check("R+down from 180", CW, "R", -1)
     check("R twice", NORMAL, "R", double=True)
     check("R+down", CCW, "R", -1)
     check("R+up after R+down", NORMAL, "R", 1)
-    check("Y+up", VFLIP, "Y", 1)
-    check("Y+up again", NORMAL, "Y", 1)
-    check("Y+down", HFLIP, "Y", -1)
+    check("3+up", VFLIP, "3", 1)
+    check("3+up again", NORMAL, "3", 1)
+    check("3+down", HFLIP, "3", -1)
+    check("Legacy double Y keeps flip", HFLIP, "Y", double=True)
     check("Combined", DIAGONALS, "R", 1)
     check("R twice retains flip", HFLIP, "R", double=True)
     check("Combined again", DIAGONALS, "R", 1)
-    check("Y twice retains rotation", CW, "Y", double=True)
+    check("3 twice retains rotation", CW, "3", double=True)
     check("R twice restores image", NORMAL, "R", double=True)
-    print("PASS: held R/Y with both wheel directions and independent double-tap resets", flush=True)
+    print("PASS: holding R or 3 with both wheel directions and independent double-tap resets", flush=True)
 
 
 def noise(player, fullscreen, label, expected=NORMAL, expected_level=128):
@@ -161,7 +162,7 @@ def test_effects(player, fullscreen, before, orientation_only, ultra_only, secon
     if not ultra_only:
         orientation(player, fullscreen)
         gesture(player, "R", 1)
-        gesture(player, "Y", -1)
+        gesture(player, "3", -1)
         expected = expect(player, "Combined before EOF", DIAGONALS, fullscreen)[0]
     else:
         expected = NORMAL

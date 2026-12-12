@@ -10,7 +10,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        test: [focus-window, focus-full, focus-switch]
+        test: [focus-timing, focus-right, focus-controls]
     runs-on: windows-latest
     timeout-minutes: 6
     steps:
@@ -32,7 +32,13 @@ jobs:
           Expand-Archive -LiteralPath $archive.FullName -DestinationPath player
           $exe = Get-ChildItem -Path player -Filter 'vlc.exe' -Recurse | Select-Object -First 1
           $test = '${{ matrix.test }}'
-          if ($test -eq 'focus-window') {
+          if ($test -eq 'focus-timing') {
+            python tests/check_windows_playback_focus.py $exe.FullName tests/effects.mp4.gz --case timing
+          } elseif ($test -eq 'focus-right') {
+            python tests/check_windows_playback_focus.py $exe.FullName tests/effects.mp4.gz --case right
+          } elseif ($test -eq 'focus-controls') {
+            python tests/check_windows_playback_focus.py $exe.FullName tests/effects.mp4.gz --case controls --case default
+          } elseif ($test -eq 'focus-window') {
             python tests/check_windows_playback_focus.py $exe.FullName tests/effects.mp4.gz --case play --case click
           } elseif ($test -eq 'focus-full') {
             python tests/check_windows_playback_focus.py $exe.FullName tests/effects.mp4.gz --case fullscreen --case return

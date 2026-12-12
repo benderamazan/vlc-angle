@@ -1,0 +1,83 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Codex <codex@openai.com>
+Date: Sat, 12 Dec 2026 08:28:31 +0100
+Subject: [PATCH] Size the opening title using the pending window resize on the
+ first frame
+
+---
+ src/video_output/display.c    | 18 ++++++++++++++++++
+ src/video_output/display.h    |  1 +
+ src/video_output/video_text.c |  8 ++++----
+ 3 files changed, 23 insertions(+), 4 deletions(-)
+
+diff --git a/src/video_output/display.c b/src/video_output/display.c
+index 869c575..c524986 100644
+--- a/src/video_output/display.c
++++ b/src/video_output/display.c
+@@ -399,6 +399,24 @@ typedef struct {
+     int  display_height;
+ } vout_display_owner_sys_t;
+ 
++/* The display applies resize events after presenting a frame. The opening
++ * title already needs the reported window size on that first frame. */
++unsigned vout_GetDisplayPictureHeight(const vout_display_t *vd)
++{
++    vout_display_owner_sys_t *osys = vd->owner.sys;
++    vout_display_cfg_t cfg = *vd->cfg;
++    vlc_mutex_lock(&osys->lock);
++    if (osys->ch_display_size && osys->display_width > 0 && osys->display_height > 0) {
++        cfg.display.width = osys->display_width;
++        cfg.display.height = osys->display_height;
++    }
++    vlc_mutex_unlock(&osys->lock);
++
++    vout_display_place_t place;
++    vout_display_PlacePicture(&place, &vd->source, &cfg, false);
++    return place.height;
++}
++
+ static int VoutDisplayCreateRender(vout_display_t *vd)
+ {
+     vout_display_owner_sys_t *osys = vd->owner.sys;
+diff --git a/src/video_output/display.h b/src/video_output/display.h
+index 6ba0612..7b3f439 100644
+--- a/src/video_output/display.h
++++ b/src/video_output/display.h
+@@ -40,3 +40,4 @@ void vout_SetDisplayWindowSize(vout_thread_t *, unsigned, unsigned);
+ int  vout_HideWindowMouse(vout_thread_t *, bool);
+ 
+ void vout_UpdateDisplaySourceProperties(vout_display_t *vd, const video_format_t *);
++unsigned vout_GetDisplayPictureHeight(const vout_display_t *);
+diff --git a/src/video_output/video_text.c b/src/video_output/video_text.c
+index 4bd5c44..63a0c34 100644
+--- a/src/video_output/video_text.c
++++ b/src/video_output/video_text.c
+@@ -31,6 +31,7 @@
+ #include <vlc_vout.h>
+ #include <vlc_vout_osd.h>
+ #include "vout_internal.h"
++#include "display.h"
+ 
+ struct subpicture_updater_sys_t {
+     int position;
+@@ -48,14 +49,13 @@ static int TitleFontSize(const vout_thread_t *vout, const video_format_t *dst)
+     if (!vd || !vd->cfg)
+         return pixels;
+ 
+-    vout_display_place_t place;
+-    vout_display_PlacePicture(&place, &vd->source, vd->cfg, false);
+-    if (!place.height)
++    const unsigned height = vout_GetDisplayPictureHeight(vd);
++    if (!height)
+         return pixels;
+ 
+     /* Bound glyph allocations while a window is being minimized. */
+     const int64_t size = ((int64_t)pixels * dst->i_visible_height
+-                          + place.height / 2) / place.height;
++                          + height / 2) / height;
+     return VLC_CLIP(size, 1, 1024);
+ }
+ 
+-- 
+2.56.1
+

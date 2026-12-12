@@ -11,7 +11,7 @@ import traceback
 
 from PIL import ImageGrab
 
-from check_windows_controls import RIGHT, bind, class_name, map_key, window_pid, windows
+from check_windows_controls import RIGHT, bind, class_name, map_key, send_key, window_pid, windows
 from check_windows_effects import (
     CW, NORMAL, Player, expect, foreground, key_event, mouse_event,
     move_cursor, set_dpi_aware, set_foreground, viewport, wait_for,
@@ -28,7 +28,7 @@ gui_info = bind("GetGUIThreadInfo", w.BOOL, w.DWORD, c.POINTER(GuiInfo))
 CTRL, SHIFT = 0xA2, 0xA0  # Physical left modifiers
 RCTRL, RSHIFT = 0xA3, 0xA1
 SCENARIOS = ("play", "click", "fullscreen", "return", "switch", "stop",
-             "right", "timing", "controls", "default")
+             "right", "timing", "timing-fullscreen", "controls", "default", "native")
 
 
 def details(player, label):
@@ -132,14 +132,25 @@ def verify_rotation(player, fullscreen, label):
     expect(player, label + " Ctrl+wheel", CW, fullscreen, timeout=4)
     time.sleep(.45)
     details(player, f"Before {label} double Ctrl")
-    key(ctrl, 2, interval=.45 if label == "timing" else .15)
+    if label == "native":
+        # Queue the two presses on the video thread, bypassing the Qt widget.
+        send_key(player.video(), 0x11)
+        time.sleep(.15)
+        send_key(player.video(), 0x11)
+    else:
+        key(ctrl, 2, interval=.45 if label.startswith("timing") else .15)
     expect(player, label + " double Ctrl", NORMAL, fullscreen, timeout=4)
     print(f"PASS: {label} rotation and reset", flush=True)
 
 
 def verify_exit(player, label):
     details(player, f"Before {label} double Shift")
-    key(RSHIFT if label == "right" else SHIFT, 2, interval=.45 if label == "timing" else .15)
+    if label == "native":
+        send_key(player.video(), 0x10)
+        time.sleep(.15)
+        send_key(player.video(), 0x10)
+    else:
+        key(RSHIFT if label == "right" else SHIFT, 2, interval=.45 if label.startswith("timing") else .15)
     try:
         code = player.process.wait(timeout=5)
     except subprocess.TimeoutExpired as exc:
@@ -157,7 +168,7 @@ def exercise(player, scenario):
     errors = []
     if not foreground_is_player(player):
         raise RuntimeError("VLC did not naturally retain the foreground after launch")
-    if scenario == "right":
+    if scenario in ("right", "native"):
         click(player, 2)
         expect(player, "Entered fullscreen", NORMAL, True, timeout=6)
         fullscreen = True
@@ -172,7 +183,7 @@ def exercise(player, scenario):
                 errors.append(str(exc))
                 details(player, "Paused Ctrl failed")
         click(player, 1)  # Resume.
-    if scenario in ("fullscreen", "return"):
+    if scenario in ("fullscreen", "timing-fullscreen", "return"):
         click(player, 2)
         expect(player, "Double click to fullscreen", NORMAL, True, timeout=6)
         fullscreen = True

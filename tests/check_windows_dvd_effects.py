@@ -87,7 +87,7 @@ def test_title(player, fullscreen, orientation_only, ultra_only, output):
         gesture(player, "R", 1)
         expect(player, "DVD R+up", CW, fullscreen)
         gesture(player, "3", double=True)
-        expect(player, "First DVD angle preserves rotation", CW, fullscreen)
+        expect(player, "Rapid 3 presses preserve rotation", CW, fullscreen)
         gesture(player, "R", double=True)
         expect(player, "DVD double R restores image", NORMAL, fullscreen)
         # Leave rotation active at EOF to check the interactive menu is usable.
@@ -135,8 +135,8 @@ def run(exe, disc, args):
         if not args.simple and not args.ultra_only:
             text = log.read_text(encoding="utf-8", errors="replace")
             if text.count("no alternate camera angles in this title") < 3:
-                raise RuntimeError("Expected three single-angle notices for 3+up, 3+down and double 3")
-            print("PASS: all three gestures reached dvdnav on the single-angle DVD", flush=True)
+                raise RuntimeError("Expected a single-angle notice for each 3 press or batch")
+            print("PASS: DVD reports no extra camera and stays upright", flush=True)
 
 
 def main():

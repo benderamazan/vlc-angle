@@ -1,4 +1,4 @@
-"""Verify the camera selected by 3+wheel using three interleaved DVD views."""
+"""Check plain 3 on a three-camera DVD, including a legacy angle binding on U."""
 import argparse
 import lzma
 from pathlib import Path
@@ -9,17 +9,12 @@ import time
 
 from PIL import ImageGrab
 
-from check_windows_controls import send_key
+from check_windows_controls import map_key, send_key
 from check_windows_dvd_effects import menu
 from check_windows_effects import (
-    NORMAL, Player, classify, expect, gesture, set_dpi_aware, set_foreground,
+    NORMAL, Player, classify, expect, gesture, key_event, set_dpi_aware, set_foreground,
     viewport, wait_for,
 )
-
-
-# Exercise the two wraparounds and reset to angle 1 from *both* alternatives.
-# An incorrect reset implemented as one fixed relative step fails one case.
-STEPS = ((1, 2), (1, 3), (1, 1), (-1, 3), (-1, 2), (0, 1), (-1, 3), (0, 1))
 
 
 def view(player, angle):
@@ -52,16 +47,47 @@ def view(player, angle):
 
 def exercise(player, fullscreen):
     menu(player, timeout=15)
-    gesture(player, "3", double=True)
+    gesture(player, "3")
+    gesture(player, "U")
     send_key(menu(player, timeout=4), 0x28)
     hwnd = menu(player, timeout=4, lower_selected=True)
     time.sleep(.18)
     send_key(hwnd, 0x0D)
     expect(player, "DVD title", NORMAL, fullscreen, timeout=12)
     view(player, 1)
-    for direction, expected in STEPS:
-        gesture(player, "3", wheel=direction, double=direction == 0)
-        view(player, expected)
+    # The new binding must act at key-down, without waiting for a wheel
+    # event, a second press, or a release. Observe the actual DVD image.
+    vk = ord("3")
+    scan = map_key(vk, 0)
+    key_event(vk, scan, 0, 0)
+    try:
+        view(player, 2)
+    finally:
+        key_event(vk, scan, 2, 0)
+    print("PASS: first 3 selected angle 2 before key-up", flush=True)
+
+    # An old VLC profile might still have key-angle-next=u. Test the native
+    # video path and the ordinary Qt keyboard path independently.
+    send_key(player.video(), ord("U"))
+    time.sleep(.8)
+    view(player, 2)
+    gesture(player, "3")
+    view(player, 3)
+    gesture(player, "3")
+    view(player, 1)
+    gesture(player, "3", double=True)
+    view(player, 3)
+    print("PASS: separate presses wrap 3 to 1, two rapid presses advance 1 to 3", flush=True)
+
+    # Key-down still counts once. Neither wheel direction can select an
+    # additional camera, reverse the cycle, or mirror the decoded picture.
+    gesture(player, "3", wheel=-1)
+    view(player, 1)
+    gesture(player, "3", wheel=1)
+    view(player, 2)
+    gesture(player, "U")
+    time.sleep(.8)
+    view(player, 2)
     # The disc returns to the interactive menu at the end of title 2.
     send_key(menu(player, timeout=30), 0x28)
     menu(player, timeout=5, lower_selected=True)
@@ -71,15 +97,20 @@ def exercise(player, fullscreen):
 def verify_log(text):
     actual = [(int(a), int(b), int(n)) for a, b, n in
               re.findall(r"angle (\d+) -> (\d+) \(of (\d+)\)", text)]
-    sequence = [1] + [angle for _, angle in STEPS]
-    wanted = [(a, b, 3) for a, b in zip(sequence, sequence[1:])]
-    if actual != wanted:
-        raise RuntimeError(f"Wrong dvdnav transitions: expected {wanted}, got {actual}")
-    print(f"PASS: libdvdnav selected {sequence} on a 3-angle title", flush=True)
+    # libdvdnav processes an atomic batch once per demux iteration. Only
+    # the rapid pair may legitimately appear as a single +2 transition.
+    sequences = ([1, 2, 3, 1, 2, 3, 1, 2], [1, 2, 3, 1, 3, 1, 2])
+    for sequence in sequences:
+        if actual == [(a, b, 3) for a, b in zip(sequence, sequence[1:])]:
+            print(f"PASS: libdvdnav selected {sequence}; U and wheel added no steps", flush=True)
+            return
+    raise RuntimeError(f"Incorrect DVD camera transitions: {actual}")
 
 
 def run(exe, disc, fullscreen):
-    log = disc.with_suffix(".log")
+    mode = "fullscreen" if fullscreen else "windowed"
+    print(f"Testing DVD camera key in {mode} mode", flush=True)
+    log = disc.with_suffix(f".{mode}.log")
     command = [str(exe), "-I", "qt", "--ignore-config", "--no-one-instance",
                "--no-one-instance-when-started-from-file", "--no-qt-privacy-ask",
                "--no-qt-updates-notif", "--no-qt-system-tray", "--no-video-title-show",
@@ -89,6 +120,9 @@ def run(exe, disc, fullscreen):
                "--disc-caching=80", "--file-caching=80", "--hotkeys-y-wheel-mode=4",
                "--no-repeat", "--no-loop", "--file-logging", f"--logfile={log}",
                "--verbose=2", str(disc)]
+    if fullscreen:
+        # Cover the previously saved U shortcut in both VLC key maps.
+        command[1:1] = ["--key-angle-next=u", "--global-key-angle-next=u"]
     with subprocess.Popen(command, cwd=exe.parent) as process:
         player = Player(process)
         try:
@@ -111,13 +145,16 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("vlc", type=Path)
     parser.add_argument("fixture", type=Path, help="angles.iso.xz")
-    parser.add_argument("--fullscreen", action="store_true")
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument("--fullscreen", action="store_true")
+    mode.add_argument("--both", action="store_true", help="check windowed then fullscreen")
     args = parser.parse_args()
     set_dpi_aware()
     with tempfile.TemporaryDirectory(prefix="vlc-dvd-angles-") as temp:
         disc = Path(temp) / "Angles.iso"
         disc.write_bytes(lzma.decompress(args.fixture.read_bytes()))
-        run(args.vlc.resolve(), disc, args.fullscreen)
+        for fullscreen in (False, True) if args.both else (args.fullscreen,):
+            run(args.vlc.resolve(), disc, fullscreen)
 
 
 if __name__ == "__main__":

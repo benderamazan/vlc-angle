@@ -23,6 +23,7 @@ def verify(exe, sample, output, fullscreen):
             deadline = time.monotonic() + 12
             foreground = False
             boxes = []
+            first_ink = None
             while time.monotonic() < deadline and player.poll() is None:
                 visible = [win for win in windows(player.pid) if win[4] and win[3] > 0]
                 if not foreground:
@@ -40,10 +41,14 @@ def verify(exe, sample, output, fullscreen):
                         image = ImageGrab.grab(bbox=(x, y, x + width, y + height))
                         box = image.convert("L").point(lambda value: 255 if value > 160 else 0).getbbox()
                         if box is not None:
-                            if box not in boxes:
+                            if first_ink is None:
+                                first_ink = time.monotonic()
+                            elapsed = time.monotonic() - first_ink
+                            if not boxes or box != boxes[-1]:
+                                print(f"  {elapsed:.3f}s: bounds {box} in {(width, height)}", flush=True)
                                 boxes.append(box)
                             left, top, right, bottom = box
-                            if (0.006 * width <= left < 0.15 * width and
+                            if (elapsed >= 0.65 and 0.006 * width <= left < 0.15 * width and
                                     0.008 * height <= top < 0.18 * height and
                                     0.005 * height <= bottom - top < 0.12 * height):
                                 crop = image.convert("L").crop(box)
@@ -57,7 +62,7 @@ def verify(exe, sample, output, fullscreen):
                                 if not 14 <= crop.height <= 28:
                                     raise RuntimeError("Rendered title height out of range")
                                 return (crop.width, crop.height)
-                time.sleep(0.08)
+                time.sleep(0.015)
             raise RuntimeError(f"No compact opening title on the display, observed rectangles {boxes[:12]}")
         finally:
             if player.poll() is None:

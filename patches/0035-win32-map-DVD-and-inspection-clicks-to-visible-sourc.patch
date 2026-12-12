@@ -1,0 +1,127 @@
+From 0c8d33b027a257cd31ec039968e85c9f15355aba Mon Sep 17 00:00:00 2001
+From: Codex <codex@openai.com>
+Date: Fri, 11 Dec 2026 18:25:02 +0100
+Subject: [PATCH] win32: map DVD and inspection clicks to visible source pixels
+
+---
+ modules/video_output/win32/events.c | 72 +++++++++++++++++------------
+ 1 file changed, 43 insertions(+), 29 deletions(-)
+
+diff --git a/modules/video_output/win32/events.c b/modules/video_output/win32/events.c
+index 77a5c96..e1b9dcb 100644
+--- a/modules/video_output/win32/events.c
++++ b/modules/video_output/win32/events.c
+@@ -296,12 +296,11 @@ static RECT MoveInspectionRect(RECT rect, RECT bounds, LONG dx, LONG dy)
+     return rect;
+ }
+ 
+-static POINT InspectionSourcePoint(const video_format_t *source, POINT p)
++static POINT OrientedSourcePoint(video_orientation_t orientation, LONG width,
++                                 LONG height, POINT p)
+ {
+-    const LONG width = source->i_visible_width;
+-    const LONG height = source->i_visible_height;
+     /* Invert the Direct3D 11 quad's display orientation. */
+-    switch (source->orientation)
++    switch (orientation)
+     {
+         case ORIENT_HFLIPPED:       return (POINT){ width - p.x, p.y };
+         case ORIENT_VFLIPPED:       return (POINT){ p.x, height - p.y };
+@@ -317,8 +316,12 @@ static POINT InspectionSourcePoint(const video_format_t *source, POINT p)
+ static void InspectionCrop(const video_format_t *source, RECT viewport,
+                            video_format_t *crop)
+ {
+-    POINT a = InspectionSourcePoint(source, (POINT){ viewport.left, viewport.top });
+-    POINT b = InspectionSourcePoint(source, (POINT){ viewport.right, viewport.bottom });
++    const LONG width = source->i_visible_width;
++    const LONG height = source->i_visible_height;
++    POINT a = OrientedSourcePoint(source->orientation, width, height,
++                                  (POINT){ viewport.left, viewport.top });
++    POINT b = OrientedSourcePoint(source->orientation, width, height,
++                                  (POINT){ viewport.right, viewport.bottom });
+ 
+     *crop = *source;
+     crop->i_x_offset += __MIN(a.x, b.x);
+@@ -597,6 +600,36 @@ static bool HandleInspectionGesture(event_thread_t *event, const MSG *msg)
+     SetCapture(msg->hwnd);
+     return true;
+ }
++
++static void SendVideoMousePosition(event_thread_t *event, const MSG *msg)
++{
++    vlc_mutex_lock(&event->lock);
++    vout_display_place_t place = event->place;
++    const video_format_t source = event->source;
++    const video_orientation_t orientation = event->inspection.enabled
++                                          ? source.orientation : ORIENT_NORMAL;
++    vlc_mutex_unlock(&event->lock);
++
++    if (place.width == 0 || place.height == 0 ||
++        source.i_visible_width == 0 || source.i_visible_height == 0)
++        return;
++
++    if (msg->hwnd == event->hvideownd)
++        place.x = place.y = 0; /* The video child begins at the picture. */
++
++    const bool swap = ORIENT_IS_SWAP(orientation);
++    const LONG width = swap ? source.i_visible_height : source.i_visible_width;
++    const LONG height = swap ? source.i_visible_width : source.i_visible_height;
++    POINT point = {
++        floor((GET_X_LPARAM(msg->lParam) - place.x) * (double)width / place.width),
++        floor((GET_Y_LPARAM(msg->lParam) - place.y) * (double)height / place.height),
++    };
++    point = OrientedSourcePoint(orientation, source.i_visible_width - 1,
++                                 source.i_visible_height - 1, point);
++    vout_display_SendEventMouseMoved(event->vd, (LONG)source.i_x_offset + point.x,
++                                     (LONG)source.i_y_offset + point.y);
++}
++
+ /*****************************************************************************
+  * EventThread: Create video window & handle its messages
+  *****************************************************************************
+@@ -645,9 +678,6 @@ static void *EventThread( void *p_this )
+     int wheel_modifiers = 0;
+     for( ;; )
+     {
+-        vout_display_place_t place;
+-        video_format_t       source;
+-
+         if( !GetMessage( &msg, 0, 0, 0 ) )
+         {
+             vlc_mutex_lock( &p_event->lock );
+@@ -709,31 +739,15 @@ static void *EventThread( void *p_this )
+         case WM_MOUSEMOVE:
+             if( p_event->play_click_pressed && IsPlayClickDrag( play_click.pressed_at, msg.pt ) )
+                 p_event->play_click_pressed = false;
+-
+-            vlc_mutex_lock( &p_event->lock );
+-            place  = p_event->place;
+-            source = p_event->source;
+-            vlc_mutex_unlock( &p_event->lock );
+-
+-            if( place.width > 0 && place.height > 0 )
+-            {
+-                if( msg.hwnd == p_event->hvideownd )
+-                {
+-                    /* Child window */
+-                    place.x = 0;
+-                    place.y = 0;
+-                }
+-                const int x = source.i_x_offset +
+-                    (int64_t)(GET_X_LPARAM(msg.lParam) - place.x) * source.i_width  / place.width;
+-                const int y = source.i_y_offset +
+-                    (int64_t)(GET_Y_LPARAM(msg.lParam) - place.y) * source.i_height / place.height;
+-                vout_display_SendEventMouseMoved(vd, x, y);
+-            }
++            SendVideoMousePosition( p_event, &msg );
+             break;
+         case WM_NCMOUSEMOVE:
+             break;
+ 
+         case WM_LBUTTONDOWN:
++            /* The menu may have opened under a stationary cursor. */
++            if( var_GetBool( vd->obj.parent, "dvd-interactive" ) )
++                SendVideoMousePosition( p_event, &msg );
+             if( !(msg.wParam & (MK_CONTROL | MK_SHIFT | MK_MBUTTON | MK_RBUTTON)) &&
+                 !(GetKeyState( VK_MENU ) & 0x8000) && CanPlayClick( vd ) )
+             {

@@ -1,0 +1,32 @@
+From 72858855b1b6ea8bbd1e83c6b1ebdaebe72bf970 Mon Sep 17 00:00:00 2001
+From: Codex <codex@openai.com>
+Date: Fri, 11 Dec 2026 15:00:13 +0100
+Subject: [PATCH] qt: preserve numeric filename sorting in the C locale
+
+---
+ modules/gui/qt/main_interface.cpp | 5 ++++-
+ 1 file changed, 4 insertions(+), 1 deletion(-)
+
+diff --git a/modules/gui/qt/main_interface.cpp b/modules/gui/qt/main_interface.cpp
+index 8795049..7381f73 100644
+--- a/modules/gui/qt/main_interface.cpp
++++ b/modules/gui/qt/main_interface.cpp
+@@ -50,6 +50,7 @@
+ #include <QCollator>
+ #include <QFileInfo>
+ #include <QKeyEvent>
++#include <QLocale>
+ 
+ #include <QUrl>
+ #include <QSize>
+@@ -1774,7 +1775,9 @@ void MainInterface::playAdjacentFolderFile( int direction )
+     if( !files.contains( current ) )
+         files.append( current );
+ 
+-    QCollator names;
++    const QLocale locale;
++    /* Qt's C collation ignores numeric ordering. */
++    QCollator names( locale.language() == QLocale::C ? QLocale( QLocale::English ) : locale );
+     names.setCaseSensitivity( Qt::CaseInsensitive );
+     names.setNumericMode( true );
+     std::sort( files.begin(), files.end(), [&names, order]( const QFileInfo &a, const QFileInfo &b ) {

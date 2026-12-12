@@ -1,0 +1,92 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Codex <codex@openai.com>
+Date: Sat, 12 Dec 2026 13:56:41 +0100
+Subject: [PATCH] Clear pending taps on native focus loss and retire saved
+ global U on Windows
+
+Do not pair a modifier release delivered to a different application with the next tap. Point dvdread users to DVD with menus when the camera callback is unavailable.
+---
+ modules/control/globalhotkeys/win32.c |  4 ++++
+ modules/control/hotkeys.c             |  2 ++
+ modules/video_output/win32/events.c   | 16 +++++++++++++---
+ 3 files changed, 19 insertions(+), 3 deletions(-)
+
+diff --git a/modules/control/globalhotkeys/win32.c b/modules/control/globalhotkeys/win32.c
+index 4330091..e99fc7d 100644
+--- a/modules/control/globalhotkeys/win32.c
++++ b/modules/control/globalhotkeys/win32.c
+@@ -176,6 +176,10 @@ static void *Thread( void *p_data )
+         for( size_t i = 0; i < i_nb_keys; ++i )
+         {
+             uint_fast32_t i_key = p_keys[i];
++            /* Retire a saved global U as well as the local camera shortcut.
++             * Do not let RegisterHotKey take U away from other applications. */
++            if( i_key == 'u' && !strcmp( *ppsz_keys, "angle-next" ) )
++                continue;
+             UINT i_keyMod = 0;
+             if( i_key & KEY_MODIFIER_SHIFT ) i_keyMod |= MOD_SHIFT;
+             if( i_key & KEY_MODIFIER_ALT ) i_keyMod |= MOD_ALT;
+diff --git a/modules/control/hotkeys.c b/modules/control/hotkeys.c
+index 6495cf9..aa0d166 100644
+--- a/modules/control/hotkeys.c
++++ b/modules/control/hotkeys.c
+@@ -982,6 +982,8 @@ static int PutAction( intf_thread_t *p_intf, input_thread_t *p_input,
+         case ACTIONID_DVD_ANGLE_NEXT:
+             if( p_input && var_Type( p_input, "dvd-angle-next" ) != 0 )
+                 var_TriggerCallback( p_input, "dvd-angle-next" );
++            else if( p_input && var_GetBool( p_input, "dvd-video" ) )
++                DisplayMessage( p_vout, _("Open DVD with menus to change angles") );
+             else
+                 DisplayMessage( p_vout, _("No camera angles") );
+             break;
+diff --git a/modules/video_output/win32/events.c b/modules/video_output/win32/events.c
+index dc06d9b..8c244ac 100644
+--- a/modules/video_output/win32/events.c
++++ b/modules/video_output/win32/events.c
+@@ -55,6 +55,7 @@
+  * Local prototypes.
+  *****************************************************************************/
+ #define WM_VLC_CHANGE_TEXT  (WM_APP + 1)
++#define WM_VLC_CANCEL_TAPS  (WM_APP + 2)
+ #define VOUT_PLAY_CLICK_TIMER 1
+ 
+ enum inspection_drag { INSPECTION_IDLE, INSPECTION_PAN, INSPECTION_SELECT };
+@@ -1253,6 +1254,10 @@ static void *EventThread( void *p_this )
+             break;
+         }
+ 
++        case WM_VLC_CANCEL_TAPS:
++            var_SetInteger( vd->obj.libvlc, "view-modifier", VLC_VIEW_CANCEL );
++            break;
++
+         case WM_VLC_CHANGE_TEXT:
+         {
+             vlc_mutex_lock( &p_event->lock );
+@@ -1880,6 +1885,14 @@ static long FAR PASCAL WinVoutEventProc( HWND hwnd, UINT message,
+         return 1;
+     }
+ #endif
++    /* A key-up may be delivered to a different application. Cancel on
++     * our queue, outside the synchronous focus callback, for both HWNDs. */
++    if( message == WM_KILLFOCUS )
++    {
++        if( !wParam || GetAncestor( (HWND)wParam, GA_ROOT ) != GetAncestor( hwnd, GA_ROOT ) )
++            PostMessage( hwnd, WM_VLC_CANCEL_TAPS, 0, 0 );
++        return 0;
++    }
+     if( message == WM_CAPTURECHANGED )
+     {
+         p_event->play_click_pressed = false;
+@@ -1982,9 +1995,6 @@ static long FAR PASCAL WinVoutEventProc( HWND hwnd, UINT message,
+     case WM_ERASEBKGND:
+         return DefWindowProc(hwnd, message, wParam, lParam);
+ 
+-    case WM_KILLFOCUS:
+-        return 0;
+-
+     case WM_SETFOCUS:
+         return 0;
+ 
+-- 
+2.56.1
+

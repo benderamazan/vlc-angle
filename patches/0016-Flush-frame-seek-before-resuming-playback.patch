@@ -1,0 +1,38 @@
+From 907b7db3787c83cf0f33c710d65c05337f46e84f Mon Sep 17 00:00:00 2001
+From: Codex <codex@openai.com>
+Date: Fri, 11 Dec 2026 15:05:43 +0100
+Subject: [PATCH 16/18] Flush frame seek before resuming playback
+
+---
+ src/input/input.c | 11 ++++++-----
+ 1 file changed, 6 insertions(+), 5 deletions(-)
+
+diff --git a/src/input/input.c b/src/input/input.c
+index 46209cd..a6184e0 100644
+--- a/src/input/input.c
++++ b/src/input/input.c
+@@ -1870,10 +1870,6 @@ static void ControlUnpause( input_thread_t *p_input, vlc_tick_t i_control_date )
+         }
+     }
+ 
+-    /* Switch to play */
+-    input_ChangeState( p_input, PLAYING_S );
+-    es_out_SetPauseState( input_priv(p_input)->p_es_out, false, false, i_control_date );
+-
+     priv->b_frame_step_seek = false;
+     priv->frame_step_deadline = VLC_TICK_INVALID;
+     if( resume_frame )
+@@ -1881,7 +1877,12 @@ static void ControlUnpause( input_thread_t *p_input, vlc_tick_t i_control_date )
+         priv->b_next_frame = false;
+         ControlSeekFrame( p_input, step_pts - 1, step_time, false );
+     }
+-    else if( priv->b_next_frame )
++
++    /* Flush the paused seek before allowing the outputs to play again. */
++    input_ChangeState( p_input, PLAYING_S );
++    es_out_SetPauseState( priv->p_es_out, false, false, i_control_date );
++
++    if( priv->b_next_frame )
+     {
+         priv->b_next_frame = false;
+         int64_t i_time;

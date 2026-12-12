@@ -1,0 +1,128 @@
+From 91667a316fcbc2ea20baf0cf9885eda740d7b681 Mon Sep 17 00:00:00 2001
+From: Codex <codex@openai.com>
+Date: Fri, 11 Dec 2026 19:32:13 +0100
+Subject: [PATCH 42/46] win32: allow viewport controls in windowed DVD titles
+
+---
+ modules/video_output/win32/common.c |  2 +-
+ modules/video_output/win32/events.c | 33 +++++++++++++++++++++--------
+ modules/video_output/win32/events.h |  2 +-
+ 3 files changed, 26 insertions(+), 11 deletions(-)
+
+diff --git a/modules/video_output/win32/common.c b/modules/video_output/win32/common.c
+index d540975..b1aa2b1 100644
+--- a/modules/video_output/win32/common.c
++++ b/modules/video_output/win32/common.c
+@@ -451,7 +451,7 @@ void CommonManage(vout_display_t *vd)
+ 
+     /* HasMoved means here resize or move */
+     const bool inspection_changed = sys->event && EventThreadInspectionChanged(sys->event,
+-        vd->cfg->is_fullscreen && sys->src_fmt->projection_mode == PROJECTION_MODE_RECTANGULAR);
++        vd->cfg->is_fullscreen, sys->src_fmt->projection_mode == PROJECTION_MODE_RECTANGULAR);
+     if (!sys->event || EventThreadGetAndResetHasMoved(sys->event) || inspection_changed)
+         UpdateRects(vd, NULL, inspection_changed);
+ }
+diff --git a/modules/video_output/win32/events.c b/modules/video_output/win32/events.c
+index 65f13a1..2b72e39 100644
+--- a/modules/video_output/win32/events.c
++++ b/modules/video_output/win32/events.c
+@@ -357,9 +357,24 @@ static void ResetInspection(struct inspection *inspection)
+     inspection->viewport = inspection->bounds;
+ }
+ 
+-static bool InspectionAvailable(event_thread_t *event, bool fullscreen)
++static bool InspectionAvailable(event_thread_t *event, bool fullscreen, bool rectangular)
+ {
+-    return fullscreen && !var_GetBool(event->vd->obj.parent, "dvd-interactive");
++    if (!rectangular)
++        return false;
++
++    /* DVDNAV owns this variable. It also covers DVDs opened from file URIs.
++     * Its playable titles can use the viewport in the window or in either fullscreen mode. */
++    vlc_value_t dvd_interactive;
++    if (var_Get(event->vd->obj.parent, "dvd-interactive", &dvd_interactive) == VLC_SUCCESS)
++        return !dvd_interactive.b_bool;
++    return fullscreen;
++}
++
++static bool CanStartInspection(event_thread_t *event)
++{
++    /* A menu can become active before the display thread refreshes the placement. */
++    return event->inspection.available &&
++           !var_GetBool(event->vd->obj.parent, "dvd-interactive");
+ }
+ 
+ static int InspectionCommand(vlc_object_t *object, const char *name,
+@@ -374,7 +389,7 @@ static int InspectionCommand(vlc_object_t *object, const char *name,
+     if (strcmp(name, "video-inspection-reset") == 0)
+         ResetInspection(inspection);
+     else if (inspection->mode != INSPECTION_NATIVE &&
+-             InspectionAvailable(event, inspection->available))
++             CanStartInspection(event))
+     {
+         inspection->mode = INSPECTION_NATIVE;
+         inspection->drag = INSPECTION_IDLE;
+@@ -402,12 +417,12 @@ void EventThreadEnableInspection(event_thread_t *event)
+     vlc_mutex_unlock(&event->lock);
+ }
+ 
+-bool EventThreadInspectionChanged(event_thread_t *event, bool fullscreen)
++bool EventThreadInspectionChanged(event_thread_t *event, bool fullscreen, bool rectangular)
+ {
+     vlc_mutex_lock(&event->lock);
+     struct inspection *inspection = &event->inspection;
+     bool changed = inspection->enabled && (inspection->changed ||
+-                   inspection->available != InspectionAvailable(event, fullscreen));
++                   inspection->available != InspectionAvailable(event, fullscreen, rectangular));
+     vlc_mutex_unlock(&event->lock);
+     return changed;
+ }
+@@ -437,7 +452,7 @@ bool EventThreadPlaceInspection(event_thread_t *event, const video_format_t *sou
+     inspection->source_x = source->i_x_offset;
+     inspection->source_y = source->i_y_offset;
+     inspection->orientation = source->orientation;
+-    inspection->available = InspectionAvailable(event, cfg->is_fullscreen &&
++    inspection->available = InspectionAvailable(event, cfg->is_fullscreen,
+                              source->projection_mode == PROJECTION_MODE_RECTANGULAR);
+     inspection->changed = false;
+     if (source_changed || !inspection->available)
+@@ -486,7 +501,7 @@ bool EventThreadInspectionSelection(event_thread_t *event, RECT *rect)
+     struct inspection *inspection = &event->inspection;
+     *rect = inspection->selection;
+     bool visible = inspection->drag == INSPECTION_SELECT &&
+-                   InspectionAvailable(event, inspection->available) &&
++                   CanStartInspection(event) &&
+                    rect->right - rect->left >= 4 && rect->bottom - rect->top >= 4;
+     if (visible)
+         OffsetRect(rect, -inspection->place.x, -inspection->place.y);
+@@ -564,7 +579,7 @@ static bool HandleInspectionGesture(event_thread_t *event, const MSG *msg)
+     if (inspection->captured)
+     {
+         if (inspection->drag != INSPECTION_IDLE &&
+-            InspectionAvailable(event, inspection->available))
++            CanStartInspection(event))
+             UpdateInspectionDrag(inspection, point, released);
+         if (released)
+         {
+@@ -582,7 +597,7 @@ static bool HandleInspectionGesture(event_thread_t *event, const MSG *msg)
+     const bool inside = place.width > 0 && place.height > 0 &&
+                         point.x >= place.x && point.x < place.x + (int)place.width &&
+                         point.y >= place.y && point.y < place.y + (int)place.height;
+-    if (!InspectionAvailable(event, inspection->available) || !inside ||
++    if (!CanStartInspection(event) || !inside ||
+         (!select && inspection->mode == INSPECTION_FIT) || event->button_pressed)
+     {
+         vlc_mutex_unlock(&event->lock);
+diff --git a/modules/video_output/win32/events.h b/modules/video_output/win32/events.h
+index 9625f96..8ab491d 100644
+--- a/modules/video_output/win32/events.h
++++ b/modules/video_output/win32/events.h
+@@ -61,7 +61,7 @@ void            EventThreadUpdateSourceAndPlace( event_thread_t *p_event,
+ void            EventThreadUseOverlay( event_thread_t *, bool b_used );
+ bool            EventThreadGetAndResetHasMoved( event_thread_t * );
+ void            EventThreadEnableInspection( event_thread_t * );
+-bool            EventThreadInspectionChanged( event_thread_t *, bool fullscreen );
++bool            EventThreadInspectionChanged( event_thread_t *, bool fullscreen, bool rectangular );
+ bool            EventThreadPlaceInspection( event_thread_t *, const video_format_t *,
+                                             const vout_display_cfg_t *,
+                                             video_format_t *, vout_display_place_t * );

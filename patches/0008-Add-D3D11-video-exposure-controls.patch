@@ -1,0 +1,444 @@
+From 17e1a10d720fc7ab34a821e0dcec701b66301fce Mon Sep 17 00:00:00 2001
+From: Codex <codex@openai.com>
+Date: Fri, 11 Dec 2026 14:57:20 +0100
+Subject: [PATCH 08/12] Add D3D11 video exposure controls
+
+---
+ include/vlc_actions.h                      |  3 ++
+ modules/control/hotkeys.c                  | 16 ++++++
+ modules/video_output/win32/d3d11_quad.c    | 19 ++++++-
+ modules/video_output/win32/d3d11_quad.h    |  4 ++
+ modules/video_output/win32/d3d11_shaders.c | 53 ++++++++++++++++--
+ modules/video_output/win32/d3d11_shaders.h |  8 +--
+ modules/video_output/win32/direct3d11.c    | 62 ++++++++++++++++++++--
+ src/libvlc-module.c                        |  8 +++
+ src/misc/actions.c                         |  3 ++
+ 9 files changed, 165 insertions(+), 11 deletions(-)
+
+diff --git a/include/vlc_actions.h b/include/vlc_actions.h
+index 3b4358d..2b60e90 100644
+--- a/include/vlc_actions.h
++++ b/include/vlc_actions.h
+@@ -248,6 +248,9 @@ typedef enum vlc_action_id {
+     ACTIONID_DVD_ANGLE_NEXT,
+     ACTIONID_FRAME_PREVIOUS,
+     ACTIONID_FRAME_WHEEL_NEXT,
++    ACTIONID_EXPOSURE_DOWN,
++    ACTIONID_EXPOSURE_RESET,
++    ACTIONID_EXPOSURE_UP,
+ 
+ } vlc_action_id_t;
+ 
+diff --git a/modules/control/hotkeys.c b/modules/control/hotkeys.c
+index 5aad33d..558f3a6 100644
+--- a/modules/control/hotkeys.c
++++ b/modules/control/hotkeys.c
+@@ -1006,6 +1006,22 @@ static int PutAction( intf_thread_t *p_intf, input_thread_t *p_input,
+             break;
+ 
+         /* Video Output actions */
++        case ACTIONID_EXPOSURE_DOWN:
++        case ACTIONID_EXPOSURE_RESET:
++        case ACTIONID_EXPOSURE_UP:
++            if( p_vout && var_Type( p_vout, "d3d11-exposure" ) == VLC_VAR_FLOAT )
++            {
++                float stops = var_GetFloat( p_vout, "d3d11-exposure" );
++                if( i_action == ACTIONID_EXPOSURE_RESET )
++                    stops = 0.f;
++                else
++                    stops += i_action == ACTIONID_EXPOSURE_UP ? 0.25f : -0.25f;
++                if( var_SetFloat( p_vout, "d3d11-exposure", stops ) == VLC_SUCCESS )
++                    DisplayMessage( p_vout, _("Exposure: %+.2f EV"),
++                                    var_GetFloat( p_vout, "d3d11-exposure" ) );
++            }
++            break;
++
+         case ACTIONID_SNAPSHOT:
+             if( p_vout )
+                 var_TriggerCallback( p_vout, "video-snapshot" );
+diff --git a/modules/video_output/win32/d3d11_quad.c b/modules/video_output/win32/d3d11_quad.c
+index 2d5239e..c3eb8fb 100644
+--- a/modules/video_output/win32/d3d11_quad.c
++++ b/modules/video_output/win32/d3d11_quad.c
+@@ -42,6 +42,7 @@
+ #define nbLonBands SPHERE_SLICES
+ 
+ void D3D11_RenderQuad(d3d11_device_t *d3d_dev, d3d_quad_t *quad,
++                      ID3D11PixelShader *pixelShader,
+                       ID3D11ShaderResourceView *resourceView[D3D11_MAX_SHADER_VIEW],
+                       ID3D11RenderTargetView *d3drenderTargetView)
+ {
+@@ -62,7 +63,7 @@ void D3D11_RenderQuad(d3d11_device_t *d3d_dev, d3d_quad_t *quad,
+     ID3D11DeviceContext_VSSetShader(d3d_dev->d3dcontext, quad->d3dvertexShader, NULL, 0);
+ 
+     /* pixel shader */
+-    ID3D11DeviceContext_PSSetShader(d3d_dev->d3dcontext, quad->d3dpixelShader, NULL, 0);
++    ID3D11DeviceContext_PSSetShader(d3d_dev->d3dcontext, pixelShader, NULL, 0);
+ 
+     ID3D11DeviceContext_PSSetConstantBuffers(d3d_dev->d3dcontext, 0, quad->PSConstantsCount, quad->pPixelShaderConstants);
+     assert(quad->resourceCount <= D3D11_MAX_SHADER_VIEW);
+@@ -617,6 +618,21 @@ void D3D11_UpdateQuadLuminanceScale(vlc_object_t *o, d3d11_device_t *d3d_dev, d3
+         quad->shaderConstants.LuminanceScale = old;
+ }
+ 
++#undef D3D11_UpdateQuadExposureScale
++bool D3D11_UpdateQuadExposureScale(vlc_object_t *o, d3d11_device_t *d3d_dev, d3d_quad_t *quad, float scale)
++{
++    if (quad->shaderConstants.ExposureScale == scale)
++        return true;
++
++    float old = quad->shaderConstants.ExposureScale;
++    quad->shaderConstants.ExposureScale = scale;
++    if (D3D11_ShaderUpdateConstants(o, d3d_dev, quad))
++        return true;
++
++    quad->shaderConstants.ExposureScale = old;
++    return false;
++}
++
+ struct xy_primary {
+     double x, y;
+ };
+@@ -832,6 +848,7 @@ int D3D11_SetupQuad(vlc_object_t *o, d3d11_device_t *d3d_dev, const video_format
+     const bool RGB_shader = IsRGBShader(quad->formatInfo);
+ 
+     quad->shaderConstants.LuminanceScale = (float)displayFormat->luminance_peak / GetFormatLuminance(o, fmt);
++    quad->shaderConstants.ExposureScale = 1.f;
+ 
+     /* pixel shader constant buffer */
+     quad->shaderConstants.Opacity = 1.0;
+diff --git a/modules/video_output/win32/d3d11_quad.h b/modules/video_output/win32/d3d11_quad.h
+index 6297a23..69c239d 100644
+--- a/modules/video_output/win32/d3d11_quad.h
++++ b/modules/video_output/win32/d3d11_quad.h
+@@ -67,6 +67,7 @@ typedef struct d3d_vertex_t {
+ } d3d_vertex_t;
+ 
+ void D3D11_RenderQuad(d3d11_device_t *, d3d_quad_t *,
++                      ID3D11PixelShader *,
+                       ID3D11ShaderResourceView *resourceViews[D3D11_MAX_SHADER_VIEW],
+                       ID3D11RenderTargetView *);
+ 
+@@ -88,4 +89,7 @@ void D3D11_UpdateQuadOpacity(vlc_object_t *, d3d11_device_t *, d3d_quad_t *, flo
+ void D3D11_UpdateQuadLuminanceScale(vlc_object_t *, d3d11_device_t *, d3d_quad_t *, float luminanceScale);
+ #define D3D11_UpdateQuadLuminanceScale(a,b,c,d)  D3D11_UpdateQuadLuminanceScale(VLC_OBJECT(a),b,c,d)
+ 
++bool D3D11_UpdateQuadExposureScale(vlc_object_t *, d3d11_device_t *, d3d_quad_t *, float scale);
++#define D3D11_UpdateQuadExposureScale(a,b,c,d) D3D11_UpdateQuadExposureScale(VLC_OBJECT(a),b,c,d)
++
+ #endif /* VLC_D3D11_QUAD_H */
+diff --git a/modules/video_output/win32/d3d11_shaders.c b/modules/video_output/win32/d3d11_shaders.c
+index 72ed6a8..69c83a3 100644
+--- a/modules/video_output/win32/d3d11_shaders.c
++++ b/modules/video_output/win32/d3d11_shaders.c
+@@ -58,6 +58,7 @@ static const char* globPixelShaderDefault = "\
+     float BoundaryX;\n\
+     float BoundaryY;\n\
+     float LuminanceScale;\n\
++    float ExposureScale;\n\
+   };\n\
+   cbuffer PS_COLOR_TRANSFORM : register(b1)\n\
+   {\n\
+@@ -97,6 +98,10 @@ static const char* globPixelShaderDefault = "\
+       %s;\n\
+   }\n\
+   \n\
++  inline float4 adjustExposure(float4 rgb) {\n\
++      %s;\n\
++  }\n\
++  \n\
+   inline float4 linearToDisplay(float4 rgb) {\n\
+       %s;\n\
+   }\n\
+@@ -131,6 +136,7 @@ static const char* globPixelShaderDefault = "\
+     float opacity = rgba.a * Opacity;\n\
+     float4 rgb = rgba; rgb.a = 0;\n\
+     rgb = sourceToLinear(rgb);\n\
++    rgb = adjustExposure(rgb);\n\
+     rgb = transformPrimaries(rgb);\n\
+     rgb = toneMapping(rgb);\n\
+     rgb = linearToDisplay(rgb);\n\
+@@ -207,6 +213,7 @@ HRESULT D3D11_CompilePixelShader(vlc_object_t *o, d3d11_handle_t *hd3d, bool leg
+                                  const d3d_format_t *format, const display_info_t *display,
+                                  video_transfer_func_t transfer,
+                                  video_color_primaries_t primaries, bool src_full_range,
++                                 bool adjust_exposure,
+                                  ID3D11PixelShader **output)
+ {
+     static const char *DEFAULT_NOOP = "return rgb";
+@@ -214,6 +221,7 @@ HRESULT D3D11_CompilePixelShader(vlc_object_t *o, d3d11_handle_t *hd3d, bool leg
+     const char *psz_src_transform     = DEFAULT_NOOP;
+     const char *psz_display_transform = DEFAULT_NOOP;
+     const char *psz_primaries_transform = DEFAULT_NOOP;
++    const char *psz_exposure = DEFAULT_NOOP;
+     const char *psz_tone_mapping      = "return rgb * LuminanceScale";
+     const char *psz_adjust_range      = DEFAULT_NOOP;
+     char *psz_range = NULL;
+@@ -268,7 +276,7 @@ HRESULT D3D11_CompilePixelShader(vlc_object_t *o, d3d11_handle_t *hd3d, bool leg
+         vlc_assert_unreachable();
+     }
+ 
+-    video_transfer_func_t src_transfer;
++    video_transfer_func_t src_transfer = transfer;
+ 
+     if (transfer != display->colorspace->transfer)
+     {
+@@ -355,6 +363,45 @@ HRESULT D3D11_CompilePixelShader(vlc_object_t *o, d3d11_handle_t *hd3d, bool leg
+         }
+     }
+ 
++    if (adjust_exposure)
++    {
++        /* Match the transfer at this point in the shader. When input and
++         * output use the same transfer, the normal path stays encoded. */
++        switch (src_transfer)
++        {
++        case TRANSFER_FUNC_LINEAR:
++            psz_exposure = "return rgb * ExposureScale";
++            break;
++        case TRANSFER_FUNC_SMPTE_ST2084:
++            psz_exposure = ST2084_PQ_CONSTANTS
++                "float3 pq = pow(saturate(rgb.rgb), 1.0 / ST2084_m2);\n"
++                "float3 lin = pow(max(pq - ST2084_c1, 0) / (ST2084_c2 - ST2084_c3 * pq), 1.0 / ST2084_m1);\n"
++                "lin = pow(saturate(lin * ExposureScale), ST2084_m1);\n"
++                "rgb.rgb = pow((ST2084_c1 + ST2084_c2 * lin) / (1 + ST2084_c3 * lin), ST2084_m2);\n"
++                "return rgb";
++            break;
++        case TRANSFER_FUNC_HLG:
++            psz_exposure =
++                "const float a = 0.17883277, b = 0.28466892, c = 0.55991073;\n"
++                "float3 lin = float3(inverse_HLG(rgb.r), inverse_HLG(rgb.g), inverse_HLG(rgb.b)) * ExposureScale;\n"
++                "float3 low = 0.5 * sqrt(lin);\n"
++                "float3 high = a * log(max(lin - b, 0.00001)) + c;\n"
++                "rgb.rgb = float3(lin.r <= 1 ? low.r : high.r, lin.g <= 1 ? low.g : high.g, lin.b <= 1 ? low.b : high.b);\n"
++                "return rgb";
++            break;
++        case TRANSFER_FUNC_BT709:
++            psz_exposure = "return rgb * pow(ExposureScale, 0.45)";
++            break;
++        case TRANSFER_FUNC_BT470_BG:
++            psz_exposure = "return rgb * pow(ExposureScale, 1.0 / 2.8)";
++            break;
++        default:
++            /* Match VLC's SDR gamma approximation. */
++            psz_exposure = "return rgb * pow(ExposureScale, 1.0 / 2.2)";
++            break;
++        }
++    }
++
+     if (display->colorspace->primaries != primaries)
+     {
+         switch (primaries)
+@@ -450,14 +497,14 @@ HRESULT D3D11_CompilePixelShader(vlc_object_t *o, d3d11_handle_t *hd3d, bool leg
+ 
+     char *shader = malloc(strlen(globPixelShaderDefault) + 32 + strlen(psz_sampler) +
+                           strlen(psz_src_transform) + strlen(psz_primaries_transform) + strlen(psz_display_transform) +
+-                          strlen(psz_tone_mapping) + strlen(psz_adjust_range));
++                          strlen(psz_exposure) + strlen(psz_tone_mapping) + strlen(psz_adjust_range));
+     if (!shader)
+     {
+         msg_Err(o, "no room for the Pixel Shader");
+         free(psz_range);
+         return E_OUTOFMEMORY;
+     }
+-    sprintf(shader, globPixelShaderDefault, legacy_shader ? "" : "Array", psz_src_transform,
++    sprintf(shader, globPixelShaderDefault, legacy_shader ? "" : "Array", psz_src_transform, psz_exposure,
+             psz_display_transform, psz_primaries_transform, psz_tone_mapping, psz_adjust_range, psz_sampler);
+     if (var_InheritInteger(o, "verbose") >= 4)
+         msg_Dbg(o, "shader %s", shader);
+diff --git a/modules/video_output/win32/d3d11_shaders.h b/modules/video_output/win32/d3d11_shaders.h
+index e8c8033..96926c8 100644
+--- a/modules/video_output/win32/d3d11_shaders.h
++++ b/modules/video_output/win32/d3d11_shaders.h
+@@ -57,6 +57,8 @@ typedef struct {
+     FLOAT BoundaryX;
+     FLOAT BoundaryY;
+     FLOAT LuminanceScale;
++    FLOAT ExposureScale;
++    FLOAT Padding[3];
+ } PS_CONSTANT_BUFFER;
+ 
+ typedef struct {
+@@ -85,10 +87,10 @@ bool IsRGBShader(const d3d_format_t *);
+ HRESULT D3D11_CompilePixelShader(vlc_object_t *, d3d11_handle_t *, bool legacy_shader,
+                                  d3d11_device_t *, const d3d_format_t *, const display_info_t *,
+                                  video_transfer_func_t, video_color_primaries_t,
+-                                 bool src_full_range,
++                                 bool src_full_range, bool adjust_exposure,
+                                  ID3D11PixelShader **output);
+-#define D3D11_CompilePixelShader(a,b,c,d,e,f,g,h,i,j) \
+-    D3D11_CompilePixelShader(VLC_OBJECT(a),b,c,d,e,f,g,h,i,j)
++#define D3D11_CompilePixelShader(a,b,c,d,e,f,g,h,i,j,k) \
++    D3D11_CompilePixelShader(VLC_OBJECT(a),b,c,d,e,f,g,h,i,j,k)
+ 
+ float GetFormatLuminance(vlc_object_t *, const video_format_t *);
+ #define GetFormatLuminance(a,b)  GetFormatLuminance(VLC_OBJECT(a),b)
+diff --git a/modules/video_output/win32/direct3d11.c b/modules/video_output/win32/direct3d11.c
+index f902ae0..c8ffa1d 100644
+--- a/modules/video_output/win32/direct3d11.c
++++ b/modules/video_output/win32/direct3d11.c
+@@ -70,6 +70,9 @@ static void Close(vlc_object_t *);
+ #define HW_BLENDING_TEXT N_("Use hardware blending support")
+ #define HW_BLENDING_LONGTEXT N_(\
+     "Try to use hardware acceleration for subtitle/OSD blending.")
++#define EXPOSURE_TEXT N_("Video exposure (EV)")
++#define EXPOSURE_LONGTEXT N_("Adjust the video exposure in stops. Zero keeps the original exposure.")
++#define D3D11_EXPOSURE_LIMIT 4.0f
+ 
+ #define UPSCALE_MODE_TEXT N_("Video Upscaling Mode")
+ #define UPSCALE_MODE_LONGTEXT N_("Select the upscaling mode for video.")
+@@ -95,6 +98,8 @@ vlc_module_begin ()
+     set_subcategory(SUBCAT_VIDEO_VOUT)
+ 
+     add_bool("direct3d11-hw-blending", true, HW_BLENDING_TEXT, HW_BLENDING_LONGTEXT, true)
++    add_float_with_range("d3d11-exposure", 0.0f, -D3D11_EXPOSURE_LIMIT, D3D11_EXPOSURE_LIMIT,
++                         EXPOSURE_TEXT, EXPOSURE_LONGTEXT, false)
+ 
+     add_integer("winrt-d3dcontext",    0x0, NULL, NULL, true) /* ID3D11DeviceContext* */
+         change_volatile()
+@@ -167,6 +172,8 @@ struct vout_display_sys_t
+     /* copy from the decoder pool into picSquad before display
+      * Uses a Texture2D with slices rather than a Texture2DArray for the decoder */
+     bool                     legacy_shader;
++    ID3D11PixelShader        *exposureShader;
++    bool                     exposure_control;
+ 
+     // SPU
+     vlc_fourcc_t             pSubpictureChromas[2];
+@@ -361,6 +368,19 @@ static int Open(vlc_object_t *object)
+     }
+     else
+         vd->info.subpicture_chromas = NULL;
++
++    /* Preserve subtitles by requiring the GPU's separate blending pass. */
++    if (vd->info.subpicture_chromas != NULL && sys->tonemapProc == NULL &&
++        sys->d3d_dev.feature_level >= D3D_FEATURE_LEVEL_10_0 &&
++        var_Create(vd->obj.parent, "d3d11-exposure", VLC_VAR_FLOAT | VLC_VAR_DOINHERIT) == VLC_SUCCESS)
++    {
++        vlc_value_t min = { .f_float = -D3D11_EXPOSURE_LIMIT };
++        vlc_value_t max = { .f_float = D3D11_EXPOSURE_LIMIT };
++        var_Change(vd->obj.parent, "d3d11-exposure", VLC_VAR_SETMINMAX, &min, &max);
++        float stops = var_GetFloat(vd->obj.parent, "d3d11-exposure");
++        var_SetFloat(vd->obj.parent, "d3d11-exposure", isfinite(stops) ? stops : 0.0f);
++        sys->exposure_control = true;
++    }
+     sys->sharedHandle = INVALID_HANDLE_VALUE;
+ 
+     vd->pool    = Pool;
+@@ -382,6 +402,8 @@ static void Close(vlc_object_t *object)
+ {
+     vout_display_t * vd = (vout_display_t *)object;
+ 
++    if (vd->sys->exposure_control)
++        var_Destroy(vd->obj.parent, "d3d11-exposure");
+     Direct3D11Close(vd);
+     CommonClean(vd);
+     Direct3D11Destroy(vd);
+@@ -1271,7 +1293,32 @@ static void Prepare(vout_display_t *vd, picture_t *picture, subpicture_t *subpic
+         p_sys = ActivePictureSys(picture);
+         memcpy(SRV, p_sys->resourceView, sizeof(SRV));
+     }
+-    D3D11_RenderQuad(&sys->d3d_dev, &sys->picQuad, SRV, sys->d3drenderTargetView);
++    ID3D11PixelShader *videoShader = sys->picQuad.d3dpixelShader;
++    if (sys->exposure_control)
++    {
++        float stops = var_GetFloat(vd->obj.parent, "d3d11-exposure");
++        if (isfinite(stops) && stops != 0.0f)
++        {
++            if (sys->exposureShader == NULL)
++            {
++                const video_format_t *fmt = &sys->quad_fmt;
++                HRESULT hr = D3D11_CompilePixelShader(vd, &sys->hd3d, sys->legacy_shader, &sys->d3d_dev,
++                                                       sys->picQuad.formatInfo, &sys->display, fmt->transfer, fmt->primaries,
++                                                       fmt->b_color_range_full, true, &sys->exposureShader);
++                if (FAILED(hr))
++                {
++                    msg_Warn(vd, "Exposure shader unavailable (hr=0x%lX)", hr);
++                    var_Destroy(vd->obj.parent, "d3d11-exposure");
++                    sys->exposure_control = false;
++                }
++            }
++            if (sys->exposureShader != NULL &&
++                D3D11_UpdateQuadExposureScale(vd, &sys->d3d_dev, &sys->picQuad, exp2f(stops)))
++                videoShader = sys->exposureShader;
++        }
++    }
++    D3D11_RenderQuad(&sys->d3d_dev, &sys->picQuad, videoShader, SRV,
++                     sys->d3drenderTargetView);
+ 
+     if (subpicture) {
+         // draw the additional vertices
+@@ -1279,7 +1326,8 @@ static void Prepare(vout_display_t *vd, picture_t *picture, subpicture_t *subpic
+             if (sys->d3dregions[i])
+             {
+                 d3d_quad_t *quad = (d3d_quad_t *) sys->d3dregions[i]->p_sys;
+-                D3D11_RenderQuad(&sys->d3d_dev, quad, quad->picSys.resourceView, sys->d3drenderTargetView);
++                D3D11_RenderQuad(&sys->d3d_dev, quad, quad->d3dpixelShader,
++                                 quad->picSys.resourceView, sys->d3drenderTargetView);
+             }
+         }
+     }
+@@ -2006,7 +2054,7 @@ static int Direct3D11CreateFormatResources(vout_display_t *vd, const video_forma
+ 
+     hr = D3D11_CompilePixelShader(vd, &sys->hd3d, sys->legacy_shader, &sys->d3d_dev,
+                                   sys->picQuad.formatInfo, &sys->display, fmt->transfer, fmt->primaries,
+-                                  fmt->b_color_range_full,
++                                  fmt->b_color_range_full, false,
+                                   &sys->picQuad.d3dpixelShader);
+     if (FAILED(hr))
+     {
+@@ -2138,7 +2186,8 @@ static int Direct3D11CreateGenericResources(vout_display_t *vd)
+     if (sys->d3dregion_format != NULL)
+     {
+         hr = D3D11_CompilePixelShader(vd, &sys->hd3d, sys->legacy_shader, &sys->d3d_dev,
+-                                      sys->d3dregion_format, &sys->display, TRANSFER_FUNC_SRGB, COLOR_PRIMARIES_SRGB, true, &sys->pSPUPixelShader);
++                                      sys->d3dregion_format, &sys->display, TRANSFER_FUNC_SRGB, COLOR_PRIMARIES_SRGB,
++                                      true, false, &sys->pSPUPixelShader);
+         if (FAILED(hr))
+         {
+             if (sys->picQuad.d3dpixelShader)
+@@ -2218,6 +2267,11 @@ static void Direct3D11DestroyResources(vout_display_t *vd)
+     Direct3D11DestroyPool(vd);
+ 
+     D3D11_ReleaseQuad(&sys->picQuad);
++    if (sys->exposureShader != NULL)
++    {
++        ID3D11PixelShader_Release(sys->exposureShader);
++        sys->exposureShader = NULL;
++    }
+     Direct3D11DeleteRegions(sys->d3dregion_count, sys->d3dregions);
+     sys->d3dregion_count = 0;
+ 
+diff --git a/src/libvlc-module.c b/src/libvlc-module.c
+index 27d0e90..021dc05 100644
+--- a/src/libvlc-module.c
++++ b/src/libvlc-module.c
+@@ -2555,6 +2555,14 @@ vlc_module_begin ()
+     add_key( "key-nav-right", KEY_NAV_RIGHT, NAV_RIGHT_KEY_TEXT,
+              NAV_RIGHT_KEY_LONGTEXT, true )
+ 
++#ifdef _WIN32
++    add_key( "key-exposure-down", "Alt+[", N_("Decrease video exposure"),
++             N_("Decrease Direct3D11 video exposure by one quarter stop."), false )
++    add_key( "key-exposure-up", "Alt+]", N_("Increase video exposure"),
++             N_("Increase Direct3D11 video exposure by one quarter stop."), false )
++    add_key( "key-exposure-reset", "Alt+0", N_("Reset video exposure"),
++             N_("Reset Direct3D11 video exposure to zero stops."), false )
++#endif
+     add_key( "key-angle-next", KEY_DVD_ANGLE_NEXT, ANGLE_NEXT_TEXT,
+              ANGLE_NEXT_LONGTEXT, false )
+     add_key( "key-disc-menu", KEY_DISC_MENU, DISC_MENU_TEXT,
+diff --git a/src/misc/actions.c b/src/misc/actions.c
+index 3867705..c60cc2f 100644
+--- a/src/misc/actions.c
++++ b/src/misc/actions.c
+@@ -282,6 +282,9 @@ static const struct name2action
+     { "deinterlace", ACTIONID_DEINTERLACE, },
+     { "deinterlace-mode", ACTIONID_DEINTERLACE_MODE, },
+     { "disc-menu", ACTIONID_DISC_MENU, },
++    { "exposure-down", ACTIONID_EXPOSURE_DOWN, },
++    { "exposure-reset", ACTIONID_EXPOSURE_RESET, },
++    { "exposure-up", ACTIONID_EXPOSURE_UP, },
+     { "faster", ACTIONID_FASTER, },
+     { "frame-next", ACTIONID_FRAME_NEXT, },
+     { "frame-previous", ACTIONID_FRAME_PREVIOUS, },

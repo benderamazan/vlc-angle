@@ -1,0 +1,262 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Codex <codex@openai.com>
+Date: Sat, 12 Dec 2026 12:39:03 +0100
+Subject: [PATCH] Use 3 for DVD camera angles while keeping ordinary video
+ flips
+
+Dispatch the wheel gestures and reset by input type. Batch forward, reverse and reset on the navigation thread with cyclic 1-based numbering. Ignore menus, keep the U shortcut and leave manual flip commands available in Video.
+---
+ include/vlc_actions.h     |  3 +++
+ modules/access/dvdnav.c   | 50 ++++++++++++++++++++++++++++-----------
+ modules/control/hotkeys.c | 20 ++++++++++++++++
+ modules/gui/qt/menus.cpp  | 39 +++++++++++++++++++++++++-----
+ src/misc/actions.c        |  6 ++---
+ 5 files changed, 95 insertions(+), 23 deletions(-)
+
+diff --git a/include/vlc_actions.h b/include/vlc_actions.h
+index af8657c..b513731 100644
+--- a/include/vlc_actions.h
++++ b/include/vlc_actions.h
+@@ -282,6 +282,9 @@ typedef enum vlc_action_id {
+     ACTIONID_VIEW_ULTRA_PLUS,
+     ACTIONID_VIEW_ULTRA_STANDARD, /* explicit menu selection, not a key tap */
+     ACTIONID_VIEW_ULTRA_CLICK, /* completed middle click on a video */
++    ACTIONID_FLIP_OR_ANGLE_UP,
++    ACTIONID_FLIP_OR_ANGLE_DOWN,
++    ACTIONID_FLIP_OR_ANGLE_RESET,
+ 
+ } vlc_action_id_t;
+ 
+diff --git a/modules/access/dvdnav.c b/modules/access/dvdnav.c
+index 56efaaa..67ac6c1 100644
+--- a/modules/access/dvdnav.c
++++ b/modules/access/dvdnav.c
+@@ -202,9 +202,9 @@ struct demux_sys_t
+     int         i_vobu_index;
+     int         i_vobu_flush;
+ 
+-    /* multi-angle: pending "next angle" requests from the hotkey thread,
+-     * applied in the demux thread */
+-    atomic_uint angle_req;
++    /* Twice the signed relative step count plus a low bit for "from
++     * angle 1". A reset supersedes earlier taps in the same batch. */
++    atomic_int angle_req;
+     int         i_default_angle;
+     bool        b_default_angle_pending;
+ };
+@@ -237,7 +237,7 @@ static int EventIntf( vlc_object_t *, char const *,
+                       vlc_value_t, vlc_value_t, void * );
+ static int EventAngle( vlc_object_t *, char const *,
+                        vlc_value_t, vlc_value_t, void * );
+-static void AngleNext( demux_t *, unsigned );
++static void AngleChange( demux_t *, int );
+ static void AngleApplyDefault( demux_t * );
+ 
+ #if DVDNAV_VERSION >= 60100
+@@ -333,6 +333,8 @@ static int CommonOpen( vlc_object_t *p_this,
+      * hotkeys module through this input variable */
+     var_Create( p_demux->p_input, "dvd-angle-next", VLC_VAR_VOID );
+     var_AddCallback( p_demux->p_input, "dvd-angle-next", EventAngle, p_demux );
++    var_Create( p_demux->p_input, "dvd-angle-step", VLC_VAR_INTEGER );
++    var_AddCallback( p_demux->p_input, "dvd-angle-step", EventAngle, p_demux );
+     var_Create( p_demux->p_input, "dvd-interactive", VLC_VAR_BOOL );
+     var_SetBool( p_demux->p_input, "dvd-interactive", true );
+     var_Create( p_demux->p_input, "dvd-menu-domain", VLC_VAR_BOOL );
+@@ -615,7 +617,9 @@ static void Close( vlc_object_t *p_this )
+     demux_t     *p_demux = (demux_t*)p_this;
+     demux_sys_t *p_sys = p_demux->p_sys;
+ 
+-    /* Stop angle hotkey handler */
++    /* Stop angle hotkey handlers */
++    var_DelCallback( p_demux->p_input, "dvd-angle-step", EventAngle, p_demux );
++    var_Destroy( p_demux->p_input, "dvd-angle-step" );
+     var_DelCallback( p_demux->p_input, "dvd-angle-next", EventAngle, p_demux );
+     var_Destroy( p_demux->p_input, "dvd-angle-next" );
+     var_Destroy( p_demux->p_input, "dvd-interactive" );
+@@ -1007,9 +1011,9 @@ static int Demux( demux_t *p_demux )
+     dvdnav_status_t status;
+ 
+     UpdateMouse( p_demux );
+-    unsigned i_angle_req = atomic_exchange( &p_sys->angle_req, 0 );
+-    if( i_angle_req > 0 )
+-        AngleNext( p_demux, i_angle_req );
++    int i_angle_req = atomic_exchange( &p_sys->angle_req, 0 );
++    if( i_angle_req && !p_sys->menu_domain )
++        AngleChange( p_demux, i_angle_req );
+ 
+     if( p_sys->b_readahead )
+         status = dvdnav_get_next_cache_block( p_sys->dvdnav, &packet, &i_event,
+@@ -2014,9 +2018,15 @@ static int EventAngle( vlc_object_t *p_input, char const *psz_var,
+ 
+     /* Called from the hotkey thread: only queue the request, libdvdnav is
+      * driven from the demux thread (see Demux()) */
+-    atomic_fetch_add( &p_sys->angle_req, 1 );
+-
+-    (void) p_input; (void) psz_var; (void) oldval; (void) val;
++    if( !var_GetBool( p_input, "dvd-menu-domain" ) )
++    {
++        const int64_t step = !strcmp( psz_var, "dvd-angle-next" ) ? 1 : val.i_int;
++        if( step == 0 )
++            atomic_store( &p_sys->angle_req, 1 );
++        else
++            atomic_fetch_add( &p_sys->angle_req, step > 0 ? 2 : -2 );
++    }
++    (void) oldval;
+     return VLC_SUCCESS;
+ }
+ 
+@@ -2034,7 +2044,7 @@ static void AngleOSD( demux_t *p_demux, int i_angle, int i_count )
+     vlc_object_release( p_vout );
+ }
+ 
+-static void AngleNext( demux_t *p_demux, unsigned i_steps )
++static void AngleChange( demux_t *p_demux, int request )
+ {
+     demux_sys_t *p_sys = p_demux->p_sys;
+     int32_t i_current = 0, i_count = 0;
+@@ -2042,14 +2052,26 @@ static void AngleNext( demux_t *p_demux, unsigned i_steps )
+     if( dvdnav_get_angle_info( p_sys->dvdnav, &i_current, &i_count )
+             != DVDNAV_STATUS_OK || i_count <= 1 )
+     {
++        msg_Dbg( p_demux, "no alternate camera angles in this title" );
+         AngleOSD( p_demux, 0, 0 );
+         return;
+     }
+     if( i_current < 1 || i_current > i_count )
+         i_current = 1;
+ 
+-    int32_t i_new = ( i_current - 1 + (int32_t)( i_steps % (unsigned)i_count ) )
+-                    % i_count + 1;
++    const int reset = request % 2 != 0;
++    const int steps = (request - reset) / 2;
++    const int64_t base = reset ? 0 : i_current - 1;
++    int32_t i_new = (base + steps) % i_count;
++    if( i_new < 0 )
++        i_new += i_count;
++    ++i_new; /* DVD angles are numbered from 1. */
++    p_sys->b_default_angle_pending = false;
++    if( i_new == i_current )
++    {
++        AngleOSD( p_demux, i_new, i_count );
++        return;
++    }
+ 
+     if( dvdnav_angle_change( p_sys->dvdnav, i_new ) != DVDNAV_STATUS_OK )
+     {
+diff --git a/modules/control/hotkeys.c b/modules/control/hotkeys.c
+index 3f17d8a..0f32402 100644
+--- a/modules/control/hotkeys.c
++++ b/modules/control/hotkeys.c
+@@ -1216,6 +1216,26 @@ static int PutAction( intf_thread_t *p_intf, input_thread_t *p_input,
+             break;
+ 
+ #ifdef _WIN32
++        case ACTIONID_FLIP_OR_ANGLE_UP:
++        case ACTIONID_FLIP_OR_ANGLE_DOWN:
++        case ACTIONID_FLIP_OR_ANGLE_RESET:
++        {
++            const int step = i_action == ACTIONID_FLIP_OR_ANGLE_UP ? 1 :
++                             i_action == ACTIONID_FLIP_OR_ANGLE_DOWN ? -1 : 0;
++            if( p_input && var_GetBool( p_input, "dvd-video" ) )
++            {
++                if( var_GetBool( p_input, "dvd-menu-domain" ) )
++                    break;
++                if( var_Type( p_input, "dvd-angle-step" ) == VLC_VAR_INTEGER )
++                    var_SetInteger( p_input, "dvd-angle-step", step );
++                else
++                    DisplayMessage( p_vout, _("Open DVD with menus to change angles") );
++            }
++            else if( p_input && p_vout && !var_GetBool( p_vout, "dvd-video" ) )
++                DO_ACTION( step > 0 ? ACTIONID_VIEW_FLIP_V :
++                           step < 0 ? ACTIONID_VIEW_FLIP_H : ACTIONID_VIEW_FLIP_RESET );
++            break;
++        }
+         case ACTIONID_VIEW_ROTATE_CW:
+         case ACTIONID_VIEW_ROTATE_CCW:
+         case ACTIONID_VIEW_ROTATE_RESET:
+diff --git a/modules/gui/qt/menus.cpp b/modules/gui/qt/menus.cpp
+index a1ee1f1..4a6221a 100644
+--- a/modules/gui/qt/menus.cpp
++++ b/modules/gui/qt/menus.cpp
+@@ -716,12 +716,21 @@ static void addVideoViewEntries( intf_thread_t *p_intf, QMenu *menu )
+     addViewAction( p_intf, orientation, qtr( "Reset rotation" ), qtr( "Double-tap Ctrl or R" ),
+                    ACTIONID_VIEW_ROTATE_RESET );
+     orientation->addSeparator();
+-    addViewAction( p_intf, orientation, qtr( "Flip vertically" ), qtr( "3 + Wheel Up" ),
+-                   ACTIONID_VIEW_FLIP_V );
+-    addViewAction( p_intf, orientation, qtr( "Flip horizontally" ), qtr( "3 + Wheel Down" ),
+-                   ACTIONID_VIEW_FLIP_H );
+-    addViewAction( p_intf, orientation, qtr( "Reset flips" ), qtr( "Double-tap 3" ),
+-                   ACTIONID_VIEW_FLIP_RESET );
++    auto addFlipAndAngle = [p_intf, orientation]( const QString &flip, const QString &angle,
++               const QString &gesture, vlc_action_id_t flipId, vlc_action_id_t angleId ) {
++        QAction *mirror = addViewAction( p_intf, orientation, flip, gesture, flipId );
++        mirror->setProperty( "flipLabel", flip );
++        mirror->setProperty( "flipHint", gesture );
++        QAction *camera = addViewAction( p_intf, orientation, angle, gesture, angleId );
++        camera->setProperty( "dvdCamera", true );
++        camera->setVisible( false );
++    };
++    addFlipAndAngle( qtr( "Flip vertically" ), qtr( "Next DVD angle" ), qtr( "3 + Wheel Up" ),
++                     ACTIONID_VIEW_FLIP_V, ACTIONID_FLIP_OR_ANGLE_UP );
++    addFlipAndAngle( qtr( "Flip horizontally" ), qtr( "Previous DVD angle" ), qtr( "3 + Wheel Down" ),
++                     ACTIONID_VIEW_FLIP_H, ACTIONID_FLIP_OR_ANGLE_DOWN );
++    addFlipAndAngle( qtr( "Reset flips" ), qtr( "First DVD angle" ), qtr( "Double-tap 3" ),
++                     ACTIONID_VIEW_FLIP_RESET, ACTIONID_FLIP_OR_ANGLE_RESET );
+ 
+     QMenu *exposure = addActionWithSubmenu( menu, "video-view-exposure", qtr( "Exposure" ) );
+     addViewAction( p_intf, exposure, qtr( "Increase by 0.25 EV" ), qtr( "2 + Wheel Up" ),
+@@ -797,7 +806,25 @@ QMenu *VLCMenuBar::VideoMenu( intf_thread_t *p_intf, QMenu *current )
+     vout_thread_t *vout = THEMIM->getVout();
+     const bool supported = vout && var_Type( vout, "video-view-command" );
+     if( QAction *orientation = FindActionWithVar( current, "video-view-command" ) )
++    {
++        const bool dvd = p_input && var_GetBool( p_input, "dvd-video" );
++        const bool angles = dvd && var_Type( p_input, "dvd-angle-step" ) == VLC_VAR_INTEGER;
+         orientation->setEnabled( supported && !var_GetBool( vout, "dvd-menu-domain" ) );
++        orientation->setText( angles ? qtr( "Rotate, Flip and DVD Angles" ) : qtr( "Rotate and Flip" ) );
++        if( QMenu *options = orientation->menu() )
++            for( QAction *action : options->actions() )
++            {
++                if( action->property( "dvdCamera" ).toBool() )
++                    action->setVisible( angles );
++                else if( action->property( "flipLabel" ).isValid() )
++                {
++                    QString label = action->property( "flipLabel" ).toString();
++                    if( !dvd )
++                        label += "\t" + action->property( "flipHint" ).toString();
++                    action->setText( label );
++                }
++            }
++    }
+     if( QAction *exposure = FindActionWithVar( current, "video-view-exposure" ) )
+         exposure->setEnabled( vout && var_Type( vout, "d3d11-exposure" ) &&
+                               !var_GetBool( vout, "dvd-menu-domain" ) );
+diff --git a/src/misc/actions.c b/src/misc/actions.c
+index 45b89eb..c53868a 100644
+--- a/src/misc/actions.c
++++ b/src/misc/actions.c
+@@ -541,7 +541,7 @@ static int vlc_local_key_to_action (vlc_object_t *obj, const char *varname,
+             as->view_key = 0;
+             return var_SetInteger (obj, "key-action",
+                    key == 'r' ? ACTIONID_VIEW_ROTATE_RESET :
+-                   key == '3' ? ACTIONID_VIEW_FLIP_RESET : ACTIONID_EXPOSURE_RESET);
++                   key == '3' ? ACTIONID_FLIP_OR_ANGLE_RESET : ACTIONID_EXPOSURE_RESET);
+         }
+         as->last_view_tap = now;
+         as->view_key = key;
+@@ -555,9 +555,9 @@ static int vlc_local_key_to_action (vlc_object_t *obj, const char *varname,
+         case KEY_MODIFIER_ROTATE | KEY_MOUSEWHEELDOWN:
+             return var_SetInteger (obj, "key-action", ACTIONID_VIEW_ROTATE_CCW);
+         case KEY_MODIFIER_FLIP | KEY_MOUSEWHEELUP:
+-            return var_SetInteger (obj, "key-action", ACTIONID_VIEW_FLIP_V);
++            return var_SetInteger (obj, "key-action", ACTIONID_FLIP_OR_ANGLE_UP);
+         case KEY_MODIFIER_FLIP | KEY_MOUSEWHEELDOWN:
+-            return var_SetInteger (obj, "key-action", ACTIONID_VIEW_FLIP_H);
++            return var_SetInteger (obj, "key-action", ACTIONID_FLIP_OR_ANGLE_DOWN);
+         case KEY_MODIFIER_EXPOSURE | KEY_MOUSEWHEELUP:
+             return var_SetInteger (obj, "key-action", ACTIONID_EXPOSURE_UP);
+         case KEY_MODIFIER_EXPOSURE | KEY_MOUSEWHEELDOWN:
+-- 
+2.56.1
+

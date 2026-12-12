@@ -1,0 +1,67 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Codex <codex@openai.com>
+Date: Sat, 12 Dec 2026 08:34:22 +0100
+Subject: [PATCH] Keep the whole Shift selection when portrait video cannot
+ fill the screen
+
+Expand into surrounding image when available, but limit the screen destination on the axis that runs out of source pixels. Keep the other crop axis intact so a 9:16 clip's top half is enlarged twice, even on a wide monitor.
+---
+ modules/video_output/win32/events.c | 26 ++++++++++++++++----------
+ 1 file changed, 16 insertions(+), 10 deletions(-)
+
+diff --git a/modules/video_output/win32/events.c b/modules/video_output/win32/events.c
+index fc137d2..a7ea41f 100644
+--- a/modules/video_output/win32/events.c
++++ b/modules/video_output/win32/events.c
+@@ -329,22 +329,30 @@ static void InspectionCrop(const video_format_t *source, RECT viewport,
+     crop->i_visible_height = labs(b.y - a.y);
+ }
+ 
+-static RECT FillInspectionRegion(const struct inspection *inspection,
+-                                 const video_format_t *source,
+-                                 const vout_display_cfg_t *cfg)
++static RECT FitInspectionRegion(const struct inspection *inspection,
++                                const video_format_t *source,
++                                const vout_display_cfg_t *cfg,
++                                vout_display_place_t *place)
+ {
+     const double source_sar = source->i_sar_num != 0 && source->i_sar_den != 0
+                             ? (double)source->i_sar_num / source->i_sar_den : 1.0;
+-    const double display_sar = (double)cfg->display.sar.num / cfg->display.sar.den;
++    const double display_sar = cfg->display.sar.num && cfg->display.sar.den
++                             ? (double)cfg->display.sar.num / cfg->display.sar.den : 1.0;
+     const double aspect = (double)cfg->display.width / cfg->display.height * display_sar *
+                           (ORIENT_IS_SWAP(source->orientation) ? source_sar : 1.0 / source_sar);
+     const RECT bounds = inspection->bounds;
+     const double width = fmax(inspection->view.width * bounds.right,
+                               inspection->view.height * bounds.bottom * aspect);
+     const double height = width / aspect;
+-    const double scale = fmin(1.0, fmin(bounds.right / width, bounds.bottom / height));
+-    const LONG crop_width = ClampCoordinate(lround(width * scale), 1, bounds.right);
+-    const LONG crop_height = ClampCoordinate(lround(height * scale), 1, bounds.bottom);
++    /* Extend the selection to the display aspect using neighbouring pixels.
++     * If one axis runs out of image, shorten only that axis on screen.
++     * Shrinking both source dimensions would cut off the selected area. */
++    const LONG crop_width = __MAX(1L, lround(fmin(width, bounds.right)));
++    const LONG crop_height = __MAX(1L, lround(fmin(height, bounds.bottom)));
++    place->width = __MAX(1L, lround(cfg->display.width * fmin(1.0, bounds.right / width)));
++    place->height = __MAX(1L, lround(cfg->display.height * fmin(1.0, bounds.bottom / height)));
++    place->x = (cfg->display.width - place->width) / 2;
++    place->y = (cfg->display.height - place->height) / 2;
+     const LONG x = lround(inspection->view.center_x * bounds.right - crop_width / 2.0);
+     const LONG y = lround(inspection->view.center_y * bounds.bottom - crop_height / 2.0);
+ 
+@@ -539,9 +547,7 @@ bool EventThreadPlaceInspection(event_thread_t *event, const video_format_t *sou
+     }
+     else
+     {
+-        inspection->viewport = FillInspectionRegion(inspection, source, cfg);
+-        *place = (vout_display_place_t){ .width = cfg->display.width,
+-                                        .height = cfg->display.height };
++        inspection->viewport = FitInspectionRegion(inspection, source, cfg, place);
+         InspectionCrop(source, inspection->viewport, crop);
+     }
+ 
+-- 
+2.56.1
+

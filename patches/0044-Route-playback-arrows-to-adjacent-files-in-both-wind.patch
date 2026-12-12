@@ -1,0 +1,335 @@
+From 27d15a2dc71da163e4ff97b51fb5fdcb2c2e7f28 Mon Sep 17 00:00:00 2001
+From: Codex <codex@openai.com>
+Date: Fri, 11 Dec 2026 19:34:02 +0100
+Subject: [PATCH 44/46] Route playback arrows to adjacent files in both window
+ modes
+
+---
+ modules/access/dvdnav.c               |   9 +-
+ modules/control/globalhotkeys/win32.c |   2 +-
+ modules/gui/qt/main_interface.cpp     | 127 +++++++++++++++++---------
+ modules/gui/qt/main_interface.hpp     |   5 +-
+ modules/gui/qt/qt.cpp                 |   4 +-
+ 5 files changed, 98 insertions(+), 49 deletions(-)
+
+diff --git a/modules/access/dvdnav.c b/modules/access/dvdnav.c
+index fed2103..6e377cd 100644
+--- a/modules/access/dvdnav.c
++++ b/modules/access/dvdnav.c
+@@ -331,6 +331,7 @@ static int CommonOpen( vlc_object_t *p_this,
+      * hotkeys module through this input variable */
+     var_Create( p_demux->p_input, "dvd-angle-next", VLC_VAR_VOID );
+     var_AddCallback( p_demux->p_input, "dvd-angle-next", EventAngle, p_demux );
++    var_Create( p_demux->p_input, "dvd-interactive", VLC_VAR_BOOL );
+ 
+     /* FIXME hack hack hack hack FIXME */
+     /* Get p_input and create variable */
+@@ -609,6 +610,7 @@ static void Close( vlc_object_t *p_this )
+     /* Stop angle hotkey handler */
+     var_DelCallback( p_demux->p_input, "dvd-angle-next", EventAngle, p_demux );
+     var_Destroy( p_demux->p_input, "dvd-angle-next" );
++    var_Destroy( p_demux->p_input, "dvd-interactive" );
+ 
+     /* Stop vout event handler */
+     var_DelCallback( p_demux->p_input, "intf-event", EventIntf, p_demux );
+@@ -887,7 +889,8 @@ static int Control( demux_t *p_demux, int i_query, va_list args )
+         {
+             pci_t *pci = dvdnav_get_current_nav_pci( p_sys->dvdnav );
+ 
+-            if( dvdnav_left_button_select( p_sys->dvdnav, pci ) != DVDNAV_STATUS_OK )
++            if( dvdnav_left_button_select( p_sys->dvdnav, pci ) != DVDNAV_STATUS_OK &&
++                !p_sys->interactive_video )
+                 return VLC_EGENERIC;
+             break;
+         }
+@@ -896,7 +899,8 @@ static int Control( demux_t *p_demux, int i_query, va_list args )
+         {
+             pci_t *pci = dvdnav_get_current_nav_pci( p_sys->dvdnav );
+ 
+-            if( dvdnav_right_button_select( p_sys->dvdnav, pci ) != DVDNAV_STATUS_OK )
++            if( dvdnav_right_button_select( p_sys->dvdnav, pci ) != DVDNAV_STATUS_OK &&
++                !p_sys->interactive_video )
+                 return VLC_EGENERIC;
+             break;
+         }
+@@ -944,6 +948,7 @@ static void SetInteractiveVideo( demux_t *p_demux, bool interactive )
+     if( p_sys->interactive_video != interactive )
+     {
+         p_sys->interactive_video = interactive;
++        var_SetBool( p_demux->p_input, "dvd-interactive", interactive );
+         if( p_sys->p_vout != NULL )
+             var_SetBool( p_sys->p_vout, "dvd-interactive", interactive );
+     }
+diff --git a/modules/control/globalhotkeys/win32.c b/modules/control/globalhotkeys/win32.c
+index 48f4842..4330091 100644
+--- a/modules/control/globalhotkeys/win32.c
++++ b/modules/control/globalhotkeys/win32.c
+@@ -296,7 +296,7 @@ LRESULT CALLBACK WMHOTKEYPROC( HWND hwnd, UINT uMsg, WPARAM wParam,
+                 intf_thread_t *p_intf = (intf_thread_t*)ret;
+ 
+                 /* RegisterHotKey removes these keys from the normal window
+-                 * message queue. Apply fullscreen commands when VLC is in front. */
++                 * message queue. Apply playback navigation when VLC is in front. */
+                 const WORD key = HIWORD( lParam );
+                 if( LOWORD( lParam ) == 0 && ( key == VK_LEFT || key == VK_RIGHT ) )
+                 {
+diff --git a/modules/gui/qt/main_interface.cpp b/modules/gui/qt/main_interface.cpp
+index 13b32d7..56b98be 100644
+--- a/modules/gui/qt/main_interface.cpp
++++ b/modules/gui/qt/main_interface.cpp
+@@ -47,11 +47,16 @@
+ #include "recents.hpp"                          // RecentItems when DnD
+ 
+ #include <QApplication>
++#include <QAbstractSpinBox>
+ #include <QCloseEvent>
+ #include <QCollator>
++#include <QComboBox>
+ #include <QFileInfo>
+ #include <QKeyEvent>
++#include <QLineEdit>
+ #include <QLocale>
++#include <QPlainTextEdit>
++#include <QTextEdit>
+ 
+ #include <QUrl>
+ #include <QSize>
+@@ -74,6 +79,7 @@
+ #if ! HAS_QT510 && defined(QT_HAS_X11)
+ # include <QX11Info>
+ # include <X11/Xlib.h>
++# undef KeyPress
+ #endif
+ 
+ #include <QTimer>
+@@ -94,40 +100,55 @@ static int IntfRaiseMainCB( vlc_object_t *p_this, const char *psz_variable,
+                            vlc_value_t old_val, vlc_value_t new_val,
+                            void *param );
+ 
+-int MainInterface::filterFullscreenArrow( vlc_object_t *, const char *, vlc_value_t,
+-                                          vlc_value_t value, void *opaque )
++static const QStringList &folderVideoPatterns()
++{
++    static const QStringList patterns = [] {
++        QStringList video = QStringLiteral( EXTENSIONS_VIDEO ).split( QLatin1Char( ';' ) );
++        video.removeOne( QStringLiteral( "*.iso" ) );
++        return video;
++    }();
++    return patterns;
++}
++
++int MainInterface::filterPlaybackArrow( vlc_object_t *, const char *, vlc_value_t,
++                                        vlc_value_t value, void *opaque )
+ {
+     auto *event = static_cast<vlc_keypress_filter_t *>( value.p_address );
+     auto *window = static_cast<MainInterface *>( opaque );
+-    input_thread_t *input = pl_CurrentInput( window->p_intf );
++    event->handled = window->routePlaybackArrow( event->key, true );
++    return VLC_SUCCESS;
++}
++
++bool MainInterface::routePlaybackArrow( unsigned key, bool activate )
++{
++    input_thread_t *input = pl_CurrentInput( p_intf );
+     if( !input )
+-        return VLC_SUCCESS;
++        return false;
+ 
+-    vout_thread_t *vout = input_GetVout( input );
+-    if( vout && ( var_GetBool( vout, "fullscreen" ) || window->fullscreenWindow.load() ) )
++    const bool left = key == KEY_LEFT;
++    bool handled = false;
++    if( var_GetBool( input, "dvd-interactive" ) )
+     {
+-        const bool left = event->key == KEY_LEFT;
+-        if( var_GetBool( vout, "dvd-interactive" ) )
+-        {
+-            input_Control( input, left ? INPUT_NAV_LEFT : INPUT_NAV_RIGHT, NULL );
+-            event->handled = true;
+-        }
+-        else if( var_Type( input, "dvd-angle-next" ) == 0 &&
+-                 var_InheritInteger( window->p_intf, "qt-fullscreen-folder-order" ) != FOLDER_NAVIGATION_DISABLED )
++        if( activate )
++            input_Control( input, left ? INPUT_NAV_LEFT : INPUT_NAV_RIGHT );
++        handled = true;
++    }
++    else if( var_Type( input, "dvd-angle-next" ) == 0 &&
++             var_InheritInteger( p_intf, "qt-fullscreen-folder-order" ) != FOLDER_NAVIGATION_DISABLED )
++    {
++        char *uri = input_item_GetURI( input_GetItem( input ) );
++        const QUrl url = QUrl::fromEncoded( QByteArray( uri ) );
++        free( uri );
++        if( url.isLocalFile() && QDir::match( folderVideoPatterns(), url.fileName() ) )
+         {
+-            char *uri = input_item_GetURI( input_GetItem( input ) );
+-            const QUrl url = QUrl::fromEncoded( QByteArray( uri ) );
+-            free( uri );
+-            if( url.isLocalFile() )
+-                event->handled = QMetaObject::invokeMethod( window, "playAdjacentFolderFile",
+-                                        Qt::QueuedConnection, Q_ARG( QUrl, url ),
+-                                        Q_ARG( int, left ? -1 : 1 ) );
++            if( activate )
++                QMetaObject::invokeMethod( this, "playAdjacentFolderFile", Qt::QueuedConnection,
++                                           Q_ARG( QUrl, url ), Q_ARG( int, left ? -1 : 1 ) );
++            handled = true;
+         }
+     }
+-    if( vout )
+-        vlc_object_release( vout );
+     vlc_object_release( input );
+-    return VLC_SUCCESS;
++    return handled;
+ }
+ 
+ const QEvent::Type MainInterface::ToolbarsNeedRebuild =
+@@ -267,7 +288,7 @@ MainInterface::MainInterface( intf_thread_t *_p_intf ) : QVLCMW( _p_intf )
+     }
+ 
+     connect( THEDP, &DialogsProvider::toolBarConfUpdated, this, &MainInterface::toolBarConfUpdated );
+-    installEventFilter( this );
++    qApp->installEventFilter( this );
+ 
+     connect( this, &MainInterface::askToQuit, THEDP, &DialogsProvider::quit );
+ 
+@@ -289,7 +310,7 @@ MainInterface::MainInterface( intf_thread_t *_p_intf ) : QVLCMW( _p_intf )
+     /* Register callback for the intf-popupmenu variable */
+     var_AddCallback( p_intf->obj.libvlc, "intf-popupmenu", PopupMenuCB, p_intf );
+     var_Create( p_intf->obj.libvlc, "key-press-filter", VLC_VAR_ADDRESS );
+-    var_AddCallback( p_intf->obj.libvlc, "key-press-filter", filterFullscreenArrow, this );
++    var_AddCallback( p_intf->obj.libvlc, "key-press-filter", filterPlaybackArrow, this );
+ 
+ 
+     /* Final Sizing, restoration and placement of the interface */
+@@ -317,7 +338,8 @@ MainInterface::MainInterface( intf_thread_t *_p_intf ) : QVLCMW( _p_intf )
+ 
+ MainInterface::~MainInterface()
+ {
+-    var_DelCallback( p_intf->obj.libvlc, "key-press-filter", filterFullscreenArrow, this );
++    qApp->removeEventFilter( this );
++    var_DelCallback( p_intf->obj.libvlc, "key-press-filter", filterPlaybackArrow, this );
+     var_Destroy( p_intf->obj.libvlc, "key-press-filter" );
+ 
+     /* Unsure we hide the videoWidget before destroying it */
+@@ -1810,6 +1832,9 @@ void MainInterface::wheelEvent( QWheelEvent *e )
+ 
+ void MainInterface::playAdjacentFolderFile( const QUrl &source, int direction )
+ {
++    if( QApplication::activeModalWidget() || QApplication::activePopupWidget() )
++        return;
++
+     const int order = var_InheritInteger( p_intf, "qt-fullscreen-folder-order" );
+     if( order == FOLDER_NAVIGATION_DISABLED )
+         return;
+@@ -1818,14 +1843,6 @@ void MainInterface::playAdjacentFolderFile( const QUrl &source, int direction )
+     if( !input || var_Type( input, "dvd-angle-next" ) != 0 )
+         return;
+ 
+-    vout_thread_t *vout = input_GetVout( input );
+-    if( !vout )
+-        return;
+-    const bool fullscreen = var_GetBool( vout, "fullscreen" );
+-    vlc_object_release( vout );
+-    if( !fullscreen && !fullscreenWindow.load() )
+-        return;
+-
+     char *uri = input_item_GetURI( input_GetItem( input ) );
+     const QUrl currentUrl = QUrl::fromEncoded( QByteArray( uri ) );
+     free( uri );
+@@ -1836,9 +1853,8 @@ void MainInterface::playAdjacentFolderFile( const QUrl &source, int direction )
+     if( !current.isFile() )
+         return;
+ 
+-    QStringList patterns = QStringLiteral( EXTENSIONS_VIDEO ).split( QLatin1Char( ';' ) );
+-    patterns.removeOne( QStringLiteral( "*.iso" ) );
+-    QFileInfoList files = current.dir().entryInfoList( patterns, QDir::Files | QDir::Readable, QDir::NoSort );
++    QFileInfoList files = current.dir().entryInfoList( folderVideoPatterns(),
++                                         QDir::Files | QDir::Readable, QDir::NoSort );
+     if( !files.contains( current ) )
+         files.append( current );
+ 
+@@ -1861,7 +1877,11 @@ void MainInterface::playAdjacentFolderFile( const QUrl &source, int direction )
+     if( targetMrl.isEmpty() )
+         return;
+ 
+-    if( fullscreen )
++    vout_thread_t *vout = input_GetVout( input );
++    const bool fullscreen = vout && var_GetBool( vout, "fullscreen" );
++    if( vout )
++        vlc_object_release( vout );
++    if( fullscreen || b_videoFullScreen )
+         var_SetBool( THEPL, "fullscreen", true );
+     {
+         const QByteArray targetUri = targetMrl.toUtf8();
+@@ -1899,13 +1919,36 @@ void MainInterface::closeEvent( QCloseEvent *e )
+ 
+ bool MainInterface::eventFilter( QObject *obj, QEvent *event )
+ {
+-    if ( event->type() == MainInterface::ToolbarsNeedRebuild ) {
++    if( obj == this && event->type() == MainInterface::ToolbarsNeedRebuild )
++    {
+         event->accept();
+         recreateToolbars();
+         return true;
+-    } else {
+-        return QObject::eventFilter( obj, event );
+     }
++
++    if( event->type() == QEvent::ShortcutOverride || event->type() == QEvent::KeyPress )
++    {
++        const int key = qtEventToVLCKey( static_cast<QKeyEvent *>( event ) );
++        if( ( key == KEY_LEFT || key == KEY_RIGHT ) &&
++            !QApplication::activeModalWidget() && !QApplication::activePopupWidget() )
++        {
++            auto *receiver = qobject_cast<QWidget *>( obj );
++            const QWidget *top = receiver ? receiver->window() : nullptr;
++            const QWidget *focus = QApplication::focusWidget();
++            if( !focus )
++                focus = receiver;
++            if( top && ( top == this || top == fullscreenControls ) &&
++                !qobject_cast<const QLineEdit *>( focus ) && !qobject_cast<const QTextEdit *>( focus ) &&
++                !qobject_cast<const QPlainTextEdit *>( focus ) && !qobject_cast<const QComboBox *>( focus ) &&
++                !qobject_cast<const QAbstractSpinBox *>( focus ) && !qobject_cast<const QMenuBar *>( focus ) &&
++                routePlaybackArrow( key, event->type() == QEvent::KeyPress ) )
++            {
++                event->accept();
++                return true;
++            }
++        }
++    }
++    return QObject::eventFilter( obj, event );
+ }
+ 
+ void MainInterface::toolBarConfUpdated()
+diff --git a/modules/gui/qt/main_interface.hpp b/modules/gui/qt/main_interface.hpp
+index 1837436..eeecbd8 100644
+--- a/modules/gui/qt/main_interface.hpp
++++ b/modules/gui/qt/main_interface.hpp
+@@ -208,8 +208,9 @@ protected:
+     int i_kc_offset;
+     std::atomic_bool fullscreenWindow { false };
+ 
+-    static int filterFullscreenArrow( vlc_object_t *, const char *,
+-                                      vlc_value_t, vlc_value_t, void * );
++    static int filterPlaybackArrow( vlc_object_t *, const char *,
++                                    vlc_value_t, vlc_value_t, void * );
++    bool routePlaybackArrow( unsigned key, bool activate );
+ 
+ public slots:
+     void dockPlaylist( bool b_docked = true );
+diff --git a/modules/gui/qt/qt.cpp b/modules/gui/qt/qt.cpp
+index 182f521..b36a5ae 100644
+--- a/modules/gui/qt/qt.cpp
++++ b/modules/gui/qt/qt.cpp
+@@ -196,10 +196,10 @@ static void ShowDialog   ( intf_thread_t *, int, int, intf_dialog_args_t * );
+ #define FULLSCREEN_CONTROL_PIXELS N_( "Fullscreen controller mouse sensitivity" )
+ 
+ #define CONTINUE_PLAYBACK_TEXT N_("Continue playback?")
+-#define FULLSCREEN_FOLDER_ORDER_TEXT N_("Fullscreen folder navigation")
++#define FULLSCREEN_FOLDER_ORDER_TEXT N_("Folder navigation")
+ #define FULLSCREEN_FOLDER_ORDER_LONGTEXT N_( \
+     "Use Left and Right to play the previous or " \
+-    "next video in the same folder while fullscreen. Date order shows oldest files first." )
++    "next video in the same folder. Date order shows oldest files first." )
+ 
+ static const int i_notification_list[] =
+     { NOTIFICATION_NEVER, NOTIFICATION_MINIMIZED, NOTIFICATION_ALWAYS };

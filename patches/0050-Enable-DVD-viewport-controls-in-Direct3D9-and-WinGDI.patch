@@ -1,0 +1,97 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Codex <codex@openai.com>
+Date: Fri, 11 Dec 2026 21:18:31 +0100
+Subject: [PATCH 50/52] Enable DVD viewport controls in Direct3D9 and WinGDI
+
+---
+ modules/video_output/win32/direct3d9.c |  3 ++
+ modules/video_output/win32/wingdi.c    | 41 ++++++++++----------------
+ 2 files changed, 19 insertions(+), 25 deletions(-)
+
+diff --git a/modules/video_output/win32/direct3d9.c b/modules/video_output/win32/direct3d9.c
+index bd582ab..38cc2b6 100644
+--- a/modules/video_output/win32/direct3d9.c
++++ b/modules/video_output/win32/direct3d9.c
+@@ -300,6 +300,9 @@ static int Open(vlc_object_t *object)
+         goto error;
+     }
+ 
++    if (sys->sys.event && var_GetBool(vd->obj.parent, "dvd-video"))
++        EventThreadEnableInspection(sys->sys.event);
++
+     /* */
+     vout_display_info_t info = vd->info;
+     info.is_slow = !is_d3d9_opaque(fmt.i_chroma);
+diff --git a/modules/video_output/win32/wingdi.c b/modules/video_output/win32/wingdi.c
+index cb5c835..934c6ba 100644
+--- a/modules/video_output/win32/wingdi.c
++++ b/modules/video_output/win32/wingdi.c
+@@ -106,6 +106,9 @@ static int Open(vlc_object_t *object)
+     if (Init(vd, &fmt, fmt.i_width, fmt.i_height))
+         goto error;
+ 
++    if (sys->sys.event && var_GetBool(vd->obj.parent, "dvd-video"))
++        EventThreadEnableInspection(sys->sys.event);
++
+     vout_display_info_t info = vd->info;
+     info.is_slow              = false;
+     info.has_double_click     = true;
+@@ -149,42 +152,30 @@ static picture_pool_t *Pool(vout_display_t *vd, unsigned count)
+ static void Display(vout_display_t *vd, picture_t *picture, subpicture_t *subpicture)
+ {
+     vout_display_sys_t *sys = vd->sys;
+-
+-#define rect_src vd->sys->rect_src
+-#define rect_src_clipped vd->sys->sys.rect_src_clipped
+-#define rect_dest vd->sys->sys.rect_dest
+-#define rect_dest_clipped vd->sys->sys.rect_dest_clipped
+-    RECT rect_dst = rect_dest_clipped;
++    const RECT source = sys->sys.rect_src_clipped;
++    const RECT destination = sys->sys.rect_dest_clipped;
++    const LONG dst_x = destination.left - sys->sys.rect_dest.left;
++    const LONG dst_y = destination.top - sys->sys.rect_dest.top;
++    const LONG dst_width = destination.right - destination.left;
++    const LONG dst_height = destination.bottom - destination.top;
++    const LONG src_width = source.right - source.left;
++    const LONG src_height = source.bottom - source.top;
+     HDC hdc = GetDC(sys->sys.hvideownd);
+ 
+-    OffsetRect(&rect_dst, -rect_dest.left, -rect_dest.top);
+     SelectObject(sys->off_dc, sys->off_bitmap);
+ 
+-    if (rect_dest_clipped.right - rect_dest_clipped.left !=
+-        rect_src_clipped.right - rect_src_clipped.left ||
+-        rect_dest_clipped.bottom - rect_dest_clipped.top !=
+-        rect_src_clipped.bottom - rect_src_clipped.top) {
++    if (dst_width != src_width || dst_height != src_height) {
+         SetStretchBltMode(hdc, COLORONCOLOR);
+-
+-        StretchBlt(hdc, rect_dst.left, rect_dst.top,
+-                   rect_dst.right, rect_dst.bottom,
+-                   sys->off_dc,
+-                   rect_src_clipped.left,  rect_src_clipped.top,
+-                   rect_src_clipped.right, rect_src_clipped.bottom,
++        StretchBlt(hdc, dst_x, dst_y, dst_width, dst_height,
++                   sys->off_dc, source.left, source.top, src_width, src_height,
+                    SRCCOPY);
+     } else {
+-        BitBlt(hdc, rect_dst.left, rect_dst.top,
+-               rect_dst.right, rect_dst.bottom,
+-               sys->off_dc,
+-               rect_src_clipped.left, rect_src_clipped.top,
++        BitBlt(hdc, dst_x, dst_y, dst_width, dst_height,
++               sys->off_dc, source.left, source.top,
+                SRCCOPY);
+     }
+ 
+     ReleaseDC(sys->sys.hvideownd, hdc);
+-#undef rect_src
+-#undef rect_src_clipped
+-#undef rect_dest
+-#undef rect_dest_clipped
+     /* TODO */
+     picture_Release(picture);
+     VLC_UNUSED(subpicture);
+-- 
+2.56.1
+

@@ -6,14 +6,49 @@ ima samo podešavanje "DVD angle" koje se nikad ne primeni, a stavka
 
 Ova verzija je zasnovana na VLC-u 3.0 i dodaje promenu ugla i poboljšanja DVD navigacije (`patches/`).
 
-| Taster | Šta radi |
+| Sistem | Taster za sledeći ugao |
 |---|---|
-| **U** | sledeći ugao (1 → 2 → 3 → 1), na ekranu piše `Angle 2/3` |
+| Windows | **3** |
+| macOS | **U** |
 
-U je taster koji VLC inače ne koristi ni na Macu ni na Windows-u; svi ostali
-tasteri su isti kao u običnom VLC-u. Taster se menja u *Preferences › Hotkeys*
-(„Next DVD angle“). Podešavanje *DVD angle* (Preferences › Show All ›
-Input/Codecs › Access modules › DVD with menus) sada stvarno bira početni ugao.
+Na DVD-u sa više kamera svaki pritisak bira sledeći ugao u krug (1 → 2 → 3 → 1).
+Na ekranu se pri promeni prikazuje, na primer, `Angle 2/3`.
+Na Windowsu dva brza pritiska na **3** pomeraju izbor za dva ugla.
+Točkić ne menja ugao. Preslikavanje slike na DVD-u je isključeno.
+
+Početni ugao biraš u *Preferences › Show All › Input/Codecs › Access modules › DVD with menus › DVD angle*.
+
+## Komande za Windows
+
+Dok video ide u prozoru ili preko celog ekrana, drži taster i okreni točkić miša.
+Dva brza pritiska istog tastera poništavaju samo njegov efekat.
+Red za **3** u sledećoj tabeli važi samo za obične video-fajlove.
+
+| Taster | Skrol gore | Skrol dole | Dva pritiska |
+|---|---|---|---|
+| **Ctrl** ili **R** | 90° udesno | 90° ulevo | Vrati početnu rotaciju |
+| **3** | Obrni gore i dole | Obrni levo i desno | Poništi oba preslikavanja |
+| **2** | +0,25 EV | −0,25 EV | Vrati ekspoziciju na 0 EV |
+
+Dvaput brzo pritisni i otpusti **Shift** za izlaz iz plejera. Za reset rotacije
+pritisni i otpusti **Ctrl** dvaput. Razmak između otpuštanja može biti do 550 ms.
+Kombinacije sa drugim tasterima, točkićem i prevlačenjem ne računaju se kao pritisci.
+
+**Q** ili srednje dugme miša uključuje Ultra. Dva brza pritiska uključuju Ultra+.
+Ponovnim pritiskom gasiš efekat. Na Direct3D 11 i Direct3D 9 filter ublažava
+šum i nazubljene ivice. WinGDI koristi jednostavnije skaliranje i ublažava šum
+na 32-bitnom prikazu do 2.073.600 piksela. Za ekspoziciju koristi Direct3D 11
+sa hardverskim prikazom titlova. Za reset ekspozicije radi i **Alt+0**.
+Komande su dostupne i iz menija *Video*. Na donjoj traci, desno od dugmeta za ponavljanje,
+klikni na fotoaparat da sačuvaš trenutni kadar. Format i odredište biraš u
+*Tools › Preferences › Video › Video snapshots*.
+
+Podešavanja ostaju kad se klip ponavlja. Sledeći klip kreće bez efekata.
+Na DVD-u se primenjuju tokom naslova, dok se meni prikazuje u izvornom položaju.
+Naziv klipa se podrazumevano vidi dve sekunde samo pri otvaranju.
+
+**←** i **→** listaju lokalne video-fajlove u krug. Redosled je po imenu kada
+pokreneš plejer. Na donjoj traci možeš da izabereš sortiranje po datumu izmene.
 
 ## DVD meniji
 

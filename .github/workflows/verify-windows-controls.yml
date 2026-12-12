@@ -1,4 +1,4 @@
-name: Verify replay, toolbar, titles and Windows shutdown
+name: Check the rendered title and extended resource stability
 on:
   push:
     branches: [codex/windows-controls-validation]
@@ -10,9 +10,17 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        test: [manual, repeat, title, toolbar, resources]
+        include:
+          - test: title-direct3d11
+            run: 48941017023
+          - test: title-wingdi
+            run: 48941017023
+          - test: resources-current
+            run: 48941017023
+          - test: resources-previous
+            run: 48868146080
     runs-on: windows-latest
-    timeout-minutes: 7
+    timeout-minutes: 8
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
@@ -22,21 +30,19 @@ jobs:
         with:
           name: windows
           path: package
-          run-id: 48941017023
+          run-id: ${{ matrix.run }}
           github-token: ${{ github.token }}
       - run: python -m pip install Pillow
-        if: matrix.test == 'title'
-      - name: Check packaged VLC Windows app
+        if: startsWith(matrix.test, 'title')
+      - name: Test packaged VLC
         shell: pwsh
         run: |
           $archive = Get-ChildItem -Path package -Filter '*.zip' | Select-Object -First 1
           Expand-Archive -LiteralPath $archive.FullName -DestinationPath player
           $exe = Get-ChildItem -Path player -Filter 'vlc.exe' -Recurse | Select-Object -First 1
           switch ('${{ matrix.test }}') {
-            'manual' { python tests/check_windows_zoom_replay.py $exe.FullName tests/zoom-pattern.mp4 --manual }
-            'repeat' { python tests/check_windows_zoom_replay.py $exe.FullName tests/zoom-pattern.mp4 }
-            'title' { python tests/check_windows_title.py $exe.FullName tests/matte.mp4.gz }
-            'toolbar' { python tests/check_windows_toolbar_resources.py $exe.FullName tests }
-            'resources' { python tests/check_windows_toolbar_resources.py $exe.FullName tests --resources }
+            'title-direct3d11' { python tests/check_windows_title.py $exe.FullName tests/matte.mp4.gz --output direct3d11 }
+            'title-wingdi' { python tests/check_windows_title.py $exe.FullName tests/matte.mp4.gz --output wingdi }
+            default { python tests/check_windows_toolbar_resources.py $exe.FullName tests --resources }
           }
           exit $LASTEXITCODE

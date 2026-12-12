@@ -129,20 +129,21 @@ def toolbar(player, second_launch):
 
 def resources(player):
     samples = []
-    for index in range(36):
+    checkpoints = (4, 8, 16, 32, 64, 96, 128, 160)
+    for index in range(checkpoints[-1]):
         next_name = "03-last" if index % 2 == 0 else "02-middle"
         send_key(player.qt(), RIGHT if index % 2 == 0 else LEFT)
         player.playing(next_name)
-        if index in (3, 7, 15, 23, 31, 35):
+        if index + 1 in checkpoints:
             samples.append(sample_resources(player.process))
-    print("Windows resource counters at switches 4, 8, 16, 24, 32, 36 "
+    print(f"Windows resource counters at switches {checkpoints} "
           "(private MiB, handles, GDI, USER): "
           + str([(round(m / MIB, 1), h, g, u) for m, h, g, u in samples]), flush=True)
     growth = tuple(max(b[index] for b in samples[2:]) - max(a[index] for a in samples[:2]) for index in range(4))
     limits = (40 * MIB, 60, 10, 16)
     if any(increase > limit for increase, limit in zip(growth, limits)):
         raise RuntimeError(f"sustained Windows resource growth: {growth}")
-    print("PASS: resources stayed bounded across 36 mixed-resolution switches", flush=True)
+    print(f"PASS: resources stayed bounded across {checkpoints[-1]} mixed-resolution switches", flush=True)
 
 
 def launch(exe, folder, check, second_launch=False):
@@ -155,6 +156,8 @@ def launch(exe, folder, check, second_launch=False):
             "--no-audio", "--qt-continue=0",
             "--avcodec-hw=none", "--vout=direct3d11", "--d3d11-upscale-mode=linear",
             "--file-logging", f"--logfile={log}", "--verbose=2", str(folder / "02-middle.mp4")]
+    if check is resources:
+        args.insert(-1, "--qt-fullscreen-folder-order=1")
     profile = folder / "profile"
     profile.mkdir(exist_ok=True)
     env = dict(os.environ, APPDATA=str(profile), LOCALAPPDATA=str(profile))

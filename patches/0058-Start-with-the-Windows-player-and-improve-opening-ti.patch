@@ -1,0 +1,87 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Codex <codex@openai.com>
+Date: Sat, 12 Dec 2026 07:59:50 +0100
+Subject: [PATCH] Start with the Windows player and improve opening title
+ contrast
+
+Skip the saved playlist visibility in compact Windows sessions. Keep manual playlist controls and docking intact. Use a bold high-contrast title with a 14 px minimum in small windows without changing subtitle styles.
+---
+ modules/gui/qt/main_interface.cpp | 13 ++++++++-----
+ src/video_output/video_text.c     | 17 +++++++++++------
+ 2 files changed, 19 insertions(+), 11 deletions(-)
+
+diff --git a/modules/gui/qt/main_interface.cpp b/modules/gui/qt/main_interface.cpp
+index 71e687e..3cbf009 100644
+--- a/modules/gui/qt/main_interface.cpp
++++ b/modules/gui/qt/main_interface.cpp
+@@ -355,14 +355,15 @@ MainInterface::MainInterface( intf_thread_t *_p_intf ) : QVLCMW( _p_intf )
+ 
+ 
+     /* Final Sizing, restoration and placement of the interface */
+-    if( settings->value( "MainWindow/playlist-visible", false ).toBool() )
+-        togglePlaylist();
+-
+ #ifdef _WIN32
++    /* Always start in the compact player, even with an older Qt profile
++     * that saved a visible docked or floating playlist. */
+     const QRect desktop = QGuiApplication::primaryScreen()->availableGeometry();
+     const QSize startupSize = QSize( 440, 320 ).boundedTo( desktop.size() );
+     setGeometry( QStyle::alignedRect( Qt::LeftToRight, Qt::AlignCenter, startupSize, desktop ) );
+ #else
++    if( settings->value( "MainWindow/playlist-visible", false ).toBool() )
++        togglePlaylist();
+     QVLCTools::restoreWidgetPosition( settings, this, QSize(600, 420) );
+ #endif
+ 
+@@ -401,8 +402,9 @@ MainInterface::~MainInterface()
+     settings->beginGroup("MainWindow");
+     settings->setValue( "pl-dock-status", b_plDocked );
+ 
+-    /* Save playlist state */
++#ifndef _WIN32
+     settings->setValue( "playlist-visible", playlistVisible );
++#endif
+ 
+     settings->setValue( "adv-controls",
+                         getControlsVisibilityStatus() & CONTROLS_ADVANCED );
+@@ -410,7 +412,8 @@ MainInterface::~MainInterface()
+ 
+     /* Save the stackCentralW sizes */
+     settings->setValue( "bgSize", stackWidgetsSizes[bgWidget] );
+-    settings->setValue( "playlistSize", stackWidgetsSizes[playlistWidget] );
++    if( playlistWidget )
++        settings->setValue( "playlistSize", stackWidgetsSizes[playlistWidget] );
+     settings->endGroup();
+ 
+ #ifndef _WIN32
+diff --git a/src/video_output/video_text.c b/src/video_output/video_text.c
+index c45e825..8006260 100644
+--- a/src/video_output/video_text.c
++++ b/src/video_output/video_text.c
+@@ -82,12 +82,17 @@ static void OSDTextUpdate(subpicture_t *subpic,
+         text_style_t *style = text_style_Create(STYLE_NO_DEFAULTS);
+         if (style)
+         {
+-            style->f_font_relsize = 3.0f;
+-            style->i_font_color = 0xf5f5f5;
+-            style->i_outline_color = 0x161616;
+-            style->i_outline_alpha = 230;
+-            style->i_style_flags = STYLE_OUTLINE;
+-            style->i_features = STYLE_HAS_FONT_COLOR | STYLE_HAS_OUTLINE_COLOR |
++            /* Keep the compact 3% title legible in a small player window. */
++            const int64_t side = __MIN(subpic->i_original_picture_width,
++                                       subpic->i_original_picture_height);
++            style->i_font_size = __MAX(14, side * 3 / 100);
++            style->i_font_color = 0xffffff;
++            style->i_font_alpha = STYLE_ALPHA_OPAQUE;
++            style->i_outline_color = 0x000000;
++            style->i_outline_alpha = STYLE_ALPHA_OPAQUE;
++            style->i_style_flags = STYLE_BOLD | STYLE_OUTLINE;
++            style->i_features = STYLE_HAS_FONT_COLOR | STYLE_HAS_FONT_ALPHA |
++                                STYLE_HAS_OUTLINE_COLOR |
+                                 STYLE_HAS_OUTLINE_ALPHA | STYLE_HAS_FLAGS;
+ #ifdef _WIN32
+             style->psz_fontname = strdup("Segoe UI");
+-- 
+2.56.1
+

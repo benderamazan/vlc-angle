@@ -1,0 +1,365 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Codex <codex@openai.com>
+Date: Sat, 12 Dec 2026 07:08:16 +0100
+Subject: [PATCH 56/56] Navigate files and choose folder order in the Windows
+ toolbar
+
+---
+ modules/gui/qt/components/controller.cpp      | 65 ++++++++++++++++++
+ modules/gui/qt/components/controller.hpp      | 26 ++++++-
+ .../gui/qt/components/simple_preferences.cpp  |  5 ++
+ modules/gui/qt/main_interface.cpp             | 68 +++++++++++++++----
+ modules/gui/qt/main_interface.hpp             | 12 +++-
+ 5 files changed, 158 insertions(+), 18 deletions(-)
+
+diff --git a/modules/gui/qt/components/controller.cpp b/modules/gui/qt/components/controller.cpp
+index 7dd2b4d..215325a 100644
+--- a/modules/gui/qt/components/controller.cpp
++++ b/modules/gui/qt/components/controller.cpp
+@@ -38,6 +38,7 @@
+ 
+ #include "dialogs_provider.hpp"                     /* Opening Dialogs */
+ #include "actions_manager.hpp"                             /* *_ACTION */
++#include "main_interface.hpp"
+ 
+ #include "util/input_slider.hpp"                         /* SeekSlider */
+ #include "util/customwidgets.hpp"                       /* qEventToKey */
+@@ -385,6 +386,52 @@ QWidget *AbstractController::createWidget( buttonType_e button, int options )
+         NORMAL_BUTTON( NEXT );
+         }
+         break;
++#ifdef Q_OS_WIN
++    case PREVIOUS_FILE_BUTTON:
++    case NEXT_FILE_BUTTON: {
++        auto *fileButton = new QToolButton;
++        setupButton( fileButton );
++        BUTTON_SET_BAR( fileButton );
++        if( auto *main = qobject_cast<MainInterface *>( parentWidget() ) )
++        {
++            const int direction = button == PREVIOUS_FILE_BUTTON ? -1 : 1;
++            connect( fileButton, &QToolButton::clicked, main, [main, direction] {
++                main->playAdjacentFolderFile( direction, true );
++            } );
++        }
++        widget = fileButton;
++        break;
++    }
++    case FOLDER_SORT_BUTTON: {
++        auto *sortButton = new QToolButton;
++        setupButton( sortButton );
++        sortButton->setObjectName( QStringLiteral( "folderSortOrder" ) );
++        sortButton->setCheckable( true );
++        sortButton->setToolButtonStyle( Qt::ToolButtonTextOnly );
++        const QString byName = QStringLiteral( "A–Z" );
++        const QString byDate = qtr( "Date" );
++        const auto updateOrder = [sortButton, byName, byDate]( bool enabled ) {
++            sortButton->setChecked( enabled );
++            sortButton->setText( enabled ? byDate : byName );
++            sortButton->setToolTip( enabled
++                ? qtr( "Sorted by date modified, oldest first. Click to sort by name." )
++                : qtr( "Sorted by name. Click to sort by date modified." ) );
++        };
++        if( auto *main = qobject_cast<MainInterface *>( parentWidget() ) )
++        {
++            updateOrder( main->folderOrder() == MainInterface::FOLDER_BY_DATE );
++            connect( sortButton, &QToolButton::toggled, main, &MainInterface::setFolderSortByDate );
++            connect( main, &MainInterface::folderSortByDateChanged, sortButton, updateOrder );
++        }
++        else
++            updateOrder( false );
++        applyAttributes( sortButton, b_flat, b_big );
++        const QFontMetrics metrics = sortButton->fontMetrics();
++        sortButton->setFixedWidth( qMax( 40, qMax( metrics.boundingRect( byName ).width(),
++                                                   metrics.boundingRect( byDate ).width() ) + 14 ) );
++        return sortButton;
++    }
++#endif
+     case SLOWER_BUTTON:{
+         NORMAL_BUTTON( SLOWER );
+         ENABLE_ON_INPUT( SLOWERButton );
+@@ -850,6 +897,24 @@ bool ControlsWidget::advancedAvailable()
+     return advControls != nullptr;
+ }
+ 
++#ifdef Q_OS_WIN
++void ControlsWidget::createAndAddWidget( QBoxLayout *layout, int index,
++                                         buttonType_e button, int options )
++{
++    // Keep older saved main-toolbar layouts usable with the new controls.
++    switch( button )
++    {
++        case FULLSCREEN_BUTTON: button = FOLDER_SORT_BUTTON; break;
++        case PREV_SLOW_BUTTON:
++        case PREVIOUS_BUTTON: button = PREVIOUS_FILE_BUTTON; break;
++        case NEXT_FAST_BUTTON:
++        case NEXT_BUTTON: button = NEXT_FILE_BUTTON; break;
++        default: break;
++    }
++    AbstractController::createAndAddWidget( layout, index, button, options );
++}
++#endif
++
+ void ControlsWidget::toggleAdvanced()
+ {
+     if( !advControls ) return;
+diff --git a/modules/gui/qt/components/controller.hpp b/modules/gui/qt/components/controller.hpp
+index afd69a3..3fdf595 100644
+--- a/modules/gui/qt/components/controller.hpp
++++ b/modules/gui/qt/components/controller.hpp
+@@ -35,7 +35,11 @@
+ #include <QSizeGrip>
+ 
+ #define MAIN_TB1_DEFAULT "64;39;64;38;65"
++#ifdef Q_OS_WIN
++#define MAIN_TB2_DEFAULT "0-2;64;27;1;28;64;26;9;64;10;20;19;64-4;37;65;35-4"
++#else
+ #define MAIN_TB2_DEFAULT "0-2;64;3;1;4;64;7;9;64;10;20;19;64-4;37;65;35-4"
++#endif
+ #define ADV_TB_DEFAULT "12;11;13;14"
+ #define INPT_TB_DEFAULT "43;33-4;44"
+ #define FSC_TB_DEFAULT "0-2;64;3;1;4;64;37;64;38;64;8;65;25;35-4;34"
+@@ -81,6 +85,11 @@ typedef enum buttonType_e
+     NEXT_BUTTON,
+     OPEN_SUB_BUTTON,
+     FULLWIDTH_BUTTON,
++#ifdef Q_OS_WIN
++    FOLDER_SORT_BUTTON,
++    PREVIOUS_FILE_BUTTON,
++    NEXT_FILE_BUTTON,
++#endif
+     BUTTON_MAX,
+ 
+     SPLITTER = 0x20,
+@@ -110,7 +119,10 @@ static const char* const nameL[BUTTON_MAX] = { N_("Play"), N_("Stop"), N_("Open"
+     N_("Record"), N_("A→B Loop"), N_("Frame By Frame"), N_("Trickplay Reverse"),
+     N_("Step backward" ), N_("Step forward"), N_("Quit"), N_("Random"),
+     N_("Loop / Repeat"), N_("Information"), N_("Previous"), N_("Next"),
+-    N_("Open subtitles"), N_("Dock fullscreen controller")
++    N_("Open subtitles"), N_("Dock fullscreen controller"),
++#ifdef Q_OS_WIN
++    N_("Folder sort order"), N_("Previous file"), N_("Next file"),
++#endif
+ };
+ static const char* const tooltipL[BUTTON_MAX] = { I_PLAY_TOOLTIP,
+     N_("Stop playback"), N_("Open a medium"),
+@@ -125,6 +137,10 @@ static const char* const tooltipL[BUTTON_MAX] = { I_PLAY_TOOLTIP,
+     N_("Previous media in the playlist"), N_("Next media in the playlist"),
+     N_("Open subtitle file"),
+     N_("Dock/undock fullscreen controller to/from bottom of screen"),
++#ifdef Q_OS_WIN
++    N_("Change the folder sort order"),
++    N_("Previous video in this folder"), N_("Next video in this folder"),
++#endif
+ };
+ static const QString iconL[BUTTON_MAX] ={ ":/toolbar/play_b.svg", ":/toolbar/stop_b.svg",
+     ":/toolbar/eject.svg", ":/toolbar/previous_b.svg", ":/toolbar/next_b.svg",
+@@ -134,7 +150,10 @@ static const QString iconL[BUTTON_MAX] ={ ":/toolbar/play_b.svg", ":/toolbar/sto
+     ":/toolbar/frame.svg", ":/toolbar/reverse.svg", ":/toolbar/skip_back.svg",
+     ":/toolbar/skip_fw.svg", ":/toolbar/clear.svg", ":/buttons/playlist/shuffle_on.svg",
+     ":/buttons/playlist/repeat_all.svg", ":/menu/info.svg",
+-    ":/toolbar/previous_b.svg", ":/toolbar/next_b.svg", ":/toolbar/eject.svg", ":/toolbar/space.svg"
++    ":/toolbar/previous_b.svg", ":/toolbar/next_b.svg", ":/toolbar/eject.svg", ":/toolbar/space.svg",
++#ifdef Q_OS_WIN
++    ":/toolbar/playlist.svg", ":/toolbar/previous_b.svg", ":/toolbar/next_b.svg",
++#endif
+ };
+ 
+ enum
+@@ -219,6 +238,9 @@ public:
+ protected:
+     friend class MainInterface;
+ 
++#ifdef Q_OS_WIN
++    void createAndAddWidget( QBoxLayout *, int, buttonType_e, int ) override;
++#endif
+     bool advancedAvailable();
+     bool b_advancedVisible;
+ 
+diff --git a/modules/gui/qt/components/simple_preferences.cpp b/modules/gui/qt/components/simple_preferences.cpp
+index 411d630..06c4827 100644
+--- a/modules/gui/qt/components/simple_preferences.cpp
++++ b/modules/gui/qt/components/simple_preferences.cpp
+@@ -891,7 +891,12 @@ SPrefsPanel::SPrefsPanel( intf_thread_t *_p_intf, QWidget *_parent,
+             ui.recentlyPlayedFilters->setEnabled( false );
+             CONFIG_BOOL( "qt-recentplay", saveRecentlyPlayed );
+             CONFIG_GENERIC( "qt-continue", IntegerList, ui.continuePlaybackLabel, continuePlaybackComboBox );
++#ifdef Q_OS_WIN
++            ui.fullscreenFolderOrderLabel->hide();
++            ui.fullscreenFolderOrder->hide();
++#else
+             CONFIG_GENERIC( "qt-fullscreen-folder-order", IntegerList, ui.fullscreenFolderOrderLabel, fullscreenFolderOrder );
++#endif
+             CONFIG_GENERIC( "qt-recentplay-filter", String, ui.filterLabel,
+                     recentlyPlayedFilters );
+             CONFIG_GENERIC( "qt-auto-raise", IntegerList, ui.autoRaiseLabel, autoRaiseComboBox );
+diff --git a/modules/gui/qt/main_interface.cpp b/modules/gui/qt/main_interface.cpp
+index f02e987..71e687e 100644
+--- a/modules/gui/qt/main_interface.cpp
++++ b/modules/gui/qt/main_interface.cpp
+@@ -122,14 +122,32 @@ static bool isFolderVideo( const QUrl &url )
+     return url.isLocalFile() && extensions.contains( QFileInfo( url.fileName() ).suffix().toLower() );
+ }
+ 
+-static QUrl inputUrl( input_thread_t *input )
++static QUrl inputItemUrl( input_item_t *item )
+ {
+-    char *uri = input_item_GetURI( input_GetItem( input ) );
++    char *uri = input_item_GetURI( item );
+     const QUrl url = QUrl::fromEncoded( QByteArray( uri ) );
+     free( uri );
+     return url;
+ }
+ 
++int MainInterface::folderOrder() const
++{
++#ifdef Q_OS_WIN
++    return sessionFolderOrder.load();
++#else
++    return var_InheritInteger( p_intf, "qt-fullscreen-folder-order" );
++#endif
++}
++
++#ifdef Q_OS_WIN
++void MainInterface::setFolderSortByDate( bool enabled )
++{
++    const int order = enabled ? FOLDER_BY_DATE : FOLDER_BY_NAME;
++    if( sessionFolderOrder.exchange( order ) != order )
++        emit folderSortByDateChanged( enabled );
++}
++#endif
++
+ int MainInterface::filterPlaybackArrow( vlc_object_t *, const char *, vlc_value_t,
+                                         vlc_value_t value, void *opaque )
+ {
+@@ -152,14 +170,14 @@ bool MainInterface::routePlaybackArrow( unsigned key, bool activate )
+     }
+ 
+     const bool handled =
+-        var_InheritInteger( p_intf, "qt-fullscreen-folder-order" ) != FOLDER_NAVIGATION_DISABLED &&
+-        ( input ? var_Type( input, "dvd-angle-next" ) == 0 && isFolderVideo( inputUrl( input ) )
++        folderOrder() != FOLDER_NAVIGATION_DISABLED &&
++        ( input ? var_Type( input, "dvd-angle-next" ) == 0 && isFolderVideo( inputItemUrl( input_GetItem( input ) ) )
+                 : mdate() < folderSwitchDeadline.load() );
+     if( input )
+         vlc_object_release( input );
+     if( handled && activate )
+         QMetaObject::invokeMethod( this, "playAdjacentFolderFile", Qt::QueuedConnection,
+-                                   Q_ARG( int, left ? -1 : 1 ) );
++                                   Q_ARG( int, left ? -1 : 1 ), Q_ARG( bool, false ) );
+     return handled;
+ }
+ 
+@@ -168,6 +186,11 @@ const QEvent::Type MainInterface::ToolbarsNeedRebuild =
+ 
+ MainInterface::MainInterface( intf_thread_t *_p_intf ) : QVLCMW( _p_intf )
+ {
++#ifdef Q_OS_WIN
++    // The ordinary startup state is name order. CLI variables are session-only.
++    if( var_Type( p_intf->obj.libvlc, "qt-fullscreen-folder-order" ) == VLC_VAR_INTEGER )
++        sessionFolderOrder.store( var_GetInteger( p_intf->obj.libvlc, "qt-fullscreen-folder-order" ) );
++#endif
+     connect( &folderWatcher, &QFileSystemWatcher::directoryChanged, this,
+              [this]( const QString &path ) {
+         if( folderPath == path )
+@@ -1883,23 +1906,38 @@ static int adjacentFolderFileByDate( const QDir &folder, const QStringList &file
+     return best == start ? -1 : best.second;
+ }
+ 
+-void MainInterface::playAdjacentFolderFile( int direction )
++void MainInterface::playAdjacentFolderFile( int direction, bool fromToolbar )
+ {
+     if( QApplication::activeModalWidget() || QApplication::activePopupWidget() )
+         return;
+ 
+-    const int order = var_InheritInteger( p_intf, "qt-fullscreen-folder-order" );
+-    if( order == FOLDER_NAVIGATION_DISABLED )
+-        return;
+-
++    const int order = folderOrder();
+     input_thread_t *input = THEMIM->getInput();
+-    if( input && var_Type( input, "dvd-angle-next" ) != 0 )
+-        return;
+-
+-    const QUrl currentUrl = mdate() < folderSwitchDeadline.load() ? folderSwitchTarget
+-                            : input ? inputUrl( input ) : QUrl();
++    QUrl currentUrl;
++    if( order != FOLDER_NAVIGATION_DISABLED && ( !input || !var_GetBool( input, "dvd-video" ) ) )
++    {
++        if( mdate() < folderSwitchDeadline.load() )
++            currentUrl = folderSwitchTarget;
++        else if( input )
++            currentUrl = inputItemUrl( input_GetItem( input ) );
++        else if( fromToolbar )
++        {
++            vlc_playlist_locker lock( THEPL );
++            if( auto *item = playlist_CurrentPlayingItem( THEPL ) )
++                currentUrl = inputItemUrl( item->p_input );
++        }
++    }
+     if( !isFolderVideo( currentUrl ) )
++    {
++        if( fromToolbar )
++        {
++            if( direction < 0 )
++                THEMIM->prev();
++            else
++                THEMIM->next();
++        }
+         return;
++    }
+ 
+     const QFileInfo current( currentUrl.toLocalFile() );
+     if( !current.isFile() )
+diff --git a/modules/gui/qt/main_interface.hpp b/modules/gui/qt/main_interface.hpp
+index 01203d2..98333f7 100644
+--- a/modules/gui/qt/main_interface.hpp
++++ b/modules/gui/qt/main_interface.hpp
+@@ -101,6 +101,10 @@ public:
+         FOLDER_BY_NAME,
+         FOLDER_BY_DATE,
+     };
++    int folderOrder() const;
++#ifdef Q_OS_WIN
++    void setFolderSortByDate( bool enabled );
++#endif
+     int getControlsVisibilityStatus();
+     bool isAdvancedWidgetAvailable();
+     bool isPlDocked() { return ( b_plDocked != false ); }
+@@ -214,12 +218,16 @@ protected:
+     QStringList folderFiles;
+     QUrl folderSwitchTarget;
+     std::atomic<vlc_tick_t> folderSwitchDeadline { 0 };
++#ifdef Q_OS_WIN
++    std::atomic<int> sessionFolderOrder { FOLDER_BY_NAME };
++#endif
+ 
+     static int filterPlaybackArrow( vlc_object_t *, const char *,
+                                     vlc_value_t, vlc_value_t, void * );
+     bool routePlaybackArrow( unsigned key, bool activate );
+ 
+ public slots:
++    void playAdjacentFolderFile( int direction, bool fromToolbar );
+     void dockPlaylist( bool b_docked = true );
+     void toggleMinimalView( bool );
+     void togglePlaylist();
+@@ -256,7 +264,6 @@ protected slots:
+     void showCryptedLabel( bool );
+ 
+     void handleKeyPress( QKeyEvent * );
+-    void playAdjacentFolderFile( int direction );
+ 
+     void resizeStack( int w, int h )
+     {
+@@ -288,6 +295,9 @@ protected slots:
+     void onVOutChanged( bool );
+ 
+ signals:
++#ifdef Q_OS_WIN
++    void folderSortByDateChanged( bool enabled );
++#endif
+     void askGetVideo( struct vout_window_t *, unsigned, unsigned, bool,
+                       bool * );
+     void askReleaseVideo( bool );
+-- 
+2.56.1
+

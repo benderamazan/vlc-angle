@@ -1,4 +1,4 @@
-name: Reproduce the viewport reset after replay
+name: Verify replay, toolbar, titles and Windows shutdown
 on:
   push:
     branches: [codex/windows-controls-validation]
@@ -6,9 +6,13 @@ permissions:
   contents: read
   actions: read
 jobs:
-  replay:
+  verify:
+    strategy:
+      fail-fast: false
+      matrix:
+        test: [manual, repeat, title, toolbar, resources]
     runs-on: windows-latest
-    timeout-minutes: 5
+    timeout-minutes: 7
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
@@ -18,12 +22,21 @@ jobs:
         with:
           name: windows
           path: package
-          run-id: 48868146080
+          run-id: 48940280663
           github-token: ${{ github.token }}
-      - name: Observe Windows playback after the clip ends
+      - run: python -m pip install Pillow
+        if: matrix.test == 'title'
+      - name: Check packaged VLC Windows app
         shell: pwsh
         run: |
           $archive = Get-ChildItem -Path package -Filter '*.zip' | Select-Object -First 1
           Expand-Archive -LiteralPath $archive.FullName -DestinationPath player
           $exe = Get-ChildItem -Path player -Filter 'vlc.exe' -Recurse | Select-Object -First 1
-          python tests/check_windows_zoom_replay.py $exe.FullName tests/zoom-pattern.mp4 --manual
+          switch ('${{ matrix.test }}') {
+            'manual' { python tests/check_windows_zoom_replay.py $exe.FullName tests/zoom-pattern.mp4 --manual }
+            'repeat' { python tests/check_windows_zoom_replay.py $exe.FullName tests/zoom-pattern.mp4 }
+            'title' { python tests/check_windows_title.py $exe.FullName tests/matte.mp4.gz }
+            'toolbar' { python tests/check_windows_toolbar_resources.py $exe.FullName tests }
+            'resources' { python tests/check_windows_toolbar_resources.py $exe.FullName tests --resources }
+          }
+          exit $LASTEXITCODE

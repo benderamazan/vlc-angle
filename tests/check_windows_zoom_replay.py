@@ -163,6 +163,8 @@ def verify(exe, fixture, log, repeat):
             expect_native("1")
             expect_fit("0")
             expect_native("O")
+            expect_fit("0")
+            expect_native("O")
             expect_fit("O")
             print("PASS: 1 native size, 0 fit, O stock autoscale toggle", flush=True)
             remote.sendall(b"quit\n")

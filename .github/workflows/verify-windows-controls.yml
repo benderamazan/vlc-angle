@@ -1,4 +1,4 @@
-name: Check Windows cleanup after repeated video changes
+name: Check compact player startup and opening titles on Windows
 on:
   push:
     branches: [codex/windows-controls-validation]
@@ -6,13 +6,13 @@ permissions:
   contents: read
   actions: read
 jobs:
-  stress:
+  verify:
     strategy:
       fail-fast: false
       matrix:
-        run: [48941017023, 48868146080]
+        test: [startup, direct3d11, wingdi]
     runs-on: windows-latest
-    timeout-minutes: 8
+    timeout-minutes: 6
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
@@ -22,12 +22,19 @@ jobs:
         with:
           name: windows
           path: package
-          run-id: ${{ matrix.run }}
+          run-id: 48941017023
           github-token: ${{ github.token }}
-      - name: Track resources during playback and after stopping
+      - run: python -m pip install Pillow
+        if: matrix.test != 'startup'
+      - name: Verify compact playback on the Windows desktop
         shell: pwsh
         run: |
           $archive = Get-ChildItem -Path package -Filter '*.zip' | Select-Object -First 1
           Expand-Archive -LiteralPath $archive.FullName -DestinationPath player
           $exe = Get-ChildItem -Path player -Filter 'vlc.exe' -Recurse | Select-Object -First 1
-          python tests/check_windows_toolbar_resources.py $exe.FullName tests --resources
+          if ('${{ matrix.test }}' -eq 'startup') {
+            python tests/check_windows_startup.py $exe.FullName --legacy
+          } else {
+            python tests/check_windows_title.py $exe.FullName tests/matte.mp4.gz --output ${{ matrix.test }} --legacy
+          }
+          exit $LASTEXITCODE

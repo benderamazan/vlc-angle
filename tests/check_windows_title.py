@@ -34,7 +34,8 @@ def verify(exe, sample, output, fullscreen, legacy):
                             key=lambda win: win[3], default=(None,))[0]
                 if video and (view := viewport(video)):
                     x, y, width, height = view
-                    if (width > 700 and height > 350) if fullscreen else (300 < width < 650 and height > 120):
+                    if ((fullscreen and width > 700 and height > 350) or
+                            (not fullscreen and 300 < width < 650 and height > 120)):
                         image = ImageGrab.grab(bbox=(x, y, x + width, y + height))
                         box = image.convert("L").point(lambda value: 255 if value > 160 else 0).getbbox()
                         if box is not None:
@@ -50,6 +51,8 @@ def verify(exe, sample, output, fullscreen, legacy):
                                 print(f"Title {output} {box} in {(width, height)}. "
                                       f"{bright} bright pixels, peak {crop.getextrema()[1]}, "
                                       f"density {density:.4f}", flush=True)
+                                if not legacy and fullscreen and density < 0.185:
+                                    raise RuntimeError("Text coverage has not improved over the previous 14%")
                                 if not legacy and not fullscreen and crop.height < 11:
                                     raise RuntimeError("Small-window title is still undersized")
                                 return

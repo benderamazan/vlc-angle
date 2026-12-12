@@ -10,7 +10,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        test: [direct3d11, dvd-direct3d11, exposure, navigation, view-zoom]
+        test: [direct3d11, window, dvd-direct3d11, dvd-simple, exposure, navigation, view-zoom, overlay, direct3d9, wingdi, portrait, title]
     runs-on: windows-latest
     timeout-minutes: 6
     steps:
@@ -22,7 +22,7 @@ jobs:
         with:
           name: windows
           path: package
-          run-id: 48955844156
+          run-id: 48956447572
           github-token: ${{ github.token }}
       - run: python -m pip install Pillow
       - name: Run pixel and control checks on the packaged Windows player

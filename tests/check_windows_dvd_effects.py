@@ -1,6 +1,7 @@
 """Measure an ordinary DVD title reached through an interactive, selectable menu."""
 import argparse
 import lzma
+import math
 from pathlib import Path
 import subprocess
 import tempfile
@@ -46,12 +47,25 @@ def menu(player, timeout, lower_selected=False):
         print("DVD menu (size, background, upper and lower button ink):", samples[-3:], flush=True)
 
 
-def test_title(player, fullscreen, orientation_only, ultra_only):
+def test_title(player, fullscreen, orientation_only, ultra_only, output):
     expect(player, "16:9 DVD title", NORMAL, fullscreen, timeout=12)
     time.sleep(0.55)
     before = noise(player, fullscreen, "Unfiltered DVD")
     if before < 1.0:
         raise RuntimeError(f"DVD patch is missing its authored noise: {before}")
+    if output == "direct3d11" and not orientation_only and not ultra_only:
+        base = expect(player, "DVD reference", NORMAL, fullscreen)[3]
+        for step in (1, -1):
+            gesture(player, "2", step)
+            level = expect(player, "DVD exposure", NORMAL, fullscreen)[3]
+            ev = 2.2 * math.log2(level/base)
+            if abs(ev - step*0.25) > 0.06:
+                raise RuntimeError(f"DVD exposure not a quarter-stop from baseline: {ev:+.3f}")
+            gesture(player, "2", double=True)
+            reset = expect(player, "DVD exposure after reset", NORMAL, fullscreen)[3]
+            if abs(reset-base) > 0.75:
+                raise RuntimeError(f"DVD exposure did not reset: {base} -> {reset}")
+            print(f"PASS: DVD exposure measured {ev:+.3f} EV, spot {base} -> {level} -> {reset}", flush=True)
     if not orientation_only:
         for index, enabled in enumerate((True, False, True)):
             if index == 0:
@@ -100,7 +114,7 @@ def run(exe, disc, args):
                 hwnd = menu(player, timeout=4, lower_selected=True)
                 time.sleep(0.18)
                 send_key(hwnd, 0x0D)
-            test_title(player, args.fullscreen, args.orientation_only, args.ultra_only)
+            test_title(player, args.fullscreen, args.orientation_only, args.ultra_only, args.output)
             if not args.simple:
                 menu(player, timeout=30)
                 print("PASS: authored 4:3 DVD menu appeared upright again after title EOF", flush=True)

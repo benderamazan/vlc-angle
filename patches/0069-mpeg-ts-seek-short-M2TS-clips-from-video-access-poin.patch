@@ -1,0 +1,379 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Codex <codex@openai.com>
+Date: Sat, 12 Dec 2026 11:04:17 +0100
+Subject: [PATCH 69/70] mpeg/ts: seek short M2TS clips from video access points
+
+Index local, fast-seekable 192-byte AVC and HEVC recordings with a single video timeline. Use the video PTS for position and precise preroll, drain the last unbounded PES and support adjacent frame requests. Limit the scan to 16 MiB and 1024 access points, keeping the previous path for other streams.
+---
+ modules/demux/mpeg/ts.c                 | 217 +++++++++++++++++++++++-
+ modules/demux/mpeg/ts.h                 |   1 +
+ modules/demux/mpeg/ts_psi.c             |   3 +
+ modules/demux/mpeg/ts_streams.c         |   2 +
+ modules/demux/mpeg/ts_streams_private.h |   1 +
+ 5 files changed, 222 insertions(+), 2 deletions(-)
+
+diff --git a/modules/demux/mpeg/ts.c b/modules/demux/mpeg/ts.c
+index 73b95d0..ab7a8cf 100644
+--- a/modules/demux/mpeg/ts.c
++++ b/modules/demux/mpeg/ts.c
+@@ -63,6 +63,7 @@
+ 
+ #include <assert.h>
+ #include <limits.h>
++#include <math.h>
+ 
+ /*****************************************************************************
+  * Module descriptor
+@@ -200,6 +201,7 @@ static void ProgramSetPCR( demux_t *p_demux, ts_pmt_t *p_prg, vlc_tick_t i_pcr )
+ static block_t* ReadTSPacket( demux_t *p_demux );
+ static int SeekToTime( demux_t *p_demux, const ts_pmt_t *, vlc_tick_t time );
+ static void ReadyQueuesPostSeek( demux_t *p_demux );
++static bool DrainM2TS( demux_t * );
+ static void PCRHandle( demux_t *p_demux, ts_pid_t *, ts_90khz_t );
+ static void PCRFixHandle( demux_t *, ts_pmt_t *, block_t * );
+ 
+@@ -643,6 +645,8 @@ static int Demux( demux_t *p_demux )
+         block_t     *p_pkt;
+         if( !(p_pkt = ReadTSPacket( p_demux )) )
+         {
++            if( p_sys->i_packet_size == TS_PACKET_SIZE_192 && DrainM2TS( p_demux ) )
++                return VLC_DEMUXER_SUCCESS;
+             return VLC_DEMUXER_EOF;
+         }
+ 
+@@ -893,6 +897,172 @@ void UpdatePESFilters( demux_t *p_demux, bool b_all )
+     }
+ }
+ 
++/* A PCR/byte search lands inside a GOP and can leave a whole short clip
++ * without a decodable picture. Index the actual video PES starts instead.
++ * Bound both memory and startup I/O. Leave movies, live inputs and unknown
++ * timelines on the standard transport stream seek path. */
++struct m2ts_index
++{
++    vlc_tick_t first, first_dts, last, length;
++    int64_t size;
++    uint16_t pid;
++    unsigned count;
++    struct { vlc_tick_t pts; int64_t offset; } points[1024];
++};
++
++static void PESDataChainHandle( vlc_object_t *, void *, block_t *, ts_90khz_t );
++
++/* Video PES with no declared size normally complete at the next PES start.
++ * Release the last one at confirmed EOF, even when it is a reordered B frame. */
++static bool DrainM2TS( demux_t *demux )
++{
++    demux_sys_t *sys = demux->p_sys;
++    const ts_pat_t *pat = GetPID(sys, 0)->u.p_pat;
++    if( pat->programs.i_size != 1 )
++        return false;
++    ts_pmt_t *pmt = pat->programs.p_elems[0]->u.p_pmt;
++    const struct m2ts_index *idx = pmt->m2ts;
++    if( !idx || vlc_stream_Tell( sys->stream ) != (uint64_t)idx->size )
++        return false;
++    ts_pid_t *pid = GetPID(sys, idx->pid);
++    if( pid->type != TYPE_STREAM || pid->u.p_stream->gather.i_data_size )
++        return false;
++    ts_pes_parse_callback cb = { .p_obj = VLC_OBJECT(demux), .priv = pid,
++                                 .pf_parse = PESDataChainHandle };
++    return ts_pes_Drain( &cb, pid->u.p_stream );
++}
++
++static bool ReadM2TSIndex( demux_t *demux, struct m2ts_index *idx )
++{
++    uint8_t data[64 * TS_PACKET_SIZE_192];
++    vlc_tick_t previous = VLC_TICK_INVALID, interval = CLOCK_FREQ;
++    for( int64_t pos = 0; pos < idx->size; )
++    {
++        const size_t len = __MIN( (int64_t)sizeof(data), idx->size - pos );
++        if( vlc_stream_Read( demux->s, data, len ) != (ssize_t)len )
++            return false;
++        for( size_t n = 0; n < len; n += TS_PACKET_SIZE_192 )
++        {
++            const uint8_t *ts = data + n + 4;
++            if( ts[0] != 0x47 )
++                return false;
++            if( (GetWBE( ts + 1 ) & 0x1fff) != idx->pid || !(ts[1] & 0x40) )
++                continue;
++            if( (ts[1] & 0x80) || (ts[3] & 0xd0) != 0x10 )
++                return false;
++            const bool adaptation = (ts[3] & 0x20) && ts[4];
++            const bool access = adaptation && (ts[5] & 0x40);
++            unsigned skip = (ts[3] & 0x20) ? 5 + ts[4] : 4;
++            if( skip + 14 > TS_PACKET_SIZE_188 || (adaptation && (ts[5] & 0x80)) ||
++                memcmp( ts + skip, "\x00\x00\x01", 3 ) ||
++                (ts[skip+3] & 0xf0) != 0xe0 || (ts[skip+6] & 0xf0) != 0x80 )
++                return false;
++
++            ts_90khz_t dts90 = TS_90KHZ_INVALID, pts90 = TS_90KHZ_INVALID;
++            uint8_t id;
++            if( ParsePESHeader( VLC_OBJECT(demux), ts + skip, TS_PACKET_SIZE_188 - skip,
++                                &skip, &dts90, &pts90, &id, NULL ) != VLC_SUCCESS ||
++                pts90 == TS_90KHZ_INVALID )
++                return false;
++            const vlc_tick_t pts = TimeStampWrapAround( idx->first, FROM_SCALE(pts90) );
++            const vlc_tick_t dts = dts90 == TS_90KHZ_INVALID ? pts :
++                                    TimeStampWrapAround( previous, FROM_SCALE(dts90) );
++            if( pts < dts || pts - dts > 3 * CLOCK_FREQ )
++                return false;
++            if( !idx->count )
++            {
++                if( !access )
++                    return false;
++                idx->first = pts;
++                idx->first_dts = dts;
++            }
++            else
++            {
++                if( pts < idx->first || dts <= previous || dts - previous > CLOCK_FREQ )
++                    return false;
++                interval = __MIN( interval, dts - previous );
++            }
++            previous = dts;
++            idx->last = __MAX( idx->last, pts );
++            if( access )
++            {
++                if( idx->count == ARRAY_SIZE(idx->points) ||
++                    (idx->count && pts <= idx->points[idx->count - 1].pts) )
++                    return false;
++                idx->points[idx->count].pts = pts;
++                idx->points[idx->count++].offset = pos + n;
++            }
++        }
++        pos += len;
++    }
++    idx->length = idx->last - idx->first + interval;
++    return idx->count && idx->last > idx->first;
++}
++
++void ProbeM2TS( demux_t *demux, ts_pmt_t *pmt )
++{
++    demux_sys_t *sys = demux->p_sys;
++    if( sys->i_packet_size != TS_PACKET_SIZE_192 || sys->i_packet_header_size != 4 ||
++        sys->b_access_control || sys->b_ignore_time_for_positions || !sys->b_canseek ||
++        demux->b_preparsing || sys->stream != demux->s ||
++        GetPID(sys, 0)->u.p_pat->programs.i_size != 1 || strcmp( demux->psz_access, "file" ) )
++        return;
++
++    const int64_t size = stream_Size( sys->stream );
++    if( size <= 0 || size > 16 * 1024 * 1024 || size % TS_PACKET_SIZE_192 )
++        return;
++
++    ts_pid_t *video = NULL;
++    for( int i = 0; i < pmt->e_streams.i_size; ++i )
++    {
++        ts_pid_t *pid = pmt->e_streams.p_elems[i];
++        if( pid->type != TYPE_STREAM )
++            continue;
++        const ts_es_t *es = ts_stream_Find_es( pid->u.p_stream, pmt );
++        if( !es || es->fmt.i_cat != VIDEO_ES )
++            continue;
++        if( video || (es->fmt.i_codec != VLC_CODEC_H264 && es->fmt.i_codec != VLC_CODEC_HEVC) )
++            return;
++        video = pid;
++    }
++    if( !video )
++        return;
++
++    struct m2ts_index *idx = calloc( 1, sizeof(*idx) );
++    if( !idx )
++        return;
++    idx->size = size;
++    idx->pid = video->i_pid;
++    const uint64_t saved = vlc_stream_Tell( sys->stream );
++    const bool valid = !vlc_stream_Seek( sys->stream, 0 ) && ReadM2TSIndex( demux, idx );
++    if( vlc_stream_Seek( sys->stream, saved ) || !valid )
++    {
++        free( idx );
++        return;
++    }
++    msg_Dbg( demux, "M2TS index: %u video access points, length %"PRId64,
++             idx->count, idx->length );
++    pmt->m2ts = idx;
++    /* Skip the transport clock lead-in before the first decoded sample. */
++    es_out_Control( demux->out, ES_OUT_SET_NEXT_DISPLAY_TIME,
++                    __MIN( idx->first_dts, idx->first ) );
++}
++
++static int SeekM2TS( demux_t *demux, const ts_pmt_t *pmt, vlc_tick_t time )
++{
++    const struct m2ts_index *idx = pmt->m2ts;
++    const vlc_tick_t target = idx->first + VLC_CLIP( time, 0, idx->last - idx->first );
++    unsigned n = idx->count - 1;
++    while( n && idx->points[n].pts > target )
++        --n;
++    if( vlc_stream_Seek( demux->s, idx->points[n].offset ) )
++        return VLC_EGENERIC;
++    ReadyQueuesPostSeek( demux );
++    es_out_Control( demux->out, ES_OUT_SET_NEXT_DISPLAY_TIME,
++                    target + __MAX( pmt->pcr.i_pcroffset, 0 ) );
++    return VLC_SUCCESS;
++}
++
+ static int Control( demux_t *p_demux, int i_query, va_list args )
+ {
+     demux_sys_t *p_sys = p_demux->p_sys;
+@@ -910,6 +1080,12 @@ static int Control( demux_t *p_demux, int i_query, va_list args )
+             p_pmt = p_pat->programs.p_elems[i]->u.p_pmt;
+     }
+ 
++    const struct m2ts_index *idx = p_pmt ? p_pmt->m2ts : NULL;
++    if( idx && stream_Size( p_sys->stream ) != idx->size )
++        idx = NULL;
++
++    const vlc_tick_t origin = idx ? idx->first + __MAX( p_pmt->pcr.i_pcroffset, 0 ) :
++                              (p_pmt ? p_pmt->pcr.i_first : VLC_TICK_INVALID);
+     switch( i_query )
+     {
+     case DEMUX_CAN_SEEK:
+@@ -938,7 +1114,11 @@ static int Control( demux_t *p_demux, int i_query, va_list args )
+         {
+             double i_length = p_pmt->i_last_dts - p_pmt->pcr.i_first;
+             i_length += p_pmt->pcr.i_pcroffset;
+-            double i_pos = p_pmt->pcr.i_current - p_pmt->pcr.i_first;
++            if( idx )
++                i_length = idx->length;
++            double i_pos = p_pmt->pcr.i_current - origin;
++            if( idx )
++                i_pos = VLC_CLIP( i_pos, 0, i_length );
+             if( i_length > 0 )
+             {
+                 *pf = i_pos / i_length;
+@@ -960,6 +1140,8 @@ static int Control( demux_t *p_demux, int i_query, va_list args )
+ 
+         if(!p_sys->b_canseek)
+             break;
++        if( idx && f >= 0. && f <= 1. )
++            return SeekM2TS( p_demux, p_pmt, llround( f * idx->length ) );
+ 
+         if( p_sys->b_access_control &&
+            !p_sys->b_ignore_time_for_positions && b_bool && p_pmt )
+@@ -1004,6 +1186,8 @@ static int Control( demux_t *p_demux, int i_query, va_list args )
+ 
+     case DEMUX_SET_TIME:
+         i64 = va_arg( args, int64_t );
++        if( idx )
++            return SeekM2TS( p_demux, p_pmt, i64 );
+ 
+         if( p_sys->b_canseek && p_pmt && p_pmt->pcr.i_first != VLC_TICK_INVALID &&
+            !SeekToTime( p_demux, p_pmt, p_pmt->pcr.i_first + i64 ) )
+@@ -1030,13 +1214,37 @@ static int Control( demux_t *p_demux, int i_query, va_list args )
+ 
+         if( p_pmt && p_pmt->pcr.i_current != VLC_TICK_INVALID && p_pmt->pcr.i_first != VLC_TICK_INVALID )
+         {
+-            *pi64 = p_pmt->pcr.i_current - p_pmt->pcr.i_first;
++            *pi64 = p_pmt->pcr.i_current - origin;
++            if( idx )
++                *pi64 = VLC_CLIP( *pi64, 0, idx->length );
+             return VLC_SUCCESS;
+         }
+         break;
+ 
++    case DEMUX_GET_FRAME_TIME:
++        if( !idx )
++            return VLC_EGENERIC;
++        i64 = va_arg( args, vlc_tick_t );
++        if( i64 < origin )
++            return VLC_EGENERIC;
++        *va_arg( args, vlc_tick_t * ) = i64 - origin;
++        return VLC_SUCCESS;
++
++    case DEMUX_GET_FRAME_SEEK_START:
++        if( !idx )
++            return VLC_EGENERIC;
++        i64 = va_arg( args, vlc_tick_t );
++        /* A step back at the start of a GOP needs the previous GOP. */
++        *va_arg( args, vlc_tick_t * ) = i64 > 0 ? i64 - 1 : 0;
++        return VLC_SUCCESS;
++
+     case DEMUX_GET_LENGTH:
+         pi64 = va_arg( args, int64_t * );
++        if( idx )
++        {
++            *pi64 = idx->length;
++            return VLC_SUCCESS;
++        }
+ 
+         if( p_sys->b_access_control )
+         {
+@@ -1890,6 +2098,11 @@ static void ReadyQueuesPostSeek( demux_t *p_demux )
+             for( ts_es_t *p_es = p_pes->p_es; p_es; p_es = p_es->p_next )
+                 p_es->i_next_block_flags |= BLOCK_FLAG_DISCONTINUITY;
+ 
++            if( p_pmt->m2ts )
++            {
++                pid->i_cc = 0xff;
++                pid->i_dup = 0;
++            }
+             pid->u.p_stream->i_last_dts = VLC_TICK_INVALID;
+ 
+             if( pid->u.p_stream->prepcr.p_head )
+diff --git a/modules/demux/mpeg/ts.h b/modules/demux/mpeg/ts.h
+index 05c6c32..11e5e71 100644
+--- a/modules/demux/mpeg/ts.h
++++ b/modules/demux/mpeg/ts.h
+@@ -138,6 +138,7 @@ bool ProgramIsSelected( demux_sys_t *, uint16_t i_pgrm );
+ 
+ void UpdatePESFilters( demux_t *p_demux, bool b_all );
+ 
++void ProbeM2TS( demux_t *, ts_pmt_t * );
+ int ProbeStart( demux_t *p_demux, int i_program );
+ int ProbeEnd( demux_t *p_demux, int i_program );
+ 
+diff --git a/modules/demux/mpeg/ts_psi.c b/modules/demux/mpeg/ts_psi.c
+index 3e99ba8..fe1f735 100644
+--- a/modules/demux/mpeg/ts_psi.c
++++ b/modules/demux/mpeg/ts_psi.c
+@@ -1818,6 +1818,8 @@ static void PMTCallBack( void *data, dvbpsi_pmt_t *p_dvbpsipmt )
+     msg_Dbg( p_demux, "new PMT program number=%d version=%d pid_pcr=%d",
+              p_dvbpsipmt->i_program_number, p_dvbpsipmt->i_version, p_dvbpsipmt->i_pcr_pid );
+     p_pmt->i_pid_pcr = p_dvbpsipmt->i_pcr_pid;
++    free( p_pmt->m2ts );
++    p_pmt->m2ts = NULL;
+     p_pmt->i_version = p_dvbpsipmt->i_version;
+ 
+     if( ProgramIsSelected( p_sys, p_pmt->i_number ) )
+@@ -2122,6 +2124,7 @@ static void PMTCallBack( void *data, dvbpsi_pmt_t *p_dvbpsipmt )
+         p_pmt->i_last_dts = VLC_TICK_INVALID;
+         ProbeStart( p_demux, p_pmt->i_number );
+         ProbeEnd( p_demux, p_pmt->i_number );
++        ProbeM2TS( p_demux, p_pmt );
+         if( p_pmt->i_last_dts != VLC_TICK_INVALID &&
+             p_pmt->i_last_dts < p_pmt->pcr.i_first_dts )
+             p_pmt->i_last_dts = TimeStampWrapAround( p_pmt->pcr.i_first_dts, p_pmt->i_last_dts );
+diff --git a/modules/demux/mpeg/ts_streams.c b/modules/demux/mpeg/ts_streams.c
+index d850e3c..d5fb52b 100644
+--- a/modules/demux/mpeg/ts_streams.c
++++ b/modules/demux/mpeg/ts_streams.c
+@@ -124,6 +124,7 @@ ts_pmt_t *ts_pmt_New( demux_t *p_demux )
+ 
+     pmt->i_last_dts = VLC_TICK_INVALID;
+     pmt->i_last_dts_byte = 0;
++    pmt->m2ts = NULL;
+ 
+     pmt->p_atsc_si_basepid      = NULL;
+     pmt->p_si_sdt_pid = NULL;
+@@ -165,6 +166,7 @@ void ts_pmt_Del( demux_t *p_demux, ts_pmt_t *pmt )
+     if( pmt->i_number > -1 )
+         es_out_Control( p_demux->out, ES_OUT_DEL_GROUP, pmt->i_number );
+ 
++    free( pmt->m2ts );
+     free( pmt );
+ }
+ 
+diff --git a/modules/demux/mpeg/ts_streams_private.h b/modules/demux/mpeg/ts_streams_private.h
+index c6a5ab0..9ab94a0 100644
+--- a/modules/demux/mpeg/ts_streams_private.h
++++ b/modules/demux/mpeg/ts_streams_private.h
+@@ -75,6 +75,7 @@ struct ts_pmt_t
+ 
+     vlc_tick_t i_last_dts;
+     uint64_t i_last_dts_byte;
++    struct m2ts_index *m2ts;
+ 
+     /* ARIB specific */
+     struct
+-- 
+2.56.1
+

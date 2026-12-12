@@ -39,7 +39,9 @@ Ponovnim pritiskom gasiš efekat. Na Direct3D 11 i Direct3D 9 filter ublažava
 šum i nazubljene ivice. WinGDI koristi jednostavnije skaliranje i ublažava šum
 na 32-bitnom prikazu do 2.073.600 piksela. Za ekspoziciju koristi Direct3D 11
 sa hardverskim prikazom titlova. Za reset ekspozicije radi i **Alt+0**.
-Komande su dostupne i iz menija *Video*. Nasumičan redosled biraš na donjoj traci.
+Komande su dostupne i iz menija *Video*. Na donjoj traci, desno od dugmeta za ponavljanje,
+klikni na fotoaparat da sačuvaš trenutni kadar. Format i odredište biraš u
+*Tools › Preferences › Video › Video snapshots*.
 
 Podešavanja ostaju kad se klip ponavlja. Sledeći klip kreće bez efekata.
 Na DVD-u se primenjuju tokom naslova, dok se meni prikazuje u izvornom položaju.

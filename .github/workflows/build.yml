@@ -65,6 +65,7 @@ jobs:
           export VLC_PATH="$PATH"
           FLAGS=""
           if [ -z "$VLC_PREBUILT_CONTRIBS_URL" ]; then FLAGS="-c"; fi
+          sed -i '' 's/^MINIMAL_OSX_VERSION="10.7"/MINIMAL_OSX_VERSION="11.0"/' extras/package/macosx/build.sh
           mkdir -p build && cd build
           ../extras/package/macosx/build.sh $FLAGS -a aarch64
 
@@ -72,9 +73,9 @@ jobs:
         working-directory: vlc/build
         run: |
           test -d VLC.app
-          lipo -verify_arch arm64 VLC.app/Contents/MacOS/VLC
-          lipo -verify_arch arm64 VLC.app/Contents/MacOS/lib/libvlccore.dylib
-          lipo -verify_arch arm64 VLC.app/Contents/MacOS/plugins/libdvdnav_plugin.dylib
+          lipo VLC.app/Contents/MacOS/VLC -verify_arch arm64
+          lipo VLC.app/Contents/MacOS/lib/libvlccore.dylib -verify_arch arm64
+          lipo VLC.app/Contents/MacOS/plugins/libdvdnav_plugin.dylib -verify_arch arm64
           xcrun vtool -show-build VLC.app/Contents/MacOS/VLC
           mv VLC.app "VLC Angle.app"
           codesign --verify --deep --strict "VLC Angle.app"

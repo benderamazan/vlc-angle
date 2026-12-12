@@ -46,7 +46,7 @@ mkdir build && cd build
 app="VLC Angle.app"
 mv VLC.app "$app"
 for binary in VLC lib/libvlccore.dylib plugins/libdvdnav_plugin.dylib plugins/libmacosx_plugin.dylib plugins/libcaopengllayer_plugin.dylib; do
-    lipo -verify_arch arm64 "$app/Contents/MacOS/$binary"
+    lipo "$app/Contents/MacOS/$binary" -verify_arch arm64
 done
 codesign --verify --deep --strict "$app"
 out="$(mktemp -d "$root/Apple-Silicon.XXXXXXXX")"

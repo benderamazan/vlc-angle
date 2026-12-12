@@ -4,9 +4,9 @@ Ovo je probna verzija za macOS na procesorima porodice M. Ciljna arhitektura je 
 
 ## Preuzimanje
 
-Na stranici [Apple Silicon player](https://github.com/benderamazan/vlc-angle/actions/workflows/mac-preview.yml) izaberi poslednju uspešnu kompilaciju. U odeljku **Artifacts** potraži **mac**. Unutrašnji ZIP sadrži **VLC Angle.app**. Paket se potpisuje lokalnim ad hoc potpisom. Nema Apple notarizaciju.
+Na stranici [Apple Silicon player](https://github.com/benderamazan/vlc-angle/actions/workflows/mac-preview.yml) otvori poslednji posao sa uspešnim korakom **Build and sign the arm64 app**. U odeljku **Artifacts** preuzmi **mac-cross**. Unutrašnji ZIP sadrži **VLC Angle.app**. Paket se potpisuje lokalnim ad hoc potpisom. Nema Apple notarizaciju.
 
-Ako postoji samo **mac-cross**, to je takođe arm64 aplikacija, ali napravljena na Intel Macu. Takva kompilacija ne može da potvrdi reprodukciju na Apple Siliconu.
+Oznaka **mac-cross** znači da je arm64 aplikacija napravljena na Intel Macu. Odvojeni posao **Test the packaged app on Apple Silicon** proverava isti paket na Apple Siliconu. Status tog posla pokazuje da li su automatski testovi reprodukcije prošli.
 
 ## Komande u prozoru i preko celog ekrana
 

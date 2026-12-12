@@ -1,0 +1,26 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Codex <codex@openai.com>
+Date: Sat, 12 Dec 2026 07:20:04 +0100
+Subject: [PATCH] Expose the folder sort signal to the Qt cross-build moc
+
+---
+ modules/gui/qt/main_interface.hpp | 2 --
+ 1 file changed, 2 deletions(-)
+
+diff --git a/modules/gui/qt/main_interface.hpp b/modules/gui/qt/main_interface.hpp
+index 98333f7..e76abd0 100644
+--- a/modules/gui/qt/main_interface.hpp
++++ b/modules/gui/qt/main_interface.hpp
+@@ -295,9 +295,7 @@ protected slots:
+     void onVOutChanged( bool );
+ 
+ signals:
+-#ifdef Q_OS_WIN
+     void folderSortByDateChanged( bool enabled );
+-#endif
+     void askGetVideo( struct vout_window_t *, unsigned, unsigned, bool,
+                       bool * );
+     void askReleaseVideo( bool );
+-- 
+2.56.1
+

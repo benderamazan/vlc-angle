@@ -94,8 +94,8 @@ def verify(player, first, second, mode):
 
     print(f"{mode}: last title at {last_title:.3f}s, first clear at {first_clear:.3f}s, "
           f"{clear_samples} title-free samples on replay", flush=True)
-    if not (2.45 <= last_title <= 3.30 and 2.50 <= first_clear <= 3.50):
-        raise RuntimeError(f"{mode}: expected title for approximately 3s")
+    if not (1.45 <= last_title <= 2.30 and 1.50 <= first_clear <= 2.50):
+        raise RuntimeError(f"{mode}: expected title for approximately 2s")
 
     send_key(player.qt(), RIGHT)
     wait_for(f"Right did not open {second.name}",
@@ -106,7 +106,7 @@ def verify(player, first, second, mode):
         return sample if sample and sample[0] == "start" and sample[1] > 1.5 * first_width else None
 
     _, second_width = wait_for(f"Missing new title for {second.name}", switched, timeout=5)
-    print(f"PASS: {mode} showed a single 3s opening title, suppressed it on replay "
+    print(f"PASS: {mode} showed a single 2s opening title, suppressed it on replay "
           f"and displayed {second.name} ({second_width}px wide) after Right", flush=True)
 
 

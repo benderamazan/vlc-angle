@@ -1,0 +1,175 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Codex <codex@openai.com>
+Date: Sat, 12 Dec 2026 11:54:13 +0100
+Subject: [PATCH] win32: use Q for Ultra, a quick pair for Ultra+ and another Q
+ for off
+
+Use the same 400 ms interval as the R and Y gestures, with immediate single-tap feedback and no timer thread. Keep the tap out of clip persistence, consume a pair once, and keep explicit menu selection independent of keyboard timing.
+---
+ include/vlc_actions.h               |  1 +
+ modules/control/hotkeys.c           |  1 +
+ modules/gui/qt/menus.cpp            | 18 +++++++++++++-----
+ modules/video_output/win32/events.c | 28 +++++++++++++++++++++++-----
+ src/libvlc-module.c                 |  6 +++---
+ 5 files changed, 41 insertions(+), 13 deletions(-)
+
+diff --git a/include/vlc_actions.h b/include/vlc_actions.h
+index 2d1c3dc..2f2bd23 100644
+--- a/include/vlc_actions.h
++++ b/include/vlc_actions.h
+@@ -274,6 +274,7 @@ typedef enum vlc_action_id {
+     ACTIONID_VIEW_FLIP_RESET,
+     ACTIONID_VIEW_ULTRA,
+     ACTIONID_VIEW_ULTRA_PLUS,
++    ACTIONID_VIEW_ULTRA_STANDARD, /* explicit menu selection, not a key tap */
+ 
+ } vlc_action_id_t;
+ 
+diff --git a/modules/control/hotkeys.c b/modules/control/hotkeys.c
+index 54567fb..3f17d8a 100644
+--- a/modules/control/hotkeys.c
++++ b/modules/control/hotkeys.c
+@@ -1224,6 +1224,7 @@ static int PutAction( intf_thread_t *p_intf, input_thread_t *p_input,
+         case ACTIONID_VIEW_FLIP_RESET:
+         case ACTIONID_VIEW_ULTRA:
+         case ACTIONID_VIEW_ULTRA_PLUS:
++        case ACTIONID_VIEW_ULTRA_STANDARD:
+             if( !p_vout || !var_Type( p_vout, "video-view-command" ) )
+                 break;
+             var_SetInteger( p_vout, "video-view-command", i_action );
+diff --git a/modules/gui/qt/menus.cpp b/modules/gui/qt/menus.cpp
+index 7e0b3b9..ed87646 100644
+--- a/modules/gui/qt/menus.cpp
++++ b/modules/gui/qt/menus.cpp
+@@ -713,8 +713,7 @@ static void addVideoViewEntries( intf_thread_t *p_intf, QMenu *menu )
+     addViewAction( p_intf, exposure, qtr( "Reset exposure" ), qtr( "Double-tap 2" ),
+                    ACTIONID_EXPOSURE_RESET );
+ 
+-    auto addEnhancement = [p_intf, menu]( const char *name, const QString &label,
+-                                         vlc_action_id_t id ) {
++    auto viewKey = [p_intf]( const char *name ) {
+         uint_fast32_t *keys = nullptr;
+         QString shortcut;
+         if( vlc_actions_get_keycodes( p_intf, name, false, &keys ) )
+@@ -724,12 +723,20 @@ static void addVideoViewEntries( intf_thread_t *p_intf, QMenu *menu )
+                 shortcut[shortcut.size() - 1] = shortcut.at( shortcut.size() - 1 ).toUpper();
+         }
+         free( keys );
++        return shortcut;
++    };
++    auto addEnhancement = [p_intf, menu]( const char *name, const QString &label,
++                                         const QString &shortcut, vlc_action_id_t id ) {
+         QAction *action = addViewAction( p_intf, menu, label, shortcut, id );
+         action->setCheckable( true );
+         action->setData( QStringLiteral( "video-" ) + QLatin1String( name ) );
+     };
+-    addEnhancement( "view-ultra", qtr( "Ultra video enhancement" ), ACTIONID_VIEW_ULTRA );
+-    addEnhancement( "view-ultra-plus", qtr( "Ultra+ video enhancement" ), ACTIONID_VIEW_ULTRA_PLUS );
++    const QString standard = viewKey( "view-ultra" );
++    QString plus = viewKey( "view-ultra-plus" );
++    if( plus.isEmpty() && !standard.isEmpty() )
++        plus = qtr( "Double-tap %1" ).arg( standard );
++    addEnhancement( "view-ultra", qtr( "Ultra video enhancement" ), standard, ACTIONID_VIEW_ULTRA_STANDARD );
++    addEnhancement( "view-ultra-plus", qtr( "Ultra+ video enhancement" ), plus, ACTIONID_VIEW_ULTRA_PLUS );
+ }
+ #endif
+ 
+@@ -784,7 +791,8 @@ QMenu *VLCMenuBar::VideoMenu( intf_thread_t *p_intf, QMenu *current )
+                               !var_GetBool( vout, "dvd-menu-domain" ) );
+     if( QAction *ultra = FindActionWithVar( current, "video-view-ultra" ) )
+     {
+-        ultra->setEnabled( supported && var_Type( vout, "video-view-ultra" ) );
++        ultra->setEnabled( supported && var_Type( vout, "video-view-ultra" ) &&
++                           !var_GetBool( vout, "dvd-menu-domain" ) );
+         ultra->setChecked( supported && var_GetBool( vout, "video-view-ultra" ) );
+     }
+     if( QAction *plus = FindActionWithVar( current, "video-view-ultra-plus" ) )
+diff --git a/modules/video_output/win32/events.c b/modules/video_output/win32/events.c
+index 12e0766..f1aa581 100644
+--- a/modules/video_output/win32/events.c
++++ b/modules/video_output/win32/events.c
+@@ -66,6 +66,7 @@ struct inspection
+     bool changed;
+     input_item_t *item;
+     video_inspection_t view;
++    vlc_tick_t ultra_tap; /* per-output gesture, never saved with a clip */
+     float default_exposure;
+     enum inspection_drag drag;
+     bool captured; /* only accessed by the window thread */
+@@ -404,6 +405,7 @@ static void EnhancementUnavailable(event_thread_t *event, uint8_t failed)
+     vlc_mutex_lock(&event->lock);
+     if (event->inspection.view.enhancement == failed)
+     {
++        event->inspection.ultra_tap = VLC_TICK_INVALID;
+         const bool fallback = failed == INSPECTION_ULTRA_PLUS;
+         event->inspection.view.enhancement = fallback ? INSPECTION_ULTRA : INSPECTION_UNFILTERED;
+         ApplyEnhancement(vout, &event->inspection.view);
+@@ -446,6 +448,7 @@ static int InspectionInputChanged(vlc_object_t *vout, const char *name,
+     inspection->item = item;
+     if (item != previous)
+     {
++        inspection->ultra_tap = VLC_TICK_INVALID;
+         inspection->drag = INSPECTION_IDLE;
+         /* A recycled output can still show the last frame until the next input. */
+         if (item != NULL)
+@@ -525,9 +528,11 @@ static int ViewCommand(vlc_object_t *vout, const char *name, vlc_value_t old,
+     struct inspection *inspection = &event->inspection;
+     video_inspection_t *view = &inspection->view;
+     vlc_mutex_lock(&event->lock);
+-    if (inspection->item == NULL || (value.i_int != ACTIONID_VIEW_ULTRA &&
+-        (event->use_desktop || var_GetBool(vout, "dvd-menu-domain") ||
+-         event->vd->source.projection_mode != PROJECTION_MODE_RECTANGULAR)))
++    const vlc_tick_t last_tap = inspection->ultra_tap;
++    inspection->ultra_tap = VLC_TICK_INVALID;
++    if (inspection->item == NULL || var_GetBool(vout, "dvd-menu-domain") ||
++        ((value.i_int != ACTIONID_VIEW_ULTRA && value.i_int != ACTIONID_VIEW_ULTRA_STANDARD) &&
++         (event->use_desktop || event->vd->source.projection_mode != PROJECTION_MODE_RECTANGULAR)))
+     {
+         vlc_mutex_unlock(&event->lock);
+         return VLC_EGENERIC;
+@@ -556,10 +561,23 @@ static int ViewCommand(vlc_object_t *vout, const char *name, vlc_value_t old,
+             }
+             break;
+         case ACTIONID_VIEW_ULTRA:
++        case ACTIONID_VIEW_ULTRA_STANDARD:
+         case ACTIONID_VIEW_ULTRA_PLUS:
+         {
+-            const bool plus = value.i_int == ACTIONID_VIEW_ULTRA_PLUS;
+-            if (plus && var_Type(vout, "video-view-ultra-plus") != VLC_VAR_BOOL)
++            const bool supported = var_Type(vout, "video-view-ultra-plus") == VLC_VAR_BOOL;
++            bool plus = value.i_int == ACTIONID_VIEW_ULTRA_PLUS;
++            if (value.i_int == ACTIONID_VIEW_ULTRA && supported)
++            {
++                /* React to the first tap immediately. A pair is consumed once.
++                 * A third tap must turn Ultra+ off, even inside the interval. */
++                const vlc_tick_t now = mdate();
++                if (view->enhancement == INSPECTION_ULTRA_PLUS ||
++                    (last_tap != VLC_TICK_INVALID && now - last_tap <= CLOCK_FREQ * 2 / 5))
++                    plus = true;
++                else
++                    inspection->ultra_tap = now;
++            }
++            if (plus && !supported)
+             {
+                 vout_OSDMessage((vout_thread_t *)vout, VOUT_SPU_CHANNEL_OSD, "%s",
+                                 _("Ultra+ unavailable on this video output"));
+diff --git a/src/libvlc-module.c b/src/libvlc-module.c
+index c187421..dc5b431 100644
+--- a/src/libvlc-module.c
++++ b/src/libvlc-module.c
+@@ -2706,9 +2706,9 @@ vlc_module_begin ()
+     add_key( "key-view-flip-v", NULL, N_("Flip video vertically"), NULL, false )
+     add_key( "key-view-flip-reset", NULL, N_("Reset video flips"), NULL, false )
+     add_key( "key-view-ultra", "q", N_("Toggle Ultra video enhancement"),
+-             N_("Reduce noise and smooth edges for the current video."), false )
+-    add_key( "key-view-ultra-plus", "Shift+q", N_("Toggle Ultra+ video enhancement"),
+-             N_("Use advanced video enhancement on Direct3D 11 for the current video."), false )
++             N_("Press once for Ultra, twice quickly for Ultra+ on Direct3D 11. Press again to turn off."), false )
++    add_key( "key-view-ultra-plus", NULL, N_("Toggle Ultra+ video enhancement"),
++             N_("Optional dedicated shortcut. By default, double-tap the Ultra key."), false )
+ #endif
+ 
+     set_section ( N_("Jump sizes" ), NULL )
+-- 
+2.56.1
+

@@ -10,7 +10,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        test: [snapshot, volume, angle, angle-window]
+        test: [snapshot, volume, focus-window, focus-full, focus-switch, focus-timing, focus-right, focus-controls, angle, angle-window, middle, middle-window, middle-dvd, middle-d3d9, ctrl-rotate, shift-exit, ultra-plus, ultra-plus-dvd, ultra-plus-window, ultra-plus-d3d9, m2ts, m2ts-silent, m2ts-hevc, direct3d11, navigation, window, dvd-direct3d11, dvd-simple, exposure, view-zoom, overlay, direct3d9, wingdi, portrait, title]
     runs-on: windows-latest
     timeout-minutes: 6
     steps:
@@ -22,7 +22,7 @@ jobs:
         with:
           name: windows
           path: package
-          run-id: 48977642479
+          run-id: 48978126145
           github-token: ${{ github.token }}
       - run: python -m pip install Pillow
       - name: Run pixel and control checks on the packaged Windows player

@@ -1,4 +1,4 @@
-name: Measure old and new Windows folder navigation
+name: Reproduce the viewport reset after replay
 on:
   push:
     branches: [codex/windows-controls-validation]
@@ -6,15 +6,7 @@ permissions:
   contents: read
   actions: read
 jobs:
-  files:
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          - build: previous
-            run: 48853614272
-          - build: current
-            run: 48868146080
+  replay:
     runs-on: windows-latest
     timeout-minutes: 5
     steps:
@@ -26,15 +18,12 @@ jobs:
         with:
           name: windows
           path: package
-          run-id: ${{ matrix.run }}
+          run-id: 48868146080
           github-token: ${{ github.token }}
-      - run: python -m pip install Pillow
-      - name: Time first video picture after file navigation
+      - name: Observe Windows playback after the clip ends
         shell: pwsh
         run: |
           $archive = Get-ChildItem -Path package -Filter '*.zip' | Select-Object -First 1
           Expand-Archive -LiteralPath $archive.FullName -DestinationPath player
           $exe = Get-ChildItem -Path player -Filter 'vlc.exe' -Recurse | Select-Object -First 1
-          $options = @('--check', 'folder')
-          if ('${{ matrix.build }}' -eq 'current') { $options += '--strict' }
-          python tests/check_windows_responsiveness.py $exe.FullName tests @options
+          python tests/check_windows_zoom_replay.py $exe.FullName tests/zoom-pattern.mp4 --manual

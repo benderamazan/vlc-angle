@@ -61,6 +61,9 @@ def verify(exe, sample, output, fullscreen):
                                     raise RuntimeError("Text coverage has not improved over the previous 14%")
                                 if not 14 <= crop.height <= 28:
                                     raise RuntimeError("Rendered title height out of range")
+                                for left1, top1, right1, bottom1 in boxes:
+                                    if abs((bottom1 - top1) - crop.height) > 4 or abs((right1 - left1) - crop.width) > 26:
+                                        raise RuntimeError(f"Opening geometry changed during launch: {boxes}")
                                 return (crop.width, crop.height)
                 time.sleep(0.015)
             raise RuntimeError(f"No compact opening title on the display, observed rectangles {boxes[:12]}")
@@ -79,7 +82,7 @@ def main():
     with tempfile.TemporaryDirectory(prefix="vlc-title-osd-") as scratch:
         sizes = []
         sample = Path(scratch) / "GoPro – Četvrti kadar.mp4"
-        for fixture in ["matte-640x360", "matte-1280x720", "matte", "matte-3840x2160", "matte-7680x4320"]:
+        for fixture in ["matte-640x360", "matte-1280x720", "matte", "matte-3840x2160", "matte-7680x4320", "matte", "matte"]:
             sample.write_bytes(gzip.decompress((args.fixtures / (fixture + ".mp4.gz")).read_bytes()))
             for fullscreen in (True, False):
                 print(f"{fixture}, fullscreen={fullscreen}", flush=True)

@@ -1,4 +1,4 @@
-name: Reproduce the original fullscreen Story overzoom
+name: Check startup, opening titles, portrait zoom and pan on Windows
 on:
   push:
     branches: [codex/windows-controls-validation]
@@ -10,7 +10,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        test: [direct3d11, wingdi]
+        test: [startup, direct3d11, wingdi, loops, story-direct3d11, story-wingdi, story-direct3d9, replay]
     runs-on: windows-latest
     timeout-minutes: 6
     steps:
@@ -22,7 +22,7 @@ jobs:
         with:
           name: windows
           path: package
-          run-id: 48945700841
+          run-id: 48947858256
           github-token: ${{ github.token }}
       - run: python -m pip install Pillow
         if: matrix.test != 'startup'
@@ -32,5 +32,18 @@ jobs:
           $archive = Get-ChildItem -Path package -Filter '*.zip' | Select-Object -First 1
           Expand-Archive -LiteralPath $archive.FullName -DestinationPath player
           $exe = Get-ChildItem -Path player -Filter 'vlc.exe' -Recurse | Select-Object -First 1
-          python tests/check_windows_portrait_zoom.py $exe.FullName tests/portrait-zoom.mp4.gz --output ${{ matrix.test }} --legacy
+          if ('${{ matrix.test }}' -eq 'startup') {
+            python tests/check_windows_startup.py $exe.FullName
+          } elseif ('${{ matrix.test }}' -eq 'loops') {
+            python tests/check_windows_loop_title.py $exe.FullName tests/loop-title.mp4.gz --mode all
+          } elseif ('${{ matrix.test }}' -like 'story-*') {
+            $renderer = '${{ matrix.test }}'.Substring(6)
+            python tests/check_windows_portrait_zoom.py $exe.FullName tests/portrait-zoom.mp4.gz --output $renderer
+          } elseif ('${{ matrix.test }}' -eq 'replay') {
+            python tests/check_windows_zoom_replay.py $exe.FullName tests/zoom-pattern.mp4
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+            python tests/check_windows_zoom_replay.py $exe.FullName tests/zoom-pattern.mp4 --manual
+          } else {
+            python tests/check_windows_title.py $exe.FullName tests --output ${{ matrix.test }}
+          }
           exit $LASTEXITCODE

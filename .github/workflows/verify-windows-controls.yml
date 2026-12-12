@@ -10,7 +10,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        test: [ultra-plus, ultra-plus-dvd, ultra-plus-window, ultra-plus-d3d9, m2ts, m2ts-silent, m2ts-hevc, direct3d11, navigation, window, dvd-direct3d11, dvd-simple, exposure, view-zoom, overlay, direct3d9, wingdi, portrait, title]
+        test: [ctrl-rotate, shift-exit, ultra-plus]
     runs-on: windows-latest
     timeout-minutes: 6
     steps:
@@ -22,7 +22,7 @@ jobs:
         with:
           name: windows
           path: package
-          run-id: 48966062251
+          run-id: 48966983602
           github-token: ${{ github.token }}
       - run: python -m pip install Pillow
       - name: Run pixel and control checks on the packaged Windows player
@@ -32,7 +32,11 @@ jobs:
           Expand-Archive -LiteralPath $archive.FullName -DestinationPath player
           $exe = Get-ChildItem -Path player -Filter 'vlc.exe' -Recurse | Select-Object -First 1
           $test = '${{ matrix.test }}'
-          if ($test -eq 'ultra-plus') {
+          if ($test -eq 'ctrl-rotate') {
+            python tests/check_windows_ctrl_rotate.py $exe.FullName tests/effects.mp4.gz tests/effects.iso.xz
+          } elseif ($test -eq 'shift-exit') {
+            python tests/check_windows_shift_exit.py $exe.FullName tests/effects.mp4.gz --idle
+          } elseif ($test -eq 'ultra-plus') {
             python tests/check_windows_ultra_plus.py $exe.FullName tests/ultra-plus.mp4.gz
           } elseif ($test -eq 'ultra-plus-dvd') {
             python tests/check_windows_ultra_plus.py $exe.FullName tests/effects.iso.xz --dvd

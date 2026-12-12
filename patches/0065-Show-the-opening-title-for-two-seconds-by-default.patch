@@ -1,0 +1,34 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Codex <codex@openai.com>
+Date: Sat, 12 Dec 2026 09:58:17 +0100
+Subject: [PATCH 65/66] Show the opening title for two seconds by default
+
+---
+ src/libvlc-module.c | 4 ++--
+ 1 file changed, 2 insertions(+), 2 deletions(-)
+
+diff --git a/src/libvlc-module.c b/src/libvlc-module.c
+index 91981b0..2255d6f 100644
+--- a/src/libvlc-module.c
++++ b/src/libvlc-module.c
+@@ -328,7 +328,7 @@ static const char *const ppsz_align_descriptions[] =
+ 
+ #define VIDEO_TITLE_TIMEOUT_TEXT N_("Show video title for x milliseconds")
+ #define VIDEO_TITLE_TIMEOUT_LONGTEXT N_( \
+-    "Show the video title for n milliseconds, default is 3000 ms (3 sec.)")
++    "Show the video title for n milliseconds, default is 2000 ms (2 sec.)")
+ 
+ #define VIDEO_TITLE_POSITION_TEXT N_("Position of video title")
+ #define VIDEO_TITLE_POSITION_LONGTEXT N_( \
+@@ -1596,7 +1596,7 @@ vlc_module_begin ()
+     add_bool( "video-title-show", 1, VIDEO_TITLE_SHOW_TEXT,
+               VIDEO_TITLE_SHOW_LONGTEXT, false )
+         change_safe()
+-    add_integer( "video-title-timeout", 3000, VIDEO_TITLE_TIMEOUT_TEXT,
++    add_integer( "video-title-timeout", 2000, VIDEO_TITLE_TIMEOUT_TEXT,
+                  VIDEO_TITLE_TIMEOUT_LONGTEXT, false )
+         change_safe()
+     add_integer( "video-title-position", SUBPICTURE_ALIGN_TOP | SUBPICTURE_ALIGN_LEFT,
+-- 
+2.56.1
+

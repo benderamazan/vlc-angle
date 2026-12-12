@@ -1,0 +1,1541 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Codex <codex@openai.com>
+Date: Sat, 12 Dec 2026 10:05:33 +0100
+Subject: [PATCH 66/66] Rotate, mirror and enhance video per clip on Windows
+
+Use held R, Y and 2 with the wheel and independent double taps. Keep the selected subject in view and preserve display state on replay. Toggle edge-aware denoising and antialiasing with Q. Suspend the view in authored DVD menus.
+---
+ include/vlc_actions.h                      |  13 ++
+ include/vlc_input_item.h                   |   5 +
+ modules/control/hotkeys.c                  |  28 ++++
+ modules/gui/qt/main_interface.cpp          |  31 ++++-
+ modules/gui/qt/main_interface.hpp          |   1 +
+ modules/gui/qt/menus.cpp                   |  76 +++++++++++
+ modules/video_output/win32/common.c        |   3 +
+ modules/video_output/win32/common.h        |   1 +
+ modules/video_output/win32/d3d11_quad.c    |  29 +++--
+ modules/video_output/win32/d3d11_quad.h    |   4 +-
+ modules/video_output/win32/d3d11_shaders.c |  62 ++++++++-
+ modules/video_output/win32/d3d11_shaders.h |  10 +-
+ modules/video_output/win32/direct3d11.c    |  83 ++++++++----
+ modules/video_output/win32/direct3d9.c     | 131 +++++++++++++++----
+ modules/video_output/win32/events.c        | 143 ++++++++++++++++++++-
+ modules/video_output/win32/wingdi.c        | 119 ++++++++++++++++-
+ src/libvlc-module.c                        |  22 +++-
+ src/misc/actions.c                         |  47 +++++++
+ src/playlist/thread.c                      |   9 ++
+ 19 files changed, 727 insertions(+), 90 deletions(-)
+
+diff --git a/include/vlc_actions.h b/include/vlc_actions.h
+index 09d79a6..19dcafc 100644
+--- a/include/vlc_actions.h
++++ b/include/vlc_actions.h
+@@ -43,6 +43,12 @@ libvlc_InternalActionsClean(libvlc_int_t *p_libvlc);
+ #define KEY_MODIFIER_CTRL    0x04000000
+ #define KEY_MODIFIER_META    0x08000000
+ #define KEY_MODIFIER_COMMAND 0x10000000
++#ifdef _WIN32
++/* Private wheel chords, captured while the event is still on the UI thread. */
++# define KEY_MODIFIER_ROTATE 0x20000000
++# define KEY_MODIFIER_FLIP   0x40000000
++# define KEY_MODIFIER_EXPOSURE 0x60000000
++#endif
+ 
+ #define KEY_UNSET            0x00000000
+ #define KEY_BACKSPACE              0x08
+@@ -260,6 +266,13 @@ typedef enum vlc_action_id {
+     ACTIONID_EXPOSURE_UP,
+     ACTIONID_ZOOM_FIT_SCREEN,
+     ACTIONID_ZOOM_NATIVE_PIXELS,
++    ACTIONID_VIEW_ROTATE_CW,
++    ACTIONID_VIEW_ROTATE_CCW,
++    ACTIONID_VIEW_ROTATE_RESET,
++    ACTIONID_VIEW_FLIP_H,
++    ACTIONID_VIEW_FLIP_V,
++    ACTIONID_VIEW_FLIP_RESET,
++    ACTIONID_VIEW_ULTRA,
+ 
+ } vlc_action_id_t;
+ 
+diff --git a/include/vlc_input_item.h b/include/vlc_input_item.h
+index c4d10a1..27dd691 100644
+--- a/include/vlc_input_item.h
++++ b/include/vlc_input_item.h
+@@ -252,6 +252,11 @@ typedef struct
+     /* Relative to the visible video in display orientation. */
+     double center_x, center_y;
+     double width, height;
++    /* Quarter turns clockwise after mirroring along the original axes. */
++    uint8_t turns, flips;
++    bool ultra;
++    bool exposure_set;
++    float exposure;
+ } video_inspection_t;
+ 
+ VLC_API void input_item_GetVideoInspection(input_item_t *, video_inspection_t *);
+diff --git a/modules/control/hotkeys.c b/modules/control/hotkeys.c
+index ec4fd1a..6e68c20 100644
+--- a/modules/control/hotkeys.c
++++ b/modules/control/hotkeys.c
+@@ -1012,6 +1012,14 @@ static int PutAction( intf_thread_t *p_intf, input_thread_t *p_input,
+         case ACTIONID_EXPOSURE_UP:
+             if( p_vout && var_Type( p_vout, "d3d11-exposure" ) == VLC_VAR_FLOAT )
+             {
++                if( var_Type( p_vout, "video-view-command" ) )
++                {
++                    if( !var_GetBool( p_vout, "dvd-menu-domain" ) &&
++                        var_SetInteger( p_vout, "video-view-command", i_action ) == VLC_SUCCESS )
++                        DisplayMessage( p_vout, _("Exposure: %+.2f EV"),
++                                        var_GetFloat( p_vout, "d3d11-exposure" ) );
++                    break;
++                }
+                 float stops = var_GetFloat( p_vout, "d3d11-exposure" );
+                 if( i_action == ACTIONID_EXPOSURE_RESET )
+                     stops = 0.f;
+@@ -1207,6 +1215,26 @@ static int PutAction( intf_thread_t *p_intf, input_thread_t *p_input,
+             }
+             break;
+ 
++#ifdef _WIN32
++        case ACTIONID_VIEW_ROTATE_CW:
++        case ACTIONID_VIEW_ROTATE_CCW:
++        case ACTIONID_VIEW_ROTATE_RESET:
++        case ACTIONID_VIEW_FLIP_H:
++        case ACTIONID_VIEW_FLIP_V:
++        case ACTIONID_VIEW_FLIP_RESET:
++        case ACTIONID_VIEW_ULTRA:
++            if( !p_vout || !var_Type( p_vout, "video-view-command" ) )
++                break;
++            if( var_SetInteger( p_vout, "video-view-command", i_action ) != VLC_SUCCESS )
++                break;
++            if( i_action == ACTIONID_VIEW_ULTRA && !var_GetBool( p_vout, "dvd-menu-domain" ) )
++            {
++                bool enabled = var_GetBool( p_vout, "video-view-ultra" );
++                DisplayMessage( p_vout, "%s", enabled ? _("Ultra on") : _("Ultra off") );
++            }
++            break;
++#endif
++
+         case ACTIONID_ZOOM_FIT_SCREEN:
+             if( p_vout && var_Type( p_vout, "video-inspection-reset" ) )
+             {
+diff --git a/modules/gui/qt/main_interface.cpp b/modules/gui/qt/main_interface.cpp
+index d104af5..b505be3 100644
+--- a/modules/gui/qt/main_interface.cpp
++++ b/modules/gui/qt/main_interface.cpp
+@@ -47,6 +47,9 @@
+ #include "recents.hpp"                          // RecentItems when DnD
+ 
+ #include <QApplication>
++#ifdef Q_OS_WIN
++# include <qt_windows.h>
++#endif
+ #include <QAbstractSpinBox>
+ #include <QCloseEvent>
+ #include <QCollator>
+@@ -1796,6 +1799,11 @@ void MainInterface::handleKeyPress( QKeyEvent *e )
+ {
+     const int i_vlck = qtEventToVLCKey( e );
+ #ifdef _WIN32
++    if( ( i_vlck == 'r' || i_vlck == 'y' || i_vlck == 'q' || i_vlck == '2' ) && e->isAutoRepeat() )
++    {
++        e->accept();
++        return;
++    }
+     if( i_vlck == KEY_ESC )
+     {
+         if( QApplication::activeModalWidget() || QApplication::activePopupWidget() )
+@@ -1844,26 +1852,35 @@ void MainInterface::wheelEvent( QWheelEvent *e )
+     const bool frameWheel =
+         config_GetInt( p_intf, "hotkeys-y-wheel-mode" ) == 4 && vertical &&
+         modifiers == Qt::NoModifier;
++    int chord = 0;
+ #ifdef _WIN32
+-    const bool exposureWheel = vertical && modifiers == Qt::AltModifier;
+-#else
+-    const bool exposureWheel = false;
++    if( vertical && modifiers == Qt::AltModifier )
++        chord = KEY_MODIFIER_ALT;
++    else if( vertical && modifiers == Qt::NoModifier )
++    {
++        if( GetAsyncKeyState( 'R' ) & 0x8000 )
++            chord = KEY_MODIFIER_ROTATE;
++        else if( GetAsyncKeyState( 'Y' ) & 0x8000 )
++            chord = KEY_MODIFIER_FLIP;
++        else if( ( GetAsyncKeyState( '2' ) | GetAsyncKeyState( VK_NUMPAD2 ) ) & 0x8000 )
++            chord = KEY_MODIFIER_EXPOSURE;
++    }
+ #endif
+ 
+     if( e->phase() == Qt::ScrollBegin || pixelOnly != wheelUsesPixels ||
+-        modifiers != wheelModifiers )
++        modifiers != wheelModifiers || chord != wheelChord )
+         wheelDelta = 0;
++    wheelChord = chord;
+     wheelUsesPixels = pixelOnly;
+     wheelModifiers = modifiers;
+ 
+-    if( frameWheel || exposureWheel )
++    if( frameWheel || chord )
+     {
+         wheelDelta += delta.y();
+         const int threshold = pixelOnly ? 40 : QWheelEvent::DefaultDeltasPerStep;
+         const int steps = wheelDelta / threshold;
+         wheelDelta %= threshold;
+-        const int stepKey = (steps > 0 ? KEY_MOUSEWHEELUP : KEY_MOUSEWHEELDOWN) |
+-                            (exposureWheel ? KEY_MODIFIER_ALT : 0);
++        const int stepKey = (steps > 0 ? KEY_MOUSEWHEELUP : KEY_MOUSEWHEELDOWN) | chord;
+ 
+         for( int i = 0; i < qAbs(steps); ++i )
+             var_SetInteger( p_intf->obj.libvlc, "key-pressed", stepKey );
+diff --git a/modules/gui/qt/main_interface.hpp b/modules/gui/qt/main_interface.hpp
+index e76abd0..42998e2 100644
+--- a/modules/gui/qt/main_interface.hpp
++++ b/modules/gui/qt/main_interface.hpp
+@@ -186,6 +186,7 @@ protected:
+ 
+     QMap<QWidget *, QSize> stackWidgetsSizes;
+     int wheelDelta = 0;
++    int wheelChord = 0;
+     bool wheelUsesPixels = false;
+     Qt::KeyboardModifiers wheelModifiers = Qt::NoModifier;
+ 
+diff --git a/modules/gui/qt/menus.cpp b/modules/gui/qt/menus.cpp
+index 7f94c88..ce86b3d 100644
+--- a/modules/gui/qt/menus.cpp
++++ b/modules/gui/qt/menus.cpp
+@@ -48,6 +48,10 @@
+ #include "components/playlist/playlist_model.hpp" /* PLModel getter */
+ #include "components/playlist/standardpanel.hpp"  /* PLView getter */
+ #include "components/extended_panels.hpp"
++#ifdef Q_OS_WIN
++# include <vlc_actions.h>
++# include "util/customwidgets.hpp"
++#endif
+ 
+ #include <QMenu>
+ #include <QMenuBar>
+@@ -670,6 +674,59 @@ QMenu *VLCMenuBar::SubtitleMenu( intf_thread_t *p_intf, QMenu *current, bool b_p
+     return Populate( p_intf, current, varnames, objects );
+ }
+ 
++#ifdef Q_OS_WIN
++/* Describe gestures without installing a second Qt shortcut. Both native and
++ * embedded video windows route the actual commands through VLC hotkeys. */
++static QAction *addViewAction( intf_thread_t *p_intf, QMenu *menu,
++                               const QString &label, const QString &gesture,
++                               vlc_action_id_t id )
++{
++    QAction *action = menu->addAction( gesture.isEmpty() ? label : label + "\t" + gesture );
++    QObject::connect( action, &QAction::triggered, menu, [p_intf, id]() {
++        var_SetInteger( p_intf->obj.libvlc, "key-action", id );
++    } );
++    return action;
++}
++
++static void addVideoViewEntries( intf_thread_t *p_intf, QMenu *menu )
++{
++    QMenu *orientation = addActionWithSubmenu( menu, "video-view-command", qtr( "Rotate and Flip" ) );
++    addViewAction( p_intf, orientation, qtr( "Rotate 90° clockwise" ), qtr( "R + Wheel Up" ),
++                   ACTIONID_VIEW_ROTATE_CW );
++    addViewAction( p_intf, orientation, qtr( "Rotate 90° counterclockwise" ), qtr( "R + Wheel Down" ),
++                   ACTIONID_VIEW_ROTATE_CCW );
++    addViewAction( p_intf, orientation, qtr( "Reset rotation" ), qtr( "Double-tap R" ),
++                   ACTIONID_VIEW_ROTATE_RESET );
++    orientation->addSeparator();
++    addViewAction( p_intf, orientation, qtr( "Flip vertically" ), qtr( "Y + Wheel Up" ),
++                   ACTIONID_VIEW_FLIP_V );
++    addViewAction( p_intf, orientation, qtr( "Flip horizontally" ), qtr( "Y + Wheel Down" ),
++                   ACTIONID_VIEW_FLIP_H );
++    addViewAction( p_intf, orientation, qtr( "Reset flips" ), qtr( "Double-tap Y" ),
++                   ACTIONID_VIEW_FLIP_RESET );
++
++    QMenu *exposure = addActionWithSubmenu( menu, "video-view-exposure", qtr( "Exposure" ) );
++    addViewAction( p_intf, exposure, qtr( "Increase by 0.25 EV" ), qtr( "2 + Wheel Up" ),
++                   ACTIONID_EXPOSURE_UP );
++    addViewAction( p_intf, exposure, qtr( "Decrease by 0.25 EV" ), qtr( "2 + Wheel Down" ),
++                   ACTIONID_EXPOSURE_DOWN );
++    addViewAction( p_intf, exposure, qtr( "Reset exposure" ), qtr( "Double-tap 2" ),
++                   ACTIONID_EXPOSURE_RESET );
++
++    uint_fast32_t *keys = nullptr;
++    QString shortcut;
++    if( vlc_actions_get_keycodes( p_intf, "view-ultra", false, &keys ) )
++        shortcut = VLCKeyToString( keys[0], true );
++    free( keys );
++    if( shortcut.size() == 1 )
++        shortcut = shortcut.toUpper();
++    QAction *ultra = addViewAction( p_intf, menu, qtr( "Ultra video enhancement" ),
++                                    shortcut, ACTIONID_VIEW_ULTRA );
++    ultra->setCheckable( true );
++    ultra->setData( "video-view-ultra" );
++}
++#endif
++
+ /**
+  * Main Video Menu
+  * Subtitles are part of Video.
+@@ -695,6 +752,9 @@ QMenu *VLCMenuBar::VideoMenu( intf_thread_t *p_intf, QMenu *current )
+         addActionWithSubmenu( current, "zoom", qtr( "&Zoom" ) );
+         addActionWithSubmenu( current, "aspect-ratio", qtr( "&Aspect Ratio" ) );
+         addActionWithSubmenu( current, "crop", qtr( "&Crop" ) );
++#ifdef Q_OS_WIN
++        addVideoViewEntries( p_intf, current );
++#endif
+ 
+         current->addSeparator();
+         /* Rendering modifiers */
+@@ -708,6 +768,22 @@ QMenu *VLCMenuBar::VideoMenu( intf_thread_t *p_intf, QMenu *current )
+ 
+     p_input = THEMIM->getInput();
+ 
++#ifdef Q_OS_WIN
++    vout_thread_t *vout = THEMIM->getVout();
++    const bool supported = vout && var_Type( vout, "video-view-command" );
++    if( QAction *orientation = FindActionWithVar( current, "video-view-command" ) )
++        orientation->setEnabled( supported && !var_GetBool( vout, "dvd-menu-domain" ) );
++    if( QAction *exposure = FindActionWithVar( current, "video-view-exposure" ) )
++        exposure->setEnabled( vout && var_Type( vout, "d3d11-exposure" ) &&
++                              !var_GetBool( vout, "dvd-menu-domain" ) );
++    if( QAction *ultra = FindActionWithVar( current, "video-view-ultra" ) )
++    {
++        ultra->setEnabled( supported && var_Type( vout, "video-view-ultra" ) );
++        ultra->setChecked( supported && var_GetBool( vout, "video-view-ultra" ) );
++    }
++    if( vout )
++        vlc_object_release( vout );
++#endif
+     VideoAutoMenuBuilder( THEPL, p_input, objects, varnames );
+ 
+     return Populate( p_intf, current, varnames, objects );
+diff --git a/modules/video_output/win32/common.c b/modules/video_output/win32/common.c
+index b1aa2b1..95ad07d 100644
+--- a/modules/video_output/win32/common.c
++++ b/modules/video_output/win32/common.c
+@@ -86,6 +86,7 @@ int CommonInit(vout_display_t *vd)
+     sys->hparent   = NULL;
+     sys->hfswnd    = NULL;
+     sys->changes   = 0;
++    sys->view_orientation = vd->source.orientation;
+     sys->is_first_display = true;
+     sys->is_on_top        = false;
+ 
+@@ -229,6 +230,7 @@ void UpdateRects(vout_display_t *vd,
+ 
+     vout_display_place_t place;
+     vout_display_PlacePicture(&place, source, &place_cfg, false);
++    sys->view_orientation = source->orientation;
+ 
+ #if !VLC_WINSTORE_APP
+     video_format_t inspected_source;
+@@ -237,6 +239,7 @@ void UpdateRects(vout_display_t *vd,
+         if (EventThreadPlaceInspection(sys->event, source, &place_cfg,
+                                        &inspected_source, &place))
+             source = &inspected_source;
++        sys->view_orientation = source->orientation;
+         EventThreadUpdateSourceAndPlace(sys->event, source, &place);
+ 
+         if (sys->hvideownd)
+diff --git a/modules/video_output/win32/common.h b/modules/video_output/win32/common.h
+index 9388966..0f0a20d 100644
+--- a/modules/video_output/win32/common.h
++++ b/modules/video_output/win32/common.h
+@@ -68,6 +68,7 @@ typedef struct vout_display_sys_win32_t
+     RECT         rect_dest;
+     RECT         rect_dest_clipped;
+     const video_format_t *src_fmt;
++    video_orientation_t view_orientation;
+ 
+     picture_pool_t *pool;
+ 
+diff --git a/modules/video_output/win32/d3d11_quad.c b/modules/video_output/win32/d3d11_quad.c
+index a17865d..17ff755 100644
+--- a/modules/video_output/win32/d3d11_quad.c
++++ b/modules/video_output/win32/d3d11_quad.c
+@@ -524,18 +524,27 @@ void D3D11_UpdateQuadLuminanceScale(vlc_object_t *o, d3d11_device_t *d3d_dev, d3
+         quad->shaderConstants.LuminanceScale = old;
+ }
+ 
+-#undef D3D11_UpdateQuadExposureScale
+-bool D3D11_UpdateQuadExposureScale(vlc_object_t *o, d3d11_device_t *d3d_dev, d3d_quad_t *quad, float scale)
++#undef D3D11_UpdateQuadEffects
++bool D3D11_UpdateQuadEffects(vlc_object_t *o, d3d11_device_t *d3d_dev, d3d_quad_t *quad,
++                             float scale, const RECT *bounds)
+ {
+-    if (quad->shaderConstants.ExposureScale == scale)
+-        return true;
+-
+-    float old = quad->shaderConstants.ExposureScale;
+-    quad->shaderConstants.ExposureScale = scale;
+-    if (D3D11_ShaderUpdateConstants(o, d3d_dev, quad))
++    const PS_CONSTANT_BUFFER old = quad->shaderConstants;
++    PS_CONSTANT_BUFFER *params = &quad->shaderConstants;
++    if (bounds)
++    {
++        if (!quad->i_width || !quad->i_height || IsRectEmpty(bounds))
++            return false;
++        params->Texel[0] = 1.f / quad->i_width;
++        params->Texel[1] = 1.f / quad->i_height;
++        params->Bounds[0] = (bounds->left + .5f) * params->Texel[0];
++        params->Bounds[1] = (bounds->top + .5f) * params->Texel[1];
++        params->Bounds[2] = (bounds->right - .5f) * params->Texel[0];
++        params->Bounds[3] = (bounds->bottom - .5f) * params->Texel[1];
++    }
++    params->ExposureScale = scale;
++    if (!memcmp(&old, params, sizeof(old)) || D3D11_ShaderUpdateConstants(o, d3d_dev, quad))
+         return true;
+-
+-    quad->shaderConstants.ExposureScale = old;
++    *params = old;
+     return false;
+ }
+ 
+diff --git a/modules/video_output/win32/d3d11_quad.h b/modules/video_output/win32/d3d11_quad.h
+index 69c239d..99063f2 100644
+--- a/modules/video_output/win32/d3d11_quad.h
++++ b/modules/video_output/win32/d3d11_quad.h
+@@ -89,7 +89,7 @@ void D3D11_UpdateQuadOpacity(vlc_object_t *, d3d11_device_t *, d3d_quad_t *, flo
+ void D3D11_UpdateQuadLuminanceScale(vlc_object_t *, d3d11_device_t *, d3d_quad_t *, float luminanceScale);
+ #define D3D11_UpdateQuadLuminanceScale(a,b,c,d)  D3D11_UpdateQuadLuminanceScale(VLC_OBJECT(a),b,c,d)
+ 
+-bool D3D11_UpdateQuadExposureScale(vlc_object_t *, d3d11_device_t *, d3d_quad_t *, float scale);
+-#define D3D11_UpdateQuadExposureScale(a,b,c,d) D3D11_UpdateQuadExposureScale(VLC_OBJECT(a),b,c,d)
++bool D3D11_UpdateQuadEffects(vlc_object_t *, d3d11_device_t *, d3d_quad_t *, float scale, const RECT *bounds);
++#define D3D11_UpdateQuadEffects(a,b,c,d,e) D3D11_UpdateQuadEffects(VLC_OBJECT(a),b,c,d,e)
+ 
+ #endif /* VLC_D3D11_QUAD_H */
+diff --git a/modules/video_output/win32/d3d11_shaders.c b/modules/video_output/win32/d3d11_shaders.c
+index df238fd..818ef7d 100644
+--- a/modules/video_output/win32/d3d11_shaders.c
++++ b/modules/video_output/win32/d3d11_shaders.c
+@@ -51,6 +51,47 @@ const float ST2084_c3 = (2392.0 / 4096.0) * 32.0;\n"
+ #define STRINGIZE2(s) #s
+ #define STRINGIZE(s) STRINGIZE2(s)
+ 
++/* The optional filter works in the input's RGB space, before tone mapping
++ * and exposure. Use source-pixel steps so a magnified DVD is denoised at
++ * its true resolution. Never sample padding or pixels outside the crop. */
++static const char ultraFilter[] =
++    "float3 readRGB(float3 pos, float2 offset) {\n"
++    "    pos.xy = clamp(pos.xy + offset, Bounds.xy, Bounds.zw);\n"
++    "    float4 tex = sampleTexture(SamplerStates[0], pos);\n"
++    "    return max(mul(mul(tex, WhitePoint), Colorspace).rgb, 0);\n"
++    "}\n"
++    "float4 weighted(float3 centre, float3 tap) {\n"
++    "    float3 delta = tap - centre;\n"
++    "    float w = saturate(1.0 - 22.0 * dot(delta, delta));\n"
++    "    return float4(tap, 1.0) * w * w;\n"
++    "}\n"
++    "float3 cleanVideo(float3 pos, float3 c) {\n"
++    "    float2 stepUV = max(Texel, min(2.0 * Texel, 0.42 * fwidth(pos.xy)));\n"
++    "    float2 dx = float2(stepUV.x, 0), dy = float2(0, stepUV.y);\n"
++    "    float3 l = readRGB(pos,-dx), r = readRGB(pos,dx);\n"
++    "    float3 t = readRGB(pos,-dy), b = readRGB(pos,dy);\n"
++    /* A bilateral 3x3 neighbourhood suppresses noise in flat regions,
++     * discounting samples across colour or luminance discontinuities. */
++    "    float4 total = 1.65 * float4(c,1.0) + weighted(c,l) + weighted(c,r)\n"
++    "                 + weighted(c,t) + weighted(c,b);\n"
++    "    total += 0.60 * (weighted(c,readRGB(pos,-dx-dy)) + weighted(c,readRGB(pos,dx-dy))\n"
++    "                   + weighted(c,readRGB(pos,-dx+dy)) + weighted(c,readRGB(pos,dx+dy)));\n"
++    "    float3 clean = total.rgb / total.a;\n"
++    /* Antialias along strong edges, never straight across them. Limit
++     * detail enhancement to local extrema to avoid bright outlines. */
++    "    float3 lum = float3(0.299, 0.587, 0.114);\n"
++    "    float2 tangent = float2(dot(t-b,lum), dot(r-l,lum));\n"
++    "    float g2 = dot(tangent,tangent);\n"
++    "    float2 off = 0.68 * stepUV * tangent * rsqrt(max(g2,0.0001));\n"
++    "    float3 aa = 0.5 * (readRGB(pos,-off) + readRGB(pos,off));\n"
++    "    float edge = smoothstep(0.012, 0.105, g2);\n"
++    "    float3 result = lerp(clean, aa, 0.42 * edge);\n"
++    "    float3 detail = result - 0.25 * (l+r+t+b);\n"
++    "    float3 lo = min(c, min(min(l,r),min(t,b)));\n"
++    "    float3 hi = max(c, max(max(l,r),max(t,b)));\n"
++    "    return clamp(result + edge * clamp(0.15 * detail, -0.02, 0.02), lo, hi);\n"
++    "}\n";
++
+ static const char* globPixelShaderDefault = "\
+   cbuffer PS_CONSTANT_BUFFER : register(b0)\n\
+   {\n\
+@@ -59,6 +100,8 @@ static const char* globPixelShaderDefault = "\
+     float BoundaryY;\n\
+     float LuminanceScale;\n\
+     float ExposureScale;\n\
++    float2 Texel;\n\
++    float4 Bounds;\n\
+   };\n\
+   cbuffer PS_COLOR_TRANSFORM : register(b1)\n\
+   {\n\
+@@ -123,6 +166,7 @@ static const char* globPixelShaderDefault = "\
+       %s /* sampling routine in sample */\n\
+       return sample;\n\
+   }\n\
++  %s\n\
+   \n\
+   float4 main( PS_INPUT In ) : SV_TARGET\n\
+   {\n\
+@@ -133,6 +177,7 @@ static const char* globPixelShaderDefault = "\
+     else\n\
+         sample = sampleTexture( SamplerStates[0], In.Texture );\n\
+     float4 rgba = max(mul(mul(sample, WhitePoint), Colorspace),0);\n\
++    %s\n\
+     float opacity = rgba.a * Opacity;\n\
+     float4 rgb = rgba; rgb.a = 0;\n\
+     rgb = sourceToLinear(rgb);\n\
+@@ -213,7 +258,7 @@ HRESULT D3D11_CompilePixelShader(vlc_object_t *o, d3d11_handle_t *hd3d, bool leg
+                                  const d3d_format_t *format, const display_info_t *display,
+                                  video_transfer_func_t transfer,
+                                  video_color_primaries_t primaries, bool src_full_range,
+-                                 bool adjust_exposure,
++                                 enum d3d11_effect effect,
+                                  ID3D11PixelShader **output)
+ {
+     static const char *DEFAULT_NOOP = "return rgb";
+@@ -244,10 +289,10 @@ HRESULT D3D11_CompilePixelShader(vlc_object_t *o, d3d11_handle_t *hd3d, bool leg
+         break;
+     case DXGI_FORMAT_AYUV:
+         psz_sampler =
+-                "sample.x  = shaderTexture[0].Sample(SampleType, In.Texture).z;\n"
+-                "sample.y  = shaderTexture[0].Sample(SampleType, In.Texture).y;\n"
+-                "sample.z  = shaderTexture[0].Sample(SampleType, In.Texture).x;\n"
+-                "sample.a  = shaderTexture[0].Sample(SampleType, In.Texture).a;";
++                "sample.x  = shaderTexture[0].Sample(samplerState, coords).z;\n"
++                "sample.y  = shaderTexture[0].Sample(samplerState, coords).y;\n"
++                "sample.z  = shaderTexture[0].Sample(samplerState, coords).x;\n"
++                "sample.a  = shaderTexture[0].Sample(samplerState, coords).a;";
+         break;
+     case DXGI_FORMAT_R8G8B8A8_UNORM:
+     case DXGI_FORMAT_B8G8R8A8_UNORM:
+@@ -363,7 +408,7 @@ HRESULT D3D11_CompilePixelShader(vlc_object_t *o, d3d11_handle_t *hd3d, bool leg
+         }
+     }
+ 
+-    if (adjust_exposure)
++    if (effect != D3D11_EFFECT_NONE)
+     {
+         /* Match the transfer at this point in the shader. When input and
+          * output use the same transfer, the normal path stays encoded. */
+@@ -495,7 +540,10 @@ HRESULT D3D11_CompilePixelShader(vlc_object_t *o, d3d11_handle_t *hd3d, bool leg
+         }
+     }
+ 
++    const char *filter = effect == D3D11_EFFECT_ULTRA ? ultraFilter : "";
++    const char *apply = effect == D3D11_EFFECT_ULTRA ? "rgba.rgb = cleanVideo(In.Texture, rgba.rgb);" : "";
+     char *shader = malloc(strlen(globPixelShaderDefault) + 32 + strlen(psz_sampler) +
++                          strlen(filter) + strlen(apply) +
+                           strlen(psz_src_transform) + strlen(psz_primaries_transform) + strlen(psz_display_transform) +
+                           strlen(psz_exposure) + strlen(psz_tone_mapping) + strlen(psz_adjust_range));
+     if (!shader)
+@@ -505,7 +553,7 @@ HRESULT D3D11_CompilePixelShader(vlc_object_t *o, d3d11_handle_t *hd3d, bool leg
+         return E_OUTOFMEMORY;
+     }
+     sprintf(shader, globPixelShaderDefault, legacy_shader ? "" : "Array", psz_src_transform, psz_exposure,
+-            psz_display_transform, psz_primaries_transform, psz_tone_mapping, psz_adjust_range, psz_sampler);
++            psz_display_transform, psz_primaries_transform, psz_tone_mapping, psz_adjust_range, psz_sampler, filter, apply);
+     if (var_InheritInteger(o, "verbose") >= 4)
+         msg_Dbg(o, "shader %s", shader);
+ #ifndef NDEBUG
+diff --git a/modules/video_output/win32/d3d11_shaders.h b/modules/video_output/win32/d3d11_shaders.h
+index 96926c8..4644c4b 100644
+--- a/modules/video_output/win32/d3d11_shaders.h
++++ b/modules/video_output/win32/d3d11_shaders.h
+@@ -58,7 +58,9 @@ typedef struct {
+     FLOAT BoundaryY;
+     FLOAT LuminanceScale;
+     FLOAT ExposureScale;
+-    FLOAT Padding[3];
++    FLOAT Texel[2];
++    FLOAT Padding;
++    FLOAT Bounds[4];
+ } PS_CONSTANT_BUFFER;
+ 
+ typedef struct {
+@@ -84,10 +86,14 @@ ID3DBlob* D3D11_CompileShader(vlc_object_t *, const d3d11_handle_t *, const d3d1
+ 
+ bool IsRGBShader(const d3d_format_t *);
+ 
++enum d3d11_effect {
++    D3D11_EFFECT_NONE, D3D11_EFFECT_EXPOSURE, D3D11_EFFECT_ULTRA
++};
++
+ HRESULT D3D11_CompilePixelShader(vlc_object_t *, d3d11_handle_t *, bool legacy_shader,
+                                  d3d11_device_t *, const d3d_format_t *, const display_info_t *,
+                                  video_transfer_func_t, video_color_primaries_t,
+-                                 bool src_full_range, bool adjust_exposure,
++                                 bool src_full_range, enum d3d11_effect effect,
+                                  ID3D11PixelShader **output);
+ #define D3D11_CompilePixelShader(a,b,c,d,e,f,g,h,i,j,k) \
+     D3D11_CompilePixelShader(VLC_OBJECT(a),b,c,d,e,f,g,h,i,j,k)
+diff --git a/modules/video_output/win32/direct3d11.c b/modules/video_output/win32/direct3d11.c
+index a66582f..cada3f8 100644
+--- a/modules/video_output/win32/direct3d11.c
++++ b/modules/video_output/win32/direct3d11.c
+@@ -175,6 +175,8 @@ struct vout_display_sys_t
+     bool                     pixel_shader_legacy;
+     ID3D11PixelShader        *exposureShader;
+     bool                     exposure_control;
++    ID3D11PixelShader        *ultraShader;
++    bool                     ultra_attempted;
+ 
+     // SPU
+     vlc_fourcc_t             pSubpictureChromas[2];
+@@ -356,8 +358,6 @@ static int Open(vlc_object_t *object)
+     if (!external_device)
+     {
+         EventThreadUpdateTitle(vd->sys->sys.event, VOUT_TITLE " (Direct3D11 output)");
+-        if (!sys->scaleProc && !sys->tonemapProc)
+-            EventThreadEnableInspection(sys->sys.event);
+     }
+ #endif
+     msg_Dbg(vd, "Direct3D11 device adapter successfully initialized");
+@@ -387,6 +387,10 @@ static int Open(vlc_object_t *object)
+         var_SetFloat(vd->obj.parent, "d3d11-exposure", isfinite(stops) ? stops : 0.0f);
+         sys->exposure_control = true;
+     }
++#if !VLC_WINSTORE_APP
++    if (!external_device && !sys->scaleProc && !sys->tonemapProc)
++        EventThreadEnableInspection(sys->sys.event);
++#endif
+     vd->pool    = Pool;
+     vd->prepare = Prepare;
+     vd->display = Display;
+@@ -433,7 +437,7 @@ static picture_pool_t *Pool(vout_display_t *vd, unsigned pool_size)
+     if (D3D11_SetupQuad( vd, &sys->d3d_dev, &sys->quad_fmt, &sys->picQuad, &sys->display, &sys->sys.rect_src_clipped,
+                    vd->fmt.projection_mode == PROJECTION_MODE_RECTANGULAR ? sys->flatVSShader : sys->projectionVSShader,
+                    sys->pVertexLayout,
+-                   sys->quad_fmt.projection_mode, vd->fmt.orientation ) != VLC_SUCCESS) {
++                   sys->quad_fmt.projection_mode, sys->sys.view_orientation ) != VLC_SUCCESS) {
+         msg_Err(vd, "Could not Create the main quad picture.");
+         return NULL;
+     }
+@@ -929,7 +933,7 @@ static void UpdateSize(vout_display_t *vd)
+     UpdatePicQuadPosition(vd);
+ 
+     D3D11_UpdateQuadPosition(vd, &sys->d3d_dev, &sys->picQuad, &sys->sys.rect_src_clipped,
+-                             vd->fmt.orientation);
++                             sys->sys.view_orientation);
+ 
+     d3d11_device_unlock( &sys->d3d_dev );
+ }
+@@ -943,6 +947,7 @@ static inline bool RectEquals(const RECT *r1, const RECT *r2)
+ static int Control(vout_display_t *vd, int query, va_list args)
+ {
+     vout_display_sys_t *sys = vd->sys;
++    const video_orientation_t orientation = sys->sys.view_orientation;
+     RECT before_src_clipped  = sys->sys.rect_src_clipped;
+     RECT before_dest_clipped = sys->sys.rect_dest_clipped;
+     RECT before_dest         = sys->sys.rect_dest;
+@@ -986,7 +991,8 @@ static int Control(vout_display_t *vd, int query, va_list args)
+         }
+     }
+ 
+-    if (!RectEquals(&before_src_clipped,  &sys->sys.rect_src_clipped) ||
++    if (orientation != sys->sys.view_orientation ||
++        !RectEquals(&before_src_clipped,  &sys->sys.rect_src_clipped) ||
+         !RectEquals(&before_dest_clipped, &sys->sys.rect_dest_clipped) ||
+         !RectEquals(&before_dest,         &sys->sys.rect_dest) )
+     {
+@@ -999,13 +1005,15 @@ static int Control(vout_display_t *vd, int query, va_list args)
+ static void Manage(vout_display_t *vd)
+ {
+     vout_display_sys_t *sys = vd->sys;
++    const video_orientation_t orientation = sys->sys.view_orientation;
+     RECT before_src_clipped  = sys->sys.rect_src_clipped;
+     RECT before_dest_clipped = sys->sys.rect_dest_clipped;
+     RECT before_dest         = sys->sys.rect_dest;
+ 
+     CommonManage(vd);
+ 
+-    if (!RectEquals(&before_src_clipped, &sys->sys.rect_src_clipped) ||
++    if (orientation != sys->sys.view_orientation ||
++        !RectEquals(&before_src_clipped, &sys->sys.rect_src_clipped) ||
+         !RectEquals(&before_dest_clipped, &sys->sys.rect_dest_clipped) ||
+         !RectEquals(&before_dest, &sys->sys.rect_dest))
+     {
+@@ -1302,29 +1310,46 @@ static void Prepare(vout_display_t *vd, picture_t *picture, subpicture_t *subpic
+     }
+ 
+     ID3D11PixelShader *videoShader = sys->picQuad.d3dpixelShader;
+-    if (sys->exposure_control)
++    const bool menu = var_GetBool(vd->obj.parent, "dvd-menu-domain");
++    const bool ultra = !menu && var_GetBool(vd->obj.parent, "video-view-ultra");
++    float stops = sys->exposure_control && !menu ? var_GetFloat(vd->obj.parent, "d3d11-exposure") : 0.f;
++    if (!isfinite(stops))
++        stops = 0.f;
++    if (ultra && !sys->ultra_attempted)
++    {
++        /* Compile lazily, once per device. Keep the normal path and SPU
++         * shaders unchanged even if the adapter cannot run this filter. */
++        const video_format_t *fmt = &sys->quad_fmt;
++        sys->ultra_attempted = true;
++        HRESULT hr = D3D11_CompilePixelShader(vd, &sys->hd3d, sys->pixel_shader_legacy, &sys->d3d_dev,
++                                              sys->picQuad.formatInfo, &sys->display, fmt->transfer,
++                                              fmt->primaries, fmt->b_color_range_full,
++                                              D3D11_EFFECT_ULTRA, &sys->ultraShader);
++        if (FAILED(hr))
++            msg_Warn(vd, "Ultra shader unavailable (hr=0x%lX)", hr);
++    }
++    if (ultra && sys->ultraShader && D3D11_UpdateQuadEffects(vd, &sys->d3d_dev,
++                 &sys->picQuad, exp2f(stops), &sys->sys.rect_src_clipped))
++        videoShader = sys->ultraShader;
++    else if (stops != 0.f)
+     {
+-        float stops = var_GetFloat(vd->obj.parent, "d3d11-exposure");
+-        if (isfinite(stops) && stops != 0.0f)
++        if (sys->exposureShader == NULL)
+         {
+-            if (sys->exposureShader == NULL)
++            const video_format_t *fmt = &sys->quad_fmt;
++            /* Compile on first use to avoid extending normal display startup. */
++            HRESULT hr = D3D11_CompilePixelShader(vd, &sys->hd3d, sys->pixel_shader_legacy, &sys->d3d_dev,
++                                                   sys->picQuad.formatInfo, &sys->display, fmt->transfer, fmt->primaries,
++                                                   fmt->b_color_range_full, D3D11_EFFECT_EXPOSURE, &sys->exposureShader);
++            if (FAILED(hr))
+             {
+-                const video_format_t *fmt = &sys->quad_fmt;
+-                /* Compile on first use to avoid extending normal display startup. */
+-                HRESULT hr = D3D11_CompilePixelShader(vd, &sys->hd3d, sys->pixel_shader_legacy, &sys->d3d_dev,
+-                                                       sys->picQuad.formatInfo, &sys->display, fmt->transfer, fmt->primaries,
+-                                                       fmt->b_color_range_full, true, &sys->exposureShader);
+-                if (FAILED(hr))
+-                {
+-                    msg_Warn(vd, "Exposure shader unavailable (hr=0x%lX)", hr);
+-                    var_Destroy(vd->obj.parent, "d3d11-exposure");
+-                    sys->exposure_control = false;
+-                }
++                msg_Warn(vd, "Exposure shader unavailable (hr=0x%lX)", hr);
++                var_Destroy(vd->obj.parent, "d3d11-exposure");
++                sys->exposure_control = false;
+             }
+-            if (sys->exposureShader != NULL &&
+-                D3D11_UpdateQuadExposureScale(vd, &sys->d3d_dev, &sys->picQuad, exp2f(stops)))
+-                videoShader = sys->exposureShader;
+         }
++        if (sys->exposureShader != NULL &&
++            D3D11_UpdateQuadEffects(vd, &sys->d3d_dev, &sys->picQuad, exp2f(stops), NULL))
++            videoShader = sys->exposureShader;
+     }
+ 
+     FLOAT blackRGBA[4] = {0.0f, 0.0f, 0.0f, 1.0f};
+@@ -2117,7 +2142,7 @@ static int Direct3D11CreateFormatResources(vout_display_t *vd, const video_forma
+     sys->pixel_shader_legacy = sys->legacy_shader;
+     hr = D3D11_CompilePixelShader(vd, &sys->hd3d, sys->pixel_shader_legacy, &sys->d3d_dev,
+                                   sys->picQuad.formatInfo, &sys->display, fmt->transfer, fmt->primaries,
+-                                  fmt->b_color_range_full, false,
++                                  fmt->b_color_range_full, D3D11_EFFECT_NONE,
+                                   &sys->picQuad.d3dpixelShader);
+     if (FAILED(hr))
+     {
+@@ -2251,7 +2276,7 @@ static int Direct3D11CreateGenericResources(vout_display_t *vd)
+     {
+         hr = D3D11_CompilePixelShader(vd, &sys->hd3d, sys->legacy_shader, &sys->d3d_dev,
+                                       sys->d3dregion_format, &sys->display, TRANSFER_FUNC_SRGB, COLOR_PRIMARIES_SRGB,
+-                                      true, false, &sys->pSPUPixelShader);
++                                      true, D3D11_EFFECT_NONE, &sys->pSPUPixelShader);
+         if (FAILED(hr))
+         {
+             if (sys->picQuad.d3dpixelShader)
+@@ -2331,6 +2356,12 @@ static void Direct3D11DestroyResources(vout_display_t *vd)
+     Direct3D11DestroyPool(vd);
+ 
+     D3D11_ReleaseQuad(&sys->picQuad);
++    if (sys->ultraShader)
++    {
++        ID3D11PixelShader_Release(sys->ultraShader);
++        sys->ultraShader = NULL;
++    }
++    sys->ultra_attempted = false;
+     if (sys->exposureShader != NULL)
+     {
+         ID3D11PixelShader_Release(sys->exposureShader);
+diff --git a/modules/video_output/win32/direct3d9.c b/modules/video_output/win32/direct3d9.c
+index 793cae5..2d28770 100644
+--- a/modules/video_output/win32/direct3d9.c
++++ b/modules/video_output/win32/direct3d9.c
+@@ -57,6 +57,7 @@
+ #include <d3dx9effect.h>
+ #endif
+ #include "../../video_chroma/d3d9_fmt.h"
++#include <d3dcompiler.h>
+ #include <dxvahd.h>
+ 
+ #include "common.h"
+@@ -132,6 +133,8 @@ struct vout_display_sys_t
+     d3d9_handle_t           hd3d;
+     HINSTANCE               hxdll;      /* handle of the opened d3d9x dll */
+     IDirect3DPixelShader9*  d3dx_shader;
++    IDirect3DPixelShader9*  ultra_shader;
++    bool                    ultra_attempted;
+     d3d9_device_t           d3d_dev;
+ 
+     UINT                    texture_width;
+@@ -273,7 +276,7 @@ static int Open(vlc_object_t *object)
+ 
+     sys->hxdll = Direct3D9LoadShaderLibrary();
+     if (!sys->hxdll)
+-        msg_Warn(object, "cannot load Direct3D9 Shader Library; HLSL pixel shading will be disabled.");
++        msg_Warn(object, "cannot load Direct3D9 Shader Library for custom shaders.");
+ 
+     sys->sys.use_desktop = var_CreateGetBool(vd, "video-wallpaper");
+     sys->reset_device = false;
+@@ -1265,7 +1268,8 @@ static void Direct3D9DestroyScene(vout_display_t *vd)
+     msg_Dbg(vd, "Direct3D9 scene released successfully");
+ }
+ 
+-static int Direct3D9CompileShader(vout_display_t *vd, const char *shader_source, size_t source_length)
++static int Direct3D9CompileShader(vout_display_t *vd, const char *shader_source,
++                                 size_t source_length, IDirect3DPixelShader9 **out)
+ {
+ #ifdef HAVE_D3DX9EFFECT_H
+     vout_display_sys_t *sys = vd->sys;
+@@ -1297,16 +1301,18 @@ static int Direct3D9CompileShader(vout_display_t *vd, const char *shader_source,
+ 
+     if (FAILED(hr)) {
+         msg_Warn(vd, "D3DXCompileShader Error (hr=0x%lX)", hr);
++        if (compiled_shader)
++            ID3DXBuffer_Release(compiled_shader);
+         if (error_msgs) {
+             msg_Warn(vd, "HLSL Compilation Error: %s", (char*)ID3DXBuffer_GetBufferPointer(error_msgs));
+             ID3DXBuffer_Release(error_msgs);
+-    }
++        }
+         return VLC_EGENERIC;
+     }
+ 
+     hr = IDirect3DDevice9_CreatePixelShader(sys->d3d_dev.dev,
+             ID3DXBuffer_GetBufferPointer(compiled_shader),
+-            &sys->d3dx_shader);
++            out);
+ 
+     if (compiled_shader)
+         ID3DXBuffer_Release(compiled_shader);
+@@ -1350,7 +1356,8 @@ static int Direct3D9CreateShaders(vout_display_t *vd)
+ 
+     if (shader_source_builtin) {
+         /* A builtin shader was selected. */
+-        int err = Direct3D9CompileShader(vd, shader_source_builtin, strlen(shader_source_builtin));
++        int err = Direct3D9CompileShader(vd, shader_source_builtin, strlen(shader_source_builtin),
++                                       &sys->d3dx_shader);
+         if (err)
+             goto error;
+     } else {
+@@ -1378,14 +1385,15 @@ static int Direct3D9CreateShaders(vout_display_t *vd)
+         ret = fread(shader_source_file, length, 1, fs);
+         if (ret != 1)
+             goto error;
+-        ret = Direct3D9CompileShader(vd, shader_source_file, length);
++        ret = Direct3D9CompileShader(vd, shader_source_file, length, &sys->d3dx_shader);
+         if (ret)
+             goto error;
+     }
+ 
+     free(selected_shader);
+     free(shader_source_file);
+-    fclose(fs);
++    if (fs)
++        fclose(fs);
+ 
+     return VLC_SUCCESS;
+ 
+@@ -1405,6 +1413,69 @@ static void Direct3D9DestroyShaders(vout_display_t *vd)
+     if (sys->d3dx_shader)
+         IDirect3DPixelShader9_Release(sys->d3dx_shader);
+     sys->d3dx_shader = NULL;
++    if (sys->ultra_shader)
++        IDirect3DPixelShader9_Release(sys->ultra_shader);
++    sys->ultra_shader = NULL;
++    sys->ultra_attempted = false;
++}
++
++/* Keep auxiliary taps inside the uploaded rectangle, especially during zoom.
++ * Smooth noise in flat areas and sample along the tangent of strong edges. */
++static const char ultra_source[] =
++    "sampler2D image : register(s0);\n"
++    "float4 stepXY : register(c0);\n"
++    "float4 bounds : register(c1);\n"
++    "float3 readRGB(float2 uv) {\n"
++    "    return tex2D(image, clamp(uv, bounds.xy, bounds.zw)).rgb;\n"
++    "}\n"
++    "float4 tap(float3 c, float3 n) {\n"
++    "    float3 delta = n-c;\n"
++    "    float weight = saturate(1.0-24.0*dot(delta,delta));\n"
++    "    return float4(n,1.0)*weight*weight;\n"
++    "}\n"
++    "float4 main(float2 uv : TEXCOORD0) : COLOR0 {\n"
++    "    float2 dx = stepXY.xz, dy = stepXY.zy;\n"
++    "    float3 c = readRGB(uv);\n"
++    "    float3 l = readRGB(uv-dx), r = readRGB(uv+dx);\n"
++    "    float3 t = readRGB(uv-dy), b = readRGB(uv+dy);\n"
++    "    float4 sum = 2.0*float4(c,1.0)+tap(c,l)+tap(c,r)+tap(c,t)+tap(c,b);\n"
++    "    sum += 0.5*(tap(c,readRGB(uv-dx-dy))+tap(c,readRGB(uv+dx-dy))\n"
++    "              + tap(c,readRGB(uv-dx+dy))+tap(c,readRGB(uv+dx+dy)));\n"
++    "    float3 lum = float3(0.299,0.587,0.114);\n"
++    "    float2 tangent = float2(dot(t-b,lum),dot(r-l,lum));\n"
++    "    float g2 = dot(tangent,tangent);\n"
++    "    float2 offset = 0.65*stepXY.xy*tangent*rsqrt(max(g2,0.0001));\n"
++    "    float3 aa = 0.5*(readRGB(uv-offset)+readRGB(uv+offset));\n"
++    "    return float4(lerp(sum.rgb/sum.a,aa,0.4*smoothstep(0.01,0.10,g2)),1.0);\n"
++    "}\n";
++
++static void CreateUltraShader(vout_display_t *vd)
++{
++    vout_display_sys_t *sys = vd->sys;
++    sys->ultra_attempted = true;
++    if (sys->hxdll && !Direct3D9CompileShader(vd, ultra_source, sizeof(ultra_source) - 1,
++                                              &sys->ultra_shader))
++        return;
++
++    /* Windows 8.1+ ships the compiler even without the legacy D3DX runtime. */
++    HMODULE dll = LoadLibraryExW(L"d3dcompiler_47.dll", NULL, LOAD_LIBRARY_SEARCH_SYSTEM32);
++    if (dll) {
++        pD3DCompile compile = (void *)GetProcAddress(dll, "D3DCompile");
++        ID3DBlob *code = NULL, *errors = NULL;
++        if (compile && SUCCEEDED(compile(ultra_source, sizeof(ultra_source) - 1,
++                  NULL, NULL, NULL, "main", "ps_3_0", 0, 0, &code, &errors)))
++            IDirect3DDevice9_CreatePixelShader(sys->d3d_dev.dev,
++                    ID3D10Blob_GetBufferPointer(code), &sys->ultra_shader);
++        if (errors) {
++            msg_Dbg(vd, "Ultra shader: %s", (char *)ID3D10Blob_GetBufferPointer(errors));
++            ID3D10Blob_Release(errors);
++        }
++        if (code)
++            ID3D10Blob_Release(code);
++        FreeLibrary(dll);
++    }
++    if (!sys->ultra_shader)
++        msg_Warn(vd, "Ultra shader unavailable on this Direct3D9 device");
+ }
+ 
+ /**
+@@ -1584,7 +1655,7 @@ static int Direct3D9ImportPicture(vout_display_t *vd,
+     /* */
+     region->texture = sys->d3dtex;
+     Direct3D9SetupVertices(region->vertex, &vd->sys->sys.rect_src, &vd->sys->sys.rect_src_clipped,
+-                           &vd->sys->sys.rect_dest_clipped, 255, vd->fmt.orientation);
++                           &vd->sys->sys.rect_dest_clipped, 255, sys->sys.view_orientation);
+     return VLC_SUCCESS;
+ }
+ 
+@@ -1720,7 +1791,7 @@ static void Direct3D9ImportSubpicture(vout_display_t *vd,
+ 
+ static int Direct3D9RenderRegion(vout_display_t *vd,
+                                 d3d_region_t *region,
+-                                bool use_pixel_shader)
++                                IDirect3DPixelShader9 *shader)
+ {
+     vout_display_sys_t *sys = vd->sys;
+ 
+@@ -1755,23 +1826,31 @@ static int Direct3D9RenderRegion(vout_display_t *vd,
+         return -1;
+     }
+ 
+-    if (sys->d3dx_shader) {
+-        if (use_pixel_shader)
+-        {
+-            hr = IDirect3DDevice9_SetPixelShader(d3ddev, sys->d3dx_shader);
+-            float shader_data[4] = { region->width, region->height, 0, 0 };
+-            hr = IDirect3DDevice9_SetPixelShaderConstantF(d3ddev, 0, shader_data, 1);
++    if (sys->d3dx_shader || sys->ultra_shader) {
++        hr = IDirect3DDevice9_SetPixelShader(d3ddev, shader);
++        if (FAILED(hr)) {
++            msg_Dbg(vd, "Failed IDirect3DDevice9_SetPixelShader: 0x%lX", hr);
++            return -1;
++        }
++        if (shader) {
++            float data[8] = { region->width, region->height };
++            unsigned registers = 1;
++            if (shader == sys->ultra_shader) {
++                const RECT r = sys->sys.rect_src_clipped;
++                data[0] = 1.f / sys->texture_width;
++                data[1] = 1.f / sys->texture_height;
++                data[4] = (r.left + .5f) * data[0];
++                data[5] = (r.top + .5f) * data[1];
++                data[6] = (r.right - .5f) * data[0];
++                data[7] = (r.bottom - .5f) * data[1];
++                registers = 2;
++            }
++            hr = IDirect3DDevice9_SetPixelShaderConstantF(d3ddev, 0, data, registers);
+             if (FAILED(hr)) {
+                 msg_Dbg(vd, "Failed IDirect3DDevice9_SetPixelShaderConstantF: 0x%lX", hr);
+                 return -1;
+             }
+         }
+-        else /* Disable any existing pixel shader. */
+-            hr = IDirect3DDevice9_SetPixelShader(d3ddev, NULL);
+-        if (FAILED(hr)) {
+-            msg_Dbg(vd, "Failed IDirect3DDevice9_SetPixelShader: 0x%lX", hr);
+-            return -1;
+-        }
+     }
+ 
+     // Render the vertex buffer contents
+@@ -1823,6 +1902,11 @@ static void Direct3D9RenderScene(vout_display_t *vd,
+         sys->clear_scene = false;
+     }
+ 
++    const bool ultra = var_GetBool(vd->obj.parent, "video-view-ultra") &&
++                       !var_GetBool(vd->obj.parent, "dvd-menu-domain");
++    if (ultra && !sys->ultra_attempted)
++        CreateUltraShader(vd);
++
+     // Begin the scene
+     hr = IDirect3DDevice9_BeginScene(d3ddev);
+     if (FAILED(hr)) {
+@@ -1830,14 +1914,15 @@ static void Direct3D9RenderScene(vout_display_t *vd,
+         return;
+     }
+ 
+-    Direct3D9RenderRegion(vd, picture, true);
++    Direct3D9RenderRegion(vd, picture, ultra && sys->ultra_shader ? sys->ultra_shader
++                                                                 : sys->d3dx_shader);
+ 
+     if (subpicture_count > 0)
+         IDirect3DDevice9_SetRenderState(d3ddev, D3DRS_ALPHABLENDENABLE, TRUE);
+     for (int i = 0; i < subpicture_count; i++) {
+         d3d_region_t *r = &subpicture[i];
+         if (r->texture)
+-            Direct3D9RenderRegion(vd, r, false);
++            Direct3D9RenderRegion(vd, r, NULL);
+     }
+     if (subpicture_count > 0)
+         IDirect3DDevice9_SetRenderState(d3ddev, D3DRS_ALPHABLENDENABLE, FALSE);
+diff --git a/modules/video_output/win32/events.c b/modules/video_output/win32/events.c
+index a236911..7853b9c 100644
+--- a/modules/video_output/win32/events.c
++++ b/modules/video_output/win32/events.c
+@@ -66,6 +66,7 @@ struct inspection
+     bool changed;
+     input_item_t *item;
+     video_inspection_t view;
++    float default_exposure;
+     enum inspection_drag drag;
+     bool captured; /* only accessed by the window thread */
+     RECT bounds; /* source dimensions in display orientation */
+@@ -361,7 +362,7 @@ static RECT FitInspectionRegion(const struct inspection *inspection,
+ 
+ static void ResetInspection(struct inspection *inspection)
+ {
+-    inspection->view = (video_inspection_t){ .mode = INSPECTION_FIT };
++    inspection->view.mode = INSPECTION_FIT;
+     inspection->drag = INSPECTION_IDLE;
+     inspection->viewport = inspection->bounds;
+ }
+@@ -403,6 +404,10 @@ static int InspectionInputChanged(vlc_object_t *vout, const char *name,
+         if (item != NULL)
+         {
+             input_item_GetVideoInspection(item, &inspection->view);
++            var_SetBool(vout, "video-view-ultra", inspection->view.ultra);
++            if (var_Type(vout, "d3d11-exposure") == VLC_VAR_FLOAT)
++                var_SetFloat(vout, "d3d11-exposure", inspection->view.exposure_set
++                             ? inspection->view.exposure : inspection->default_exposure);
+             inspection->changed = true;
+         }
+     }
+@@ -430,6 +435,99 @@ static bool CanStartInspection(event_thread_t *event)
+            !var_GetBool(event->vd->obj.parent, "dvd-menu-domain");
+ }
+ 
++/* The two low bits reflect the source axes, before transposition. Compose
++ * with the file's metadata, leaving the decoder's format untouched. */
++static video_orientation_t ViewOrientation(video_orientation_t base,
++                                           const video_inspection_t *view)
++{
++    unsigned flips = view->flips;
++    if (ORIENT_IS_SWAP(base))
++        flips = ((flips & 1) << 1) | (flips >> 1);
++    unsigned orientation = base ^ flips;
++    for (unsigned i = 0; i < view->turns; ++i)
++        orientation ^= ORIENT_IS_SWAP(orientation) ? ORIENT_ROTATED_270 : ORIENT_ROTATED_90;
++    return orientation;
++}
++
++/* Map a selection back into unmodified coordinates, then into the new
++ * orientation. This keeps the selected subject centred after a turn. */
++static void ReorientSelection(video_inspection_t *view, video_orientation_t from,
++                              video_orientation_t to)
++{
++    if (from == to || view->mode == INSPECTION_FIT)
++        return;
++    const double x = ORIENT_IS_SWAP(from) ? view->center_y : view->center_x;
++    const double y = ORIENT_IS_SWAP(from) ? view->center_x : view->center_y;
++    const double u = ((from ^ to) & 1) ? 1.0 - x : x;
++    const double v = ((from ^ to) & 2) ? 1.0 - y : y;
++    view->center_x = ORIENT_IS_SWAP(to) ? v : u;
++    view->center_y = ORIENT_IS_SWAP(to) ? u : v;
++    if (ORIENT_IS_SWAP(from ^ to))
++    {
++        const double width = view->width;
++        view->width = view->height;
++        view->height = width;
++    }
++}
++
++static int ViewCommand(vlc_object_t *vout, const char *name, vlc_value_t old,
++                       vlc_value_t value, void *opaque)
++{
++    VLC_UNUSED(name); VLC_UNUSED(old);
++    event_thread_t *event = opaque;
++    struct inspection *inspection = &event->inspection;
++    video_inspection_t *view = &inspection->view;
++    vlc_mutex_lock(&event->lock);
++    if (inspection->item == NULL || (value.i_int != ACTIONID_VIEW_ULTRA &&
++        (event->use_desktop || var_GetBool(vout, "dvd-menu-domain") ||
++         event->vd->source.projection_mode != PROJECTION_MODE_RECTANGULAR)))
++    {
++        vlc_mutex_unlock(&event->lock);
++        return VLC_EGENERIC;
++    }
++
++    const video_orientation_t before = ViewOrientation(ORIENT_NORMAL, view);
++    switch (value.i_int)
++    {
++        case ACTIONID_VIEW_ROTATE_CW:    view->turns = (view->turns + 1) % 4; break;
++        case ACTIONID_VIEW_ROTATE_CCW:   view->turns = (view->turns + 3) % 4; break;
++        case ACTIONID_VIEW_ROTATE_RESET: view->turns = 0; break;
++        case ACTIONID_VIEW_FLIP_H: view->flips ^= (view->turns & 1) ? 2 : 1; break;
++        case ACTIONID_VIEW_FLIP_V: view->flips ^= (view->turns & 1) ? 1 : 2; break;
++        case ACTIONID_VIEW_FLIP_RESET: view->flips = 0; break;
++        case ACTIONID_EXPOSURE_DOWN:
++        case ACTIONID_EXPOSURE_RESET:
++        case ACTIONID_EXPOSURE_UP:
++            if (var_Type(vout, "d3d11-exposure") == VLC_VAR_FLOAT)
++            {
++                float ev = var_GetFloat(vout, "d3d11-exposure");
++                ev = value.i_int == ACTIONID_EXPOSURE_RESET ? 0.f :
++                     ev + (value.i_int == ACTIONID_EXPOSURE_UP ? .25f : -.25f);
++                var_SetFloat(vout, "d3d11-exposure", ev);
++                view->exposure = var_GetFloat(vout, "d3d11-exposure");
++                view->exposure_set = true;
++            }
++            break;
++        case ACTIONID_VIEW_ULTRA:
++            view->ultra = !view->ultra;
++            var_SetBool(vout, "video-view-ultra", view->ultra);
++            break;
++        default:
++            vlc_mutex_unlock(&event->lock);
++            return VLC_EGENERIC;
++    }
++    const video_orientation_t after = ViewOrientation(ORIENT_NORMAL, view);
++    if (before != after)
++    {
++        ReorientSelection(view, before, after);
++        inspection->drag = INSPECTION_IDLE;
++        inspection->changed = true;
++    }
++    SaveInspection(inspection);
++    vlc_mutex_unlock(&event->lock);
++    return VLC_SUCCESS;
++}
++
+ static int InspectionCommand(vlc_object_t *object, const char *name,
+                              vlc_value_t old_value, vlc_value_t new_value,
+                              void *opaque)
+@@ -473,6 +571,16 @@ void EventThreadEnableInspection(event_thread_t *event)
+         var_Destroy(vout, "video-inspection-native");
+         return;
+     }
++    if (var_Create(vout, "video-view-ultra", VLC_VAR_BOOL) != VLC_SUCCESS)
++        goto error;
++    if (var_Create(vout, "video-view-command", VLC_VAR_INTEGER) != VLC_SUCCESS)
++    {
++        var_Destroy(vout, "video-view-ultra");
++        goto error;
++    }
++    if (var_Type(vout, "d3d11-exposure") == VLC_VAR_FLOAT)
++        event->inspection.default_exposure = var_GetFloat(vout, "d3d11-exposure");
++    var_AddCallback(vout, "video-view-command", ViewCommand, event);
+     var_AddCallback(vout, "video-inspection-native", InspectionCommand, event);
+     var_AddCallback(vout, "video-inspection-reset", InspectionCommand, event);
+     var_AddCallback(vout, "video-inspection-input", InspectionInputChanged, event);
+@@ -481,6 +589,11 @@ void EventThreadEnableInspection(event_thread_t *event)
+     event->inspection.enabled = true;
+     event->inspection.changed = true;
+     vlc_mutex_unlock(&event->lock);
++    return;
++error:
++    var_Destroy(vout, "video-inspection-input");
++    var_Destroy(vout, "video-inspection-reset");
++    var_Destroy(vout, "video-inspection-native");
+ }
+ 
+ bool EventThreadInspectionChanged(event_thread_t *event, bool fullscreen, bool rectangular)
+@@ -505,6 +618,17 @@ bool EventThreadPlaceInspection(event_thread_t *event, const video_format_t *sou
+         return false;
+     }
+ 
++    bool transformed = false;
++    if ((inspection->view.turns || inspection->view.flips) &&
++        !var_GetBool(event->vd->obj.parent, "dvd-menu-domain") &&
++        source->projection_mode == PROJECTION_MODE_RECTANGULAR)
++    {
++        *crop = *source;
++        crop->orientation = ViewOrientation(source->orientation, &inspection->view);
++        source = crop;
++        vout_display_PlacePicture(place, source, cfg, false);
++        transformed = true;
++    }
+     const bool swap = ORIENT_IS_SWAP(source->orientation);
+     const RECT bounds = { 0, 0,
+         swap ? source->i_visible_height : source->i_visible_width,
+@@ -557,7 +681,7 @@ bool EventThreadPlaceInspection(event_thread_t *event, const video_format_t *sou
+         inspection->drag = INSPECTION_IDLE;
+ 
+     inspection->place = *place;
+-    const bool active = inspection->applied;
++    const bool active = inspection->applied || transformed;
+     vlc_mutex_unlock(&event->lock);
+     return active;
+ }
+@@ -932,6 +1056,9 @@ static void *EventThread( void *p_this )
+                 }
+ 
+                 /* Bit 30 identifies a key that was already down. */
++                if( (i_key == 'r' || i_key == 'y' || i_key == 'q' || i_key == '2') &&
++                    (msg.lParam & (1L << 30)) )
++                    break;
+                 if( i_key == KEY_ESC && ((msg.lParam & (1L << 30)) ||
+                     !IsWindowEnabled( GetAncestor( msg.hwnd, GA_ROOT ) )) )
+                     break;
+@@ -954,6 +1081,15 @@ static void *EventThread( void *p_this )
+             const SHORT alt = GetFocus() ? GetKeyState( VK_MENU ) : GetAsyncKeyState( VK_MENU );
+             if( alt & 0x8000 )
+                 modifiers |= KEY_MODIFIER_ALT;
++            if( !modifiers )
++            {
++                if( GetAsyncKeyState('R') & 0x8000 )
++                    modifiers = KEY_MODIFIER_ROTATE;
++                else if( GetAsyncKeyState('Y') & 0x8000 )
++                    modifiers = KEY_MODIFIER_FLIP;
++                else if( (GetAsyncKeyState('2') | GetAsyncKeyState(VK_NUMPAD2)) & 0x8000 )
++                    modifiers = KEY_MODIFIER_EXPOSURE;
++            }
+             if( modifiers != wheel_modifiers )
+             {
+                 wheel_delta = 0;
+@@ -1123,12 +1259,15 @@ void EventThreadDestroy( event_thread_t *p_event )
+     if (p_event->inspection.enabled)
+     {
+         vlc_object_t *vout = p_event->vd->obj.parent;
++        var_DelCallback(vout, "video-view-command", ViewCommand, p_event);
+         var_DelCallback(vout, "video-inspection-native", InspectionCommand, p_event);
+         var_DelCallback(vout, "video-inspection-reset", InspectionCommand, p_event);
+         var_DelCallback(vout, "video-inspection-input", InspectionInputChanged, p_event);
+         var_Destroy(vout, "video-inspection-native");
+         var_Destroy(vout, "video-inspection-reset");
+         var_Destroy(vout, "video-inspection-input");
++        var_Destroy(vout, "video-view-command");
++        var_Destroy(vout, "video-view-ultra");
+         if (p_event->inspection.item != NULL)
+             input_item_Release(p_event->inspection.item);
+     }
+diff --git a/modules/video_output/win32/wingdi.c b/modules/video_output/win32/wingdi.c
+index 0f65f86..ddad3a0 100644
+--- a/modules/video_output/win32/wingdi.c
++++ b/modules/video_output/win32/wingdi.c
+@@ -32,6 +32,7 @@
+ #include <assert.h>
+ 
+ #include <vlc_common.h>
++#include <vlc_arrays.h>
+ #include <vlc_plugin.h>
+ #include <vlc_vout_display.h>
+ 
+@@ -67,6 +68,10 @@ struct vout_display_sys_t
+     /* Our offscreen bitmap and its framebuffer */
+     HDC        off_dc;
+     HBITMAP    off_bitmap;
++    HDC        clean_dc;
++    HBITMAP    clean_bitmap;
++    uint32_t  *clean_pixels;
++    bool       clean_failed;
+ 
+     struct
+     {
+@@ -149,6 +154,97 @@ static picture_pool_t *Pool(vout_display_t *vd, unsigned count)
+     return vd->sys->sys.pool;
+ }
+ 
++static void ReleaseCleanBitmap(vout_display_sys_t *sys)
++{
++    if (sys->clean_dc)
++        DeleteDC(sys->clean_dc);
++    if (sys->clean_bitmap)
++        DeleteObject(sys->clean_bitmap);
++    sys->clean_dc = NULL;
++    sys->clean_bitmap = NULL;
++    sys->clean_pixels = NULL;
++}
++
++/* GDI has no shader support. On standard 32-bit desktops, use a separate
++ * top-down DIB for SD/HD cleanup so pausing or toggling never accumulates
++ * smoothing in the picture pool. Bound CPU work and storage for larger clips. */
++static HDC CleanVideo(vout_display_sys_t *sys, const picture_t *picture)
++{
++    const int width = sys->bitmapinfo.bmiHeader.biWidth;
++    const int height = -sys->bitmapinfo.bmiHeader.biHeight;
++    if (sys->i_depth != 32 || sys->clean_failed || width < 3 || height < 3 ||
++        (int64_t)width * height > 1920 * 1080 ||
++        !picture->p[0].p_pixels || picture->p[0].i_lines < height ||
++        picture->p[0].i_pitch != width * 4)
++        return sys->off_dc;
++    if (!sys->clean_dc) {
++        void *bits = NULL;
++        sys->clean_bitmap = CreateDIBSection(sys->off_dc, &sys->bitmapinfo,
++                                            DIB_RGB_COLORS, &bits, NULL, 0);
++        if (sys->clean_bitmap)
++            sys->clean_dc = CreateCompatibleDC(sys->off_dc);
++        if (!bits || !sys->clean_dc || !SelectObject(sys->clean_dc, sys->clean_bitmap)) {
++            ReleaseCleanBitmap(sys);
++            sys->clean_failed = true;
++            return sys->off_dc;
++        }
++        sys->clean_pixels = bits;
++    }
++
++    GdiFlush();
++    const uint32_t *src = (const uint32_t *)picture->p[0].p_pixels;
++    const int offset[] = { -1, 1, -width, width };
++    uint32_t *dst = sys->clean_pixels;
++    memcpy(dst, src, width * sizeof(*src));
++    for (int y = 1; y < height - 1; ++y) {
++        src += width;
++        dst += width;
++        dst[0] = src[0];
++        dst[width - 1] = src[width - 1];
++        for (int x = 1; x < width - 1; ++x) {
++            const uint32_t c = src[x];
++            /* Reject neighbours across colour edges. Sum red and blue in
++             * independent 16-bit lanes and round the four-tap average. */
++            unsigned rb = (c & 0xff00ff) * 4 + 0x040004;
++            unsigned g = (c & 0xff00) * 4 + 0x0400;
++            for (unsigned i = 0; i < ARRAY_SIZE(offset); ++i) {
++                uint32_t p = src[x + offset[i]];
++                if (abs((int)(p & 255) - (int)(c & 255)) +
++                    abs((int)((p >> 8) & 255) - (int)((c >> 8) & 255)) +
++                    abs((int)((p >> 16) & 255) - (int)((c >> 16) & 255)) > 72)
++                    p = c;
++                rb += p & 0xff00ff;
++                g += p & 0xff00;
++            }
++            dst[x] = ((rb >> 3) & 0xff00ff) | ((g >> 3) & 0xff00);
++        }
++    }
++    memcpy(dst + width, src + width, width * sizeof(*src));
++    return sys->clean_dc;
++}
++
++static bool DrawOriented(HDC dst, LONG x, LONG y, LONG w, LONG h,
++                         HDC src, RECT crop, video_orientation_t orientation)
++{
++    /* PlgBlt takes the destinations of the top-left, top-right and
++     * bottom-left source corners in that order. */
++    static const unsigned char order[8][3] = {
++        [ORIENT_NORMAL] = { 0, 1, 3 },
++        [ORIENT_HFLIPPED] = { 1, 0, 2 },
++        [ORIENT_VFLIPPED] = { 3, 2, 0 },
++        [ORIENT_ROTATED_180] = { 2, 3, 1 },
++        [ORIENT_ROTATED_90] = { 1, 2, 0 },
++        [ORIENT_ROTATED_270] = { 3, 0, 2 },
++        [ORIENT_TRANSPOSED] = { 0, 3, 1 },
++        [ORIENT_ANTI_TRANSPOSED] = { 2, 1, 3 },
++    };
++    const POINT corners[] = { {x,y}, {x+w,y}, {x+w,y+h}, {x,y+h} };
++    const unsigned char *indices = order[orientation];
++    const POINT points[] = { corners[indices[0]], corners[indices[1]], corners[indices[2]] };
++    return PlgBlt(dst, points, src, crop.left, crop.top, crop.right - crop.left,
++                  crop.bottom - crop.top, NULL, 0, 0);
++}
++
+ static void Display(vout_display_t *vd, picture_t *picture, subpicture_t *subpicture)
+ {
+     vout_display_sys_t *sys = vd->sys;
+@@ -163,14 +259,24 @@ static void Display(vout_display_t *vd, picture_t *picture, subpicture_t *subpic
+     HDC hdc = GetDC(sys->sys.hvideownd);
+ 
+     if (hdc != NULL) {
+-        if (dst_width != src_width || dst_height != src_height) {
+-            SetStretchBltMode(hdc, COLORONCOLOR);
+-            StretchBlt(hdc, dst_x, dst_y, dst_width, dst_height,
+-                       sys->off_dc, source.left, source.top, src_width, src_height,
+-                       SRCCOPY);
++        const bool ultra = var_GetBool(vd->obj.parent, "video-view-ultra") &&
++                           !var_GetBool(vd->obj.parent, "dvd-menu-domain");
++        HDC src = ultra ? CleanVideo(sys, picture) : sys->off_dc;
++        if (!ultra && sys->clean_dc)
++            ReleaseCleanBitmap(sys);
++        const video_orientation_t orientation = sys->sys.view_orientation;
++        if (dst_width != src_width || dst_height != src_height || orientation != ORIENT_NORMAL) {
++            SetStretchBltMode(hdc, ultra ? HALFTONE : COLORONCOLOR);
++            if (ultra)
++                SetBrushOrgEx(hdc, 0, 0, NULL);
++            if (orientation == ORIENT_NORMAL ||
++                !DrawOriented(hdc, dst_x, dst_y, dst_width, dst_height, src, source, orientation))
++                StretchBlt(hdc, dst_x, dst_y, dst_width, dst_height,
++                           src, source.left, source.top, src_width, src_height,
++                           SRCCOPY);
+         } else {
+             BitBlt(hdc, dst_x, dst_y, dst_width, dst_height,
+-                   sys->off_dc, source.left, source.top,
++                   src, source.left, source.top,
+                    SRCCOPY);
+         }
+         ReleaseDC(sys->sys.hvideownd, hdc);
+@@ -327,6 +433,7 @@ static void Clean(vout_display_t *vd)
+ {
+     vout_display_sys_t *sys = vd->sys;
+ 
++    ReleaseCleanBitmap(sys);
+     if (sys->sys.pool)
+         picture_pool_Release(sys->sys.pool);
+     sys->sys.pool = NULL;
+diff --git a/src/libvlc-module.c b/src/libvlc-module.c
+index 2255d6f..69d8518 100644
+--- a/src/libvlc-module.c
++++ b/src/libvlc-module.c
+@@ -2417,7 +2417,11 @@ vlc_module_begin ()
+ #   define KEY_SUBSYNC_RESET      "Ctrl+Shift+k"
+ #   define KEY_AUDIODELAY_UP      "k"
+ #   define KEY_AUDIODELAY_DOWN    "j"
++#ifdef _WIN32
++#   define KEY_RANDOM             NULL
++#else
+ #   define KEY_RANDOM             "r"
++#endif
+ #   define KEY_LOOP               "l"
+ 
+ #   define KEY_AUDIO_TRACK        "b"
+@@ -2558,12 +2562,12 @@ vlc_module_begin ()
+              NAV_RIGHT_KEY_LONGTEXT, true )
+ 
+ #ifdef _WIN32
+-    add_key( "key-exposure-down", "Alt+Mouse Wheel Down", N_("Decrease video exposure"),
+-             N_("Decrease Direct3D11 video exposure by one quarter stop."), false )
+-    add_key( "key-exposure-up", "Alt+Mouse Wheel Up", N_("Increase video exposure"),
+-             N_("Increase Direct3D11 video exposure by one quarter stop."), false )
++    add_key( "key-exposure-down", NULL, N_("Decrease video exposure"),
++             N_("Hold 2 and scroll down for a quarter stop less exposure."), false )
++    add_key( "key-exposure-up", NULL, N_("Increase video exposure"),
++             N_("Hold 2 and scroll up for a quarter stop more exposure."), false )
+     add_key( "key-exposure-reset", "Alt+0", N_("Reset video exposure"),
+-             N_("Reset Direct3D11 video exposure to zero stops."), false )
++             N_("Double-tap 2 to reset Direct3D11 exposure."), false )
+ #endif
+     add_key( "key-angle-next", KEY_DVD_ANGLE_NEXT, ANGLE_NEXT_TEXT,
+              ANGLE_NEXT_LONGTEXT, false )
+@@ -2695,6 +2699,14 @@ vlc_module_begin ()
+              N_("Clear fullscreen inspection zoom"), false )
+     add_key( "key-zoom-native-pixels", "1", N_("Show video at 100% pixel size"),
+              N_("Use one screen pixel per video pixel in fullscreen"), false )
++    add_key( "key-view-rotate-cw", NULL, N_("Rotate video clockwise by 90 degrees"), NULL, false )
++    add_key( "key-view-rotate-ccw", NULL, N_("Rotate video counterclockwise by 90 degrees"), NULL, false )
++    add_key( "key-view-rotate-reset", NULL, N_("Reset video rotation"), NULL, false )
++    add_key( "key-view-flip-h", NULL, N_("Flip video horizontally"), NULL, false )
++    add_key( "key-view-flip-v", NULL, N_("Flip video vertically"), NULL, false )
++    add_key( "key-view-flip-reset", NULL, N_("Reset video flips"), NULL, false )
++    add_key( "key-view-ultra", "q", N_("Toggle Ultra video enhancement"),
++             N_("Reduce noise and smooth edges for the current video."), false )
+ #endif
+ 
+     set_section ( N_("Jump sizes" ), NULL )
+diff --git a/src/misc/actions.c b/src/misc/actions.c
+index 62f742c..60d9728 100644
+--- a/src/misc/actions.c
++++ b/src/misc/actions.c
+@@ -369,6 +369,15 @@ static const struct name2action
+     { "uncrop-right", ACTIONID_UNCROP_RIGHT, },
+     { "uncrop-top", ACTIONID_UNCROP_TOP, },
+     { "unzoom", ACTIONID_UNZOOM, },
++#ifdef _WIN32
++    { "view-flip-h", ACTIONID_VIEW_FLIP_H, },
++    { "view-flip-reset", ACTIONID_VIEW_FLIP_RESET, },
++    { "view-flip-v", ACTIONID_VIEW_FLIP_V, },
++    { "view-rotate-ccw", ACTIONID_VIEW_ROTATE_CCW, },
++    { "view-rotate-cw", ACTIONID_VIEW_ROTATE_CW, },
++    { "view-rotate-reset", ACTIONID_VIEW_ROTATE_RESET, },
++    { "view-ultra", ACTIONID_VIEW_ULTRA, },
++#endif
+     { "viewpoint-fov-in", ACTIONID_VIEWPOINT_FOV_IN, },
+     { "viewpoint-fov-out", ACTIONID_VIEWPOINT_FOV_OUT, },
+     { "viewpoint-roll-anticlock", ACTIONID_VIEWPOINT_ROLL_ANTICLOCK, },
+@@ -410,6 +419,8 @@ struct vlc_actions_t
+     void *global_map; /* Grabbed/global key map */
+ #ifdef _WIN32
+     vlc_tick_t last_escape;
++    vlc_tick_t last_view_tap;
++    unsigned view_key;
+ #endif
+     const char *ppsz_keys[];
+ };
+@@ -468,6 +479,40 @@ static int vlc_local_key_to_action (vlc_object_t *obj, const char *varname,
+     }
+     else
+         as->last_escape = VLC_TICK_INVALID;
++
++    /* A wheel event consumes the tap. Holding a modifier while scrolling
++     * cannot accidentally become the first half of a double tap. */
++    unsigned key = curkey.i_int;
++    if (key == 'r' || key == 'y' || key == '2')
++    {
++        const vlc_tick_t now = mdate ();
++        if (as->view_key == key && now - as->last_view_tap <= CLOCK_FREQ * 2 / 5)
++        {
++            as->view_key = 0;
++            return var_SetInteger (obj, "key-action",
++                   key == 'r' ? ACTIONID_VIEW_ROTATE_RESET :
++                   key == 'y' ? ACTIONID_VIEW_FLIP_RESET : ACTIONID_EXPOSURE_RESET);
++        }
++        as->last_view_tap = now;
++        as->view_key = key;
++        return VLC_SUCCESS; /* Overrides an old key-random=r binding. */
++    }
++    as->view_key = 0;
++    switch (key)
++    {
++        case KEY_MODIFIER_ROTATE | KEY_MOUSEWHEELUP:
++            return var_SetInteger (obj, "key-action", ACTIONID_VIEW_ROTATE_CW);
++        case KEY_MODIFIER_ROTATE | KEY_MOUSEWHEELDOWN:
++            return var_SetInteger (obj, "key-action", ACTIONID_VIEW_ROTATE_CCW);
++        case KEY_MODIFIER_FLIP | KEY_MOUSEWHEELUP:
++            return var_SetInteger (obj, "key-action", ACTIONID_VIEW_FLIP_V);
++        case KEY_MODIFIER_FLIP | KEY_MOUSEWHEELDOWN:
++            return var_SetInteger (obj, "key-action", ACTIONID_VIEW_FLIP_H);
++        case KEY_MODIFIER_EXPOSURE | KEY_MOUSEWHEELUP:
++            return var_SetInteger (obj, "key-action", ACTIONID_EXPOSURE_UP);
++        case KEY_MODIFIER_EXPOSURE | KEY_MOUSEWHEELDOWN:
++            return var_SetInteger (obj, "key-action", ACTIONID_EXPOSURE_DOWN);
++    }
+ #endif
+     return vlc_filtered_key_to_action (obj, varname, prevkey, curkey, &as->map);
+ }
+@@ -573,6 +618,8 @@ int libvlc_InternalActionsInit (libvlc_int_t *libvlc)
+     as->global_map = NULL;
+ #ifdef _WIN32
+     as->last_escape = VLC_TICK_INVALID;
++    as->view_key = 0;
++    as->last_view_tap = VLC_TICK_INVALID;
+ #endif
+ 
+     var_Create (obj, "key-pressed", VLC_VAR_INTEGER);
+diff --git a/src/playlist/thread.c b/src/playlist/thread.c
+index 7cefab9..367a758 100644
+--- a/src/playlist/thread.c
++++ b/src/playlist/thread.c
+@@ -204,6 +204,15 @@ static bool PlayItem( playlist_t *p_playlist, playlist_item_t *p_item,
+ 
+     msg_Dbg( p_playlist, "creating new input thread" );
+ 
++#ifdef _WIN32
++    /* A playlist entry may be reused after watching a different video.
++     * Only continuing the same entry should restore its display controls. */
++    if( p_item != get_current_status_item( p_playlist ) && p_item->i_nb_played )
++    {
++        const video_inspection_t original = { .mode = INSPECTION_FIT };
++        input_item_SetVideoInspection( p_input, &original );
++    }
++#endif
+     p_item->i_nb_played++;
+     set_current_status_item( p_playlist, p_item );
+     p_renderer = p_sys->p_renderer;
+-- 
+2.56.1
+

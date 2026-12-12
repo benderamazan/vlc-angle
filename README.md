@@ -10,10 +10,32 @@ Ova verzija je zasnovana na VLC-u 3.0 i dodaje promenu ugla i poboljšanja DVD n
 |---|---|
 | **U** | sledeći ugao (1 → 2 → 3 → 1), na ekranu piše `Angle 2/3` |
 
-U je taster koji VLC inače ne koristi ni na Macu ni na Windows-u; svi ostali
-tasteri su isti kao u običnom VLC-u. Taster se menja u *Preferences › Hotkeys*
-(„Next DVD angle“). Podešavanje *DVD angle* (Preferences › Show All ›
-Input/Codecs › Access modules › DVD with menus) sada stvarno bira početni ugao.
+Prečicu **U** možeš da promeniš u *Preferences › Hotkeys* pod „Next DVD angle“.
+Početni ugao biraš u *Preferences › Show All › Input/Codecs › Access modules › DVD with menus › DVD angle*.
+
+## Komande za Windows
+
+Dok video ide u prozoru ili preko celog ekrana, drži taster i okreni točkić miša.
+Dva brza pritiska istog tastera poništavaju samo njegov efekat.
+
+| Taster | Skrol gore | Skrol dole | Dva pritiska |
+|---|---|---|---|
+| **R** | 90° udesno | 90° ulevo | Vrati početnu rotaciju |
+| **Y** | Obrni gore i dole | Obrni levo i desno | Poništi oba preslikavanja |
+| **2** | +0,25 EV | −0,25 EV | Vrati ekspoziciju na 0 EV |
+
+**Q** uključuje ili isključuje Ultra. Na Direct3D 11 i Direct3D 9 filter ublažava
+šum i nazubljene ivice. WinGDI koristi jednostavnije skaliranje i ublažava šum
+na 32-bitnom prikazu do 2.073.600 piksela. Za ekspoziciju koristi Direct3D 11
+sa hardverskim prikazom titlova. Za reset ekspozicije radi i **Alt+0**.
+Komande su dostupne i iz menija *Video*. Nasumičan redosled biraš na donjoj traci.
+
+Podešavanja ostaju kad se klip ponavlja. Sledeći klip kreće bez efekata.
+Na DVD-u se primenjuju tokom naslova, dok se meni prikazuje u izvornom položaju.
+Naziv klipa se podrazumevano vidi dve sekunde samo pri otvaranju.
+
+**←** i **→** listaju lokalne video-fajlove u krug. Redosled je po imenu kada
+pokreneš plejer. Na donjoj traci možeš da izabereš sortiranje po datumu izmene.
 
 ## DVD meniji
 

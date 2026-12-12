@@ -1,4 +1,4 @@
-name: Check startup, title sizing, duration and automatic loops on Windows
+name: Reproduce the original fullscreen Story overzoom
 on:
   push:
     branches: [codex/windows-controls-validation]
@@ -10,7 +10,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        test: [startup, direct3d11, wingdi, loops]
+        test: [direct3d11, wingdi]
     runs-on: windows-latest
     timeout-minutes: 6
     steps:
@@ -32,11 +32,5 @@ jobs:
           $archive = Get-ChildItem -Path package -Filter '*.zip' | Select-Object -First 1
           Expand-Archive -LiteralPath $archive.FullName -DestinationPath player
           $exe = Get-ChildItem -Path player -Filter 'vlc.exe' -Recurse | Select-Object -First 1
-          if ('${{ matrix.test }}' -eq 'startup') {
-            python tests/check_windows_startup.py $exe.FullName
-          } elseif ('${{ matrix.test }}' -eq 'loops') {
-            python tests/check_windows_loop_title.py $exe.FullName tests/loop-title.mp4.gz --mode all
-          } else {
-            python tests/check_windows_title.py $exe.FullName tests --output ${{ matrix.test }}
-          }
+          python tests/check_windows_portrait_zoom.py $exe.FullName tests/portrait-zoom.mp4.gz --output ${{ matrix.test }} --legacy
           exit $LASTEXITCODE

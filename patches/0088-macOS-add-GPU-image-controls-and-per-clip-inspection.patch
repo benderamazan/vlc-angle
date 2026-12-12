@@ -1,0 +1,963 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: VLC Angle <dev@localhost>
+Date: Sat, 12 Dec 2026 20:24:13 +0100
+Subject: [PATCH 88/89] macOS: add GPU image controls and per-clip inspection
+ to both displays
+
+---
+ modules/video_output/Makefile.am              |   1 +
+ modules/video_output/caopengllayer.m          |   5 +
+ modules/video_output/mac_review.h             | 234 ++++++++++++++++++
+ modules/video_output/mac_review_gesture.h     |  10 +
+ modules/video_output/macosx.m                 |   5 +
+ modules/video_output/opengl/converter.h       |   6 +
+ .../video_output/opengl/fragment_shaders.c    | 199 ++++++++++++++-
+ modules/video_output/opengl/internal.h        |   4 +
+ modules/video_output/opengl/vout_helper.c     | 153 +++++++++++-
+ modules/video_output/opengl/vout_helper.h     |  11 +
+ src/libvlc-module.c                           |   2 +-
+ src/playlist/thread.c                         |   2 +-
+ src/video_output/video_output.c               |   2 +-
+ src/video_output/video_text.c                 |   2 +
+ 14 files changed, 623 insertions(+), 13 deletions(-)
+ create mode 100644 modules/video_output/mac_review.h
+ create mode 100644 modules/video_output/mac_review_gesture.h
+
+diff --git a/modules/video_output/Makefile.am b/modules/video_output/Makefile.am
+index 38ad6ed..d9b1fab 100644
+--- a/modules/video_output/Makefile.am
++++ b/modules/video_output/Makefile.am
+@@ -261,6 +261,7 @@ endif
+ 
+ ### Win32 ###
+ noinst_HEADERS += video_output/win32/view_keys.h
++noinst_HEADERS += video_output/mac_review.h video_output/mac_review_gesture.h
+ libdirect3d9_plugin_la_SOURCES = video_output/win32/direct3d9.c \
+ 	video_output/win32/common.c video_output/win32/common.h \
+ 	video_output/win32/events.c video_output/win32/events.h \
+diff --git a/modules/video_output/caopengllayer.m b/modules/video_output/caopengllayer.m
+index 211fc8c..80931ef 100644
+--- a/modules/video_output/caopengllayer.m
++++ b/modules/video_output/caopengllayer.m
+@@ -45,6 +45,7 @@
+ #import <dlfcn.h>
+ 
+ #include "opengl/vout_helper.h"
++#include "mac_review.h"
+ 
+ /*****************************************************************************
+  * Vout interface
+@@ -103,6 +104,7 @@ static int Control          (vout_display_t *vd, int query, va_list ap);
+ @end
+ 
+ struct vout_display_sys_t {
++    mac_review_t review;
+     vout_window_t *embed;
+     id<VLCOpenGLVideoViewEmbedding> container;
+ 
+@@ -388,6 +390,7 @@ static int Open(vlc_object_t *this)
+         vd->info.has_pictures_invalid = false;
+         vd->info.subpicture_chromas = spu_chromas;
+ 
++        MacReviewOpen(&sys->review, vd->obj.parent);
+         vd->pool    = Pool;
+         vd->prepare = PictureRender;
+         vd->display = PictureDisplay;
+@@ -410,6 +413,7 @@ static void Close(vlc_object_t *p_this)
+     atomic_store(&sys->is_ready, false);
+     [sys->videoLayer vlcClose];
+     [sys->videoView vlcClose];
++    MacReviewClose(&sys->review, vd->obj.parent);
+ 
+     if (sys->vgl && !vlc_gl_MakeCurrent(sys->gl)) {
+         vout_display_opengl_Delete(sys->vgl);
+@@ -923,6 +927,7 @@ shouldInheritContentsScale:(CGFloat)newScale
+             sys->cfg.display.height = newSize.height;
+ 
+             vout_display_PlacePicture(&sys->place, &_voutDisplay->source, &sys->cfg, false);
++            MacReviewApply(&sys->review, _voutDisplay, sys->vgl, &sys->cfg, &sys->place);
+         }
+ 
+         // Ensure viewport and aspect ratio is correct
+diff --git a/modules/video_output/mac_review.h b/modules/video_output/mac_review.h
+new file mode 100644
+index 0000000..d88b91e
+--- /dev/null
++++ b/modules/video_output/mac_review.h
+@@ -0,0 +1,234 @@
++/* SPDX-License-Identifier: GPL-2.0-or-later */
++/* Shared by the CAOpenGLLayer and NSOpenGLView macOS displays. */
++#ifndef VLC_MAC_REVIEW_H
++#define VLC_MAC_REVIEW_H
++#include <math.h>
++#include <vlc_input.h>
++#include <vlc_actions.h>
++#include <vlc_vout.h>
++#include <vlc_vout_osd.h>
++#include "mac_review_gesture.h"
++
++typedef struct {
++    vlc_mutex_t lock;
++    bool active;
++    input_item_t *item;
++    video_inspection_t view;
++    double left, top, width, height;
++} mac_review_t;
++
++static int MacReviewInput(vlc_object_t *obj, const char *name, vlc_value_t old,
++                          vlc_value_t value, void *data)
++{
++    VLC_UNUSED(name); VLC_UNUSED(old); VLC_UNUSED(value);
++    mac_review_t *r = data;
++    input_thread_t *input = vout_HoldInput((vout_thread_t *)obj);
++    input_item_t *item = NULL;
++    if (input) {
++        item = input_item_Hold(input_GetItem(input));
++        vlc_object_release(input);
++    }
++    vlc_mutex_lock(&r->lock);
++    input_item_t *previous = r->item;
++    if (previous != item) {
++        r->item = item;
++        r->width = r->height = 0;
++        r->view = (video_inspection_t){0};
++        if (item)
++            input_item_GetVideoInspection(item, &r->view);
++    }
++    vlc_mutex_unlock(&r->lock);
++    if (previous)
++        input_item_Release(previous);
++    return VLC_SUCCESS;
++}
++
++static inline double MacClamp(double v, double pad)
++{
++    return fmin(1.0 - pad, fmax(pad, v));
++}
++
++static void MacReviewArea(mac_review_t *r, const mac_review_gesture_t *g)
++{
++    if (!g || r->width <= 0 || r->height <= 0)
++        return;
++    video_inspection_t *v = &r->view;
++    if (g->pan) {
++        if (v->mode == INSPECTION_FIT)
++            return;
++        const double px = fmin(0.5, 0.5 / r->width);
++        const double py = fmin(0.5, 0.5 / r->height);
++        v->center_x = MacClamp(MacClamp(v->center_x, px) + (g->x0 - g->x1) / r->width, px);
++        v->center_y = MacClamp(MacClamp(v->center_y, py) + (g->y0 - g->y1) / r->height, py);
++        return;
++    }
++    /* Clip the selection to the video, excluding any letterbox bars. */
++    double x0 = MacClamp((g->x0 - r->left) / r->width, 0);
++    double x1 = MacClamp((g->x1 - r->left) / r->width, 0);
++    double y0 = MacClamp((g->y0 - r->top) / r->height, 0);
++    double y1 = MacClamp((g->y1 - r->top) / r->height, 0);
++    if (fabs(x1-x0) < 0.0001 || fabs(y1-y0) < 0.0001)
++        return;
++    v->mode = INSPECTION_REGION;
++    v->width  = fabs(x1-x0);
++    v->height = fabs(y1-y0);
++    v->center_x = (x0 + x1) * 0.5;
++    v->center_y = (y0 + y1) * 0.5;
++}
++
++static unsigned MacScreenFlips(const video_inspection_t *v)
++{
++    return (v->turns & 1) ? ((v->flips & 1) << 1) | ((v->flips & 2) >> 1) : v->flips;
++}
++
++static int MacReviewCommand(vlc_object_t *obj, const char *name, vlc_value_t old,
++                            vlc_value_t value, void *data)
++{
++    VLC_UNUSED(old);
++    if (var_GetBool(obj, "dvd-menu-domain"))
++        return VLC_SUCCESS;
++    mac_review_t *r = data;
++    const char *message = NULL;
++    vlc_mutex_lock(&r->lock);
++    video_inspection_t *v = &r->view;
++    if (!r->item) {
++        vlc_mutex_unlock(&r->lock);
++        return VLC_SUCCESS;
++    }
++    if (!strcmp(name, "mac-review-area"))
++        MacReviewArea(r, value.p_address);
++    else switch (value.i_int) {
++        case ACTIONID_ZOOM_FIT_SCREEN:
++        case ACTIONID_ZOOM_NATIVE_PIXELS:
++            v->mode = value.i_int == ACTIONID_ZOOM_NATIVE_PIXELS && v->mode != INSPECTION_NATIVE
++                    ? INSPECTION_NATIVE : INSPECTION_FIT;
++            v->center_x = v->center_y = 0.5;
++            v->width = v->height = 1;
++            break;
++        case ACTIONID_VIEW_ROTATE_CW:
++        case ACTIONID_VIEW_ROTATE_CCW:
++        case ACTIONID_VIEW_ROTATE_RESET: {
++            int steps = value.i_int == ACTIONID_VIEW_ROTATE_RESET ? (4 - v->turns) % 4 :
++                        value.i_int == ACTIONID_VIEW_ROTATE_CW ? 1 : 3;
++            while (steps-- > 0) {
++                double oldX = v->center_x, oldW = v->width;
++                v->center_x = 1 - v->center_y; v->center_y = oldX;
++                v->width = v->height; v->height = oldW;
++                v->turns = (v->turns + 1) % 4;
++            }
++            break;
++        }
++        case ACTIONID_VIEW_FLIP_H:
++        case ACTIONID_VIEW_FLIP_V:
++        case ACTIONID_VIEW_FLIP_RESET: {
++            if (var_GetBool(obj, "dvd-video"))
++                break;
++            unsigned before = MacScreenFlips(v);
++            if (value.i_int == ACTIONID_VIEW_FLIP_RESET)
++                v->flips = 0;
++            else if (value.i_int == ACTIONID_VIEW_FLIP_H)
++                v->flips ^= (v->turns & 1) ? 2 : 1;
++            else
++                v->flips ^= (v->turns & 1) ? 1 : 2;
++            unsigned changed = before ^ MacScreenFlips(v);
++            if (changed & 1) v->center_x = 1 - v->center_x;
++            if (changed & 2) v->center_y = 1 - v->center_y;
++            break;
++        }
++        case ACTIONID_EXPOSURE_RESET:
++        case ACTIONID_EXPOSURE_UP:
++        case ACTIONID_EXPOSURE_DOWN:
++            v->exposure = value.i_int == ACTIONID_EXPOSURE_RESET ? 0 :
++                fminf(4, fmaxf(-4, v->exposure + (value.i_int == ACTIONID_EXPOSURE_UP ? 0.25f : -0.25f)));
++            v->exposure_set = true;
++            break;
++        case ACTIONID_VIEW_ULTRA:
++        case ACTIONID_VIEW_ULTRA_PLUS:
++            v->enhancement = value.i_int == ACTIONID_VIEW_ULTRA_PLUS ? INSPECTION_ULTRA_PLUS :
++                             v->enhancement ? INSPECTION_UNFILTERED : INSPECTION_ULTRA;
++            message = v->enhancement == INSPECTION_ULTRA_PLUS ? "Ultra+" :
++                      v->enhancement ? "Ultra" : "Ultra off";
++            break;
++        default: break;
++    }
++    input_item_SetVideoInspection(r->item, v);
++    vlc_mutex_unlock(&r->lock);
++    if (message)
++        vout_OSDMessage((vout_thread_t *)obj, VOUT_SPU_CHANNEL_OSD, "%s", message);
++    return VLC_SUCCESS;
++}
++
++static void MacReviewOpen(mac_review_t *r, vlc_object_t *obj)
++{
++    vlc_mutex_init(&r->lock);
++    r->active = true;
++    var_Create(obj, "video-inspection-input", VLC_VAR_VOID);
++    var_Create(obj, "mac-review-command", VLC_VAR_INTEGER | VLC_VAR_ISCOMMAND);
++    var_Create(obj, "mac-review-area", VLC_VAR_ADDRESS);
++    var_AddCallback(obj, "video-inspection-input", MacReviewInput, r);
++    var_AddCallback(obj, "mac-review-command", MacReviewCommand, r);
++    var_AddCallback(obj, "mac-review-area", MacReviewCommand, r);
++    var_TriggerCallback(obj, "video-inspection-input");
++}
++
++static void MacReviewClose(mac_review_t *r, vlc_object_t *obj)
++{
++    if (!r->active) return;
++    var_DelCallback(obj, "mac-review-area", MacReviewCommand, r);
++    var_DelCallback(obj, "mac-review-command", MacReviewCommand, r);
++    var_DelCallback(obj, "video-inspection-input", MacReviewInput, r);
++    var_Destroy(obj, "mac-review-area");
++    var_Destroy(obj, "mac-review-command");
++    var_Destroy(obj, "video-inspection-input");
++    if (r->item) input_item_Release(r->item);
++    vlc_mutex_destroy(&r->lock);
++    r->active = false;
++}
++
++/* Keep the GL viewport inside the physical drawable. Even very large zooms
++ * sample the original decoded texture without creating a full-size copy. */
++static void MacReviewApply(mac_review_t *r, vout_display_t *vd, vout_display_opengl_t *gl,
++                           const vout_display_cfg_t *cfg, vout_display_place_t *place)
++{
++    const video_format_t *src = &vd->source;
++    const double sw = cfg->display.width, sh = cfg->display.height;
++    const bool menu = var_GetBool(vd->obj.parent, "dvd-menu-domain");
++    if (sw < 1 || sh < 1 || !src->i_visible_width || !src->i_visible_height || !r->active)
++        return;
++    vlc_mutex_lock(&r->lock);
++    video_inspection_t v = r->view;
++    if (menu || src->projection_mode != PROJECTION_MODE_RECTANGULAR)
++        v = (video_inspection_t){0};
++    double zx = 1, zy = 1, tx = 0, ty = 0;
++    if (v.mode == INSPECTION_FIT && !v.turns) {
++        r->left = place->x / sw; r->top = place->y / sh;
++        r->width = place->width / sw; r->height = place->height / sh;
++    } else {
++        const double sar = src->i_sar_num && src->i_sar_den ?
++                           (double)src->i_sar_num / src->i_sar_den : 1;
++        double w = src->i_visible_width * sar, h = src->i_visible_height;
++        if (ORIENT_IS_SWAP(src->orientation) != (bool)(v.turns & 1)) {
++            double t = w; w = h; h = t;
++        }
++        double scale = fmin(sw / w, sh / h);
++        if (v.mode == INSPECTION_NATIVE)
++            scale = 1;
++        else if (v.mode == INSPECTION_REGION && v.width > 0 && v.height > 0)
++            scale = fmin(sw / (w * v.width), sh / (h * v.height));
++        w *= scale; h *= scale;
++        place->width = fmax(1, round(fmin(w, sw)));
++        place->height = fmax(1, round(fmin(h, sh)));
++        place->x = (sw - place->width) / 2;
++        place->y = (sh - place->height) / 2;
++        const double cx = MacClamp(v.center_x, fmin(0.5, sw / (2 * w)));
++        const double cy = MacClamp(v.center_y, fmin(0.5, sh / (2 * h)));
++        zx = fmax(1, w / place->width); zy = fmax(1, h / place->height);
++        tx = (0.5 - cx) * 2 * zx; ty = (cy - 0.5) * 2 * zy;
++        r->width = w / sw; r->height = h / sh;
++        r->left = 0.5 - cx * r->width; r->top = 0.5 - cy * r->height;
++    }
++    vlc_mutex_unlock(&r->lock);
++    vout_display_opengl_SetReview(gl, v.exposure_set ? v.exposure : 0, v.enhancement);
++    vout_display_opengl_SetOrientation(gl, v.turns, MacScreenFlips(&v), zx, zy, tx, ty);
++}
++#endif
+diff --git a/modules/video_output/mac_review_gesture.h b/modules/video_output/mac_review_gesture.h
+new file mode 100644
+index 0000000..3f19573
+--- /dev/null
++++ b/modules/video_output/mac_review_gesture.h
+@@ -0,0 +1,10 @@
++/* SPDX-License-Identifier: GPL-2.0-or-later */
++#ifndef VLC_MAC_REVIEW_GESTURE_H
++#define VLC_MAC_REVIEW_GESTURE_H
++/* Coordinates are relative to the drawable, with the origin at the top left.
++ * The sender owns the payload for the duration of the synchronous callback. */
++typedef struct {
++    bool pan;
++    double x0, y0, x1, y1;
++} mac_review_gesture_t;
++#endif
+diff --git a/modules/video_output/macosx.m b/modules/video_output/macosx.m
+index 904c36a..44d5e0e 100644
+--- a/modules/video_output/macosx.m
++++ b/modules/video_output/macosx.m
+@@ -48,6 +48,7 @@
+ #include <vlc_opengl.h>
+ #include <vlc_dialog.h>
+ #include "opengl/vout_helper.h"
++#include "mac_review.h"
+ 
+ /**
+  * Forward declarations
+@@ -101,6 +102,7 @@ vlc_module_end ()
+ 
+ struct vout_display_sys_t
+ {
++    mac_review_t review;
+     VLCOpenGLVideoView *glView;
+     id<VLCOpenGLVideoViewEmbedding> container;
+ 
+@@ -243,6 +245,7 @@ static int Open (vlc_object_t *this)
+         /* Setup vout_display_t once everything is fine */
+         vd->info = info;
+ 
++        MacReviewOpen(&sys->review, vd->obj.parent);
+         vd->pool = Pool;
+         vd->prepare = PictureRender;
+         vd->display = PictureDisplay;
+@@ -266,6 +269,7 @@ void Close (vlc_object_t *this)
+ 
+     @autoreleasepool {
+         [sys->glView setVoutDisplay:nil];
++        MacReviewClose(&sys->review, vd->obj.parent);
+ 
+         var_Destroy (vd, "drawable-nsobject");
+         if ([(id)sys->container respondsToSelector:@selector(removeVoutSubview:)])
+@@ -342,6 +346,7 @@ static void PictureDisplay (vout_display_t *vd, picture_t *pic, subpicture_t *su
+         if (@available(macOS 10.14, *)) {
+             vout_display_place_t place;
+             vout_display_PlacePicture(&place, &vd->source, vd->cfg, false);
++            MacReviewApply(&sys->review, vd, sys->vgl, vd->cfg, &place);
+             vout_display_opengl_Viewport(vd->sys->vgl, place.x,
+                                          vd->cfg->display.height - (place.y + place.height),
+                                          place.width, place.height);
+diff --git a/modules/video_output/opengl/converter.h b/modules/video_output/opengl/converter.h
+index 95614e0..51cb098 100644
+--- a/modules/video_output/opengl/converter.h
++++ b/modules/video_output/opengl/converter.h
+@@ -434,6 +434,12 @@ struct opengl_tex_converter_t
+     void (*pf_prepare_shader)(const opengl_tex_converter_t *fc,
+                               const GLsizei *tex_width, const GLsizei *tex_height,
+                               float alpha);
++#ifdef MACOS_OPENGL
++    /* Owned by the display. Only rectangular video gets an optional
++     * second shader. Do not change the layout of the converter callbacks. */
++    bool review_enabled;
++    char *review_source;
++#endif
+ };
+ 
+ /*
+diff --git a/modules/video_output/opengl/fragment_shaders.c b/modules/video_output/opengl/fragment_shaders.c
+index be85aec..e2b38de 100644
+--- a/modules/video_output/opengl/fragment_shaders.c
++++ b/modules/video_output/opengl/fragment_shaders.c
+@@ -554,6 +554,159 @@ static struct pl_color_space pl_color_space_from_video_format(const video_format
+ }
+ #endif
+ 
++#ifdef MACOS_OPENGL
++/* Both programs share the generated texture reads, swizzles, YUV matrix and
++ * final colour management. Insert this single-pass filter only on request.
++ * The two levels mirror win32/d3d11_shaders.c, including its range weights,
++ * edge-guided smoothing and local bounds on sharpening. */
++static const char review_main[] =
++    "void main(void) {\n"
++    "    vec4 result = reviewSample(vec2(0.0));\n";
++
++static const char review_filter[] =
++    "uniform vec4 ReviewParams;\n"
++    "uniform vec4 ReviewBounds;\n"
++    "vec3 reviewRGB(vec2 delta) {\n"
++    "    vec2 uv = clamp(TexCoord0 + delta, ReviewBounds.xy, ReviewBounds.zw);\n"
++    "    return max(reviewSample(uv - TexCoord0).rgb, 0.0);\n"
++    "}\n"
++    "float reviewLuma(vec3 rgb) {\n"
++    "    return dot(rgb, vec3(0.25, 0.50, 0.25));\n"
++    "}\n"
++    "vec4 reviewTap(vec3 c, vec3 p, bool plus) {\n"
++    "    vec3 d = p - c;\n"
++    "    if (plus) {\n"
++    "        float y = reviewLuma(d);\n"
++    "        vec3 chroma = d - y;\n"
++    "        float w = max(0.0, 1.0 - 43.0*y*y - 23.0*dot(chroma,chroma));\n"
++    "        return vec4(p, 1.0) * w;\n"
++    "    }\n"
++    "    float w = max(0.0, 1.0 - 22.0*dot(d,d));\n"
++    "    return vec4(p, 1.0) * w * w;\n"
++    "}\n"
++    "float reviewLine(vec3 d) {\n"
++    "    return max(0.0, max(min(d.x,min(d.y,d.z)), -max(d.x,max(d.y,d.z))));\n"
++    "}\n"
++    "vec3 reviewClean(vec3 c, bool plus) {\n"
++    "    vec2 footprint = fwidth(TexCoord0) / ReviewParams.xy;\n"
++    "    vec2 stepUV = ReviewParams.xy * clamp((plus ? 0.45 : 0.42) * footprint, 1.0, 2.0);\n"
++    "    vec2 dx = vec2(stepUV.x,0.0), dy = vec2(0.0,stepUV.y);\n"
++    "    vec3 l = reviewRGB(-dx), r = reviewRGB(dx);\n"
++    "    vec3 t = reviewRGB(-dy), b = reviewRGB(dy);\n"
++    "    vec3 tl = reviewRGB(-dx-dy), tr = reviewRGB(dx-dy);\n"
++    "    vec3 bl = reviewRGB(-dx+dy), br = reviewRGB(dx+dy);\n"
++    "    vec3 lo = min(c,min(min(l,r),min(t,b)));\n"
++    "    vec3 hi = max(c,max(max(l,r),max(t,b)));\n"
++    "    vec4 total = (plus ? 1.0 : 1.65) * vec4(c,1.0)\n"
++    "               + reviewTap(c,l,plus) + reviewTap(c,r,plus)\n"
++    "               + reviewTap(c,t,plus) + reviewTap(c,b,plus);\n"
++    "    total += (plus ? 0.90 : 0.60) * (reviewTap(c,tl,plus) + reviewTap(c,tr,plus)\n"
++    "                                  + reviewTap(c,bl,plus) + reviewTap(c,br,plus));\n"
++    "    if (!plus) {\n"
++    "        vec3 lum = vec3(0.299,0.587,0.114);\n"
++    "        vec2 tangent = vec2(dot(t-b,lum), dot(r-l,lum));\n"
++    "        float g2 = dot(tangent,tangent);\n"
++    "        vec2 off = 0.68 * stepUV * tangent * inversesqrt(max(g2,0.0001));\n"
++    "        vec3 aa = 0.5 * (reviewRGB(-off) + reviewRGB(off));\n"
++    "        float edge = smoothstep(0.012,0.105,g2);\n"
++    "        vec3 result = mix(total.rgb / total.a, aa, 0.42 * edge);\n"
++    "        vec3 detail = result - 0.25 * (l+r+t+b);\n"
++    "        return clamp(result + edge * clamp(0.15 * detail, -0.02, 0.02), lo, hi);\n"
++    "    }\n"
++    "    total += 0.88 * (reviewTap(c,reviewRGB( 1.85*dx),true)\n"
++    "                   + reviewTap(c,reviewRGB(-1.85*dx),true)\n"
++    "                   + reviewTap(c,reviewRGB( 1.85*dy),true)\n"
++    "                   + reviewTap(c,reviewRGB(-1.85*dy),true));\n"
++    "    vec3 filtered = total.rgb / total.a;\n"
++    "    vec3 row0 = vec3(reviewLuma(tl),reviewLuma(t),reviewLuma(tr));\n"
++    "    vec3 row1 = vec3(reviewLuma(l), reviewLuma(c),reviewLuma(r));\n"
++    "    vec3 row2 = vec3(reviewLuma(bl),reviewLuma(b),reviewLuma(br));\n"
++    "    vec3 avg = 0.25 * (row0 + 2.0*row1 + row2);\n"
++    "    vec2 grad = vec2(avg.z - avg.x, reviewLuma(row2-row0));\n"
++    "    float g2 = dot(grad,grad);\n"
++    "    vec3 second = vec3(1.0,-2.0,1.0);\n"
++    "    float ridge = max(reviewLine(row0 - 2.0*row1 + row2),\n"
++    "                      reviewLine(vec3(dot(row0,second),dot(row1,second),dot(row2,second))));\n"
++    "    float textureMask = smoothstep(0.00185,0.0063,max(g2,ridge*ridge));\n"
++    "    vec2 tangent = vec2(-grad.y,grad.x)*inversesqrt(max(g2,0.00001));\n"
++    "    vec2 off = 0.68 * stepUV * tangent;\n"
++    "    vec3 along = 0.5 * (reviewRGB(-off) + reviewRGB(off));\n"
++    "    float diagonal = 2.0*abs(tangent.x*tangent.y);\n"
++    "    float contrast = reviewLuma(along-c);\n"
++    "    float smoothEdge = smoothstep(0.0009,0.0075,g2) * (0.46 + 0.14*diagonal)\n"
++    "                     / (1.0 + 163.0*contrast*contrast);\n"
++    "    vec3 guided = mix(c,along,smoothEdge);\n"
++    "    vec3 residual = guided - filtered;\n"
++    "    float dySignal = reviewLuma(residual);\n"
++    "    vec3 dc = residual - dySignal;\n"
++    "    float colorMask = smoothstep(0.0026,0.018,dot(dc,dc));\n"
++    "    vec3 result = filtered + dySignal * (0.01 + 0.90*textureMask)\n"
++    "                + dc * max(0.48*textureMask,colorMask);\n"
++    "    float upscale = clamp(1.0 - max(footprint.x,footprint.y), 0.0, 1.0);\n"
++    "    float detail = reviewLuma(guided - 0.25*(l+r+t+b));\n"
++    "    float sharpening = textureMask * (0.225 + 0.18*upscale) * (1.0-smoothEdge);\n"
++    "    result += clamp(sharpening * detail,-0.018,0.018);\n"
++    "    return clamp(result,lo,hi);\n"
++    "}\n"
++    "void main(void) {\n"
++    "    vec2 uv = clamp(TexCoord0, ReviewBounds.xy, ReviewBounds.zw);\n"
++    "    vec4 result = reviewSample(uv - TexCoord0);\n"
++    "    if (ReviewParams.z > 0.5)\n"
++    "        result.rgb = reviewClean(max(result.rgb,0.0), ReviewParams.z > 1.5);\n";
++
++static const char review_pq[] =
++    "    if (ReviewParams.w != 1.0) {\n"
++    "        const float m1 = 2610.0 / 16384.0, m2 = 2523.0 / 32.0;\n"
++    "        const float c1 = 3424.0 / 4096.0, c2 = 2413.0 / 128.0, c3 = 2392.0 / 128.0;\n"
++    "        vec3 pq = pow(clamp(result.rgb,0.0,1.0),vec3(1.0/m2));\n"
++    "        vec3 lin = pow(max(pq-c1,0.0)/(c2-c3*pq),vec3(1.0/m1));\n"
++    "        lin = pow(clamp(lin*ReviewParams.w,0.0,1.0),vec3(m1));\n"
++    "        result.rgb = pow((c1+c2*lin)/(1.0+c3*lin),vec3(m2));\n"
++    "    }\n";
++
++static const char review_hlg[] =
++    "    if (ReviewParams.w != 1.0) {\n"
++    "        const float a = 0.17883277, b = 0.28466892, c = 0.55991073;\n"
++    "        vec3 v = clamp(result.rgb,0.0,1.0);\n"
++    "        vec3 lin = mix(4.0*v*v, exp((v-c)/a)+b, step(vec3(0.5),v))*ReviewParams.w;\n"
++    "        result.rgb = mix(0.5*sqrt(lin), a*log(max(lin-b,0.00001))+c, step(vec3(1.0),lin));\n"
++    "    }\n";
++
++GLuint opengl_fragment_shader_review(opengl_tex_converter_t *tc)
++{
++    const char *start = strstr(tc->review_source, review_main);
++    if (!start)
++        return 0;
++
++    const char *exposure = "    result.rgb *= ReviewParams.w;\n";
++    if (tc->fmt.transfer == TRANSFER_FUNC_SMPTE_ST2084)
++        exposure = review_pq;
++    else if (tc->fmt.transfer == TRANSFER_FUNC_HLG)
++        exposure = review_hlg;
++
++    const char *parts[] = { tc->review_source, review_filter, exposure,
++                            start + strlen(review_main) };
++    const GLint lengths[] = { start - tc->review_source, -1, -1, -1 };
++    GLuint shader = tc->vt->CreateShader(GL_FRAGMENT_SHADER);
++    if (shader)
++    {
++        tc->vt->ShaderSource(shader, 4, parts, lengths);
++        tc->vt->CompileShader(shader);
++        GLint compiled = GL_FALSE;
++        tc->vt->GetShaderiv(shader, GL_COMPILE_STATUS, &compiled);
++        if (compiled != GL_TRUE)
++        {
++            char log[1024] = { 0 };
++            tc->vt->GetShaderInfoLog(shader, sizeof(log), NULL, log);
++            msg_Warn(tc->gl, "Review effects unavailable: %s", log);
++            tc->vt->DeleteShader(shader);
++            return 0;
++        }
++    }
++    return shader;
++}
++#endif
++
+ GLuint
+ opengl_fragment_shader_init_impl(opengl_tex_converter_t *tc, GLenum tex_target,
+                                  vlc_fourcc_t chroma, video_color_space_t yuv_space)
+@@ -706,16 +859,31 @@ opengl_fragment_shader_init_impl(opengl_tex_converter_t *tc, GLenum tex_target,
+     if (is_yuv)
+         ADD("uniform vec4 Coefficients[4];\n");
+ 
+-    ADD("uniform vec4 FillColor;\n"
+-        "void main(void) {\n"
+-        " float val;vec4 colors;\n");
+-
+-    if (tex_target == GL_TEXTURE_RECTANGLE)
++    ADD("uniform vec4 FillColor;\n");
++#ifdef MACOS_OPENGL
++    if (tc->review_enabled)
+     {
++        coord_name = "ReviewCoord";
++        ADD("vec4 reviewSample(vec2 delta) {\n");
+         for (unsigned i = 0; i < tc->tex_count; ++i)
+-            ADDF(" vec2 TexCoordRect%u = vec2(TexCoord%u.x * TexSize%u.x, "
+-                 "TexCoord%u.y * TexSize%u.y);\n", i, i, i, i, i);
++        {
++            ADDF(" vec2 ReviewCoord%u = TexCoord%u + delta;\n", i, i);
++            if (tex_target == GL_TEXTURE_RECTANGLE)
++                ADDF(" ReviewCoord%u *= TexSize%u;\n", i, i);
++        }
+     }
++    else
++#endif
++    {
++        ADD("void main(void) {\n");
++        if (tex_target == GL_TEXTURE_RECTANGLE)
++        {
++            for (unsigned i = 0; i < tc->tex_count; ++i)
++                ADDF(" vec2 TexCoordRect%u = vec2(TexCoord%u.x * TexSize%u.x, "
++                     "TexCoord%u.y * TexSize%u.y);\n", i, i, i, i, i);
++        }
++    }
++    ADD(" float val;vec4 colors;\n");
+ 
+     unsigned color_idx = 0;
+     for (unsigned i = 0; i < tc->tex_count; ++i)
+@@ -767,6 +935,13 @@ opengl_fragment_shader_init_impl(opengl_tex_converter_t *tc, GLenum tex_target,
+             ADDF(" result = color%u + result;\n", color_idx);
+     }
+ 
++#ifdef MACOS_OPENGL
++    if (tc->review_enabled)
++    {
++        ADD(" return result;\n}\n");
++        ADD(review_main);
++    }
++#endif
+ #ifdef HAVE_LIBPLACEBO
+     const struct pl_shader_res *res = tc->pl_sh_res;
+     if (res && res->input != PL_SHADER_SIG_NONE) {
+@@ -797,7 +972,15 @@ opengl_fragment_shader_init_impl(opengl_tex_converter_t *tc, GLenum tex_target,
+     if (tc->b_dump_shaders)
+         msg_Dbg(tc->gl, "\n=== Fragment shader for fourcc: %4.4s, colorspace: %d ===\n%s\n",
+                 (const char *)&chroma, yuv_space, ms.ptr);
+-    free(ms.ptr);
++#ifdef MACOS_OPENGL
++    if (tc->review_enabled)
++    {
++        free(tc->review_source);
++        tc->review_source = ms.ptr;
++    }
++    else
++#endif
++        free(ms.ptr);
+ 
+     tc->tex_target = tex_target;
+ 
+diff --git a/modules/video_output/opengl/internal.h b/modules/video_output/opengl/internal.h
+index 9cac74b..abdef96 100644
+--- a/modules/video_output/opengl/internal.h
++++ b/modules/video_output/opengl/internal.h
+@@ -23,6 +23,10 @@
+ 
+ #include "converter.h"
+ 
++#ifdef MACOS_OPENGL
++GLuint opengl_fragment_shader_review(opengl_tex_converter_t *tc);
++#endif
++
+ GLuint
+ opengl_fragment_shader_init_impl(opengl_tex_converter_t *,
+                                  GLenum, vlc_fourcc_t, video_color_space_t);
+diff --git a/modules/video_output/opengl/vout_helper.c b/modules/video_output/opengl/vout_helper.c
+index 13d65e0..2d8a1f6 100644
+--- a/modules/video_output/opengl/vout_helper.c
++++ b/modules/video_output/opengl/vout_helper.c
+@@ -144,6 +144,17 @@ struct vout_display_opengl_t {
+     struct prgm *prgm; /* Main program */
+     struct prgm *sub_prgm; /* Subpicture program */
+ 
++#ifdef MACOS_OPENGL
++    struct {
++        struct prgm program; /* Shares the main converter and textures. */
++        GLint params, bounds;
++        GLfloat texel[2], crop[4];
++        float gain;
++        int ultra;
++        bool active, mirrored;
++    } review;
++#endif
++
+     unsigned nb_indices;
+     GLuint vertex_buffer_object;
+     GLuint index_buffer_object;
+@@ -561,6 +572,9 @@ static void
+ opengl_deinit_program(vout_display_opengl_t *vgl, struct prgm *prgm)
+ {
+     opengl_tex_converter_t *tc = prgm->tc;
++#ifdef MACOS_OPENGL
++    free(tc->review_source);
++#endif
+     if (tc->p_module != NULL)
+         module_unneed(tc, tc->p_module);
+     else if (tc->priv != NULL)
+@@ -605,6 +619,10 @@ opengl_init_program(vout_display_opengl_t *vgl, struct prgm *prgm,
+     tc->gl = vgl->gl;
+     tc->vt = &vgl->vt;
+     tc->b_dump_shaders = b_dump_shaders;
++#ifdef MACOS_OPENGL
++    tc->review_enabled = !subpics && fmt->projection_mode == PROJECTION_MODE_RECTANGULAR;
++    tc->review_source = NULL;
++#endif
+     tc->pf_fragment_shader_init = opengl_fragment_shader_init_impl;
+     tc->glexts = glexts;
+ #if defined(USE_OPENGL_ES2)
+@@ -683,6 +701,9 @@ opengl_init_program(vout_display_opengl_t *vgl, struct prgm *prgm,
+ 
+     if (ret != VLC_SUCCESS)
+     {
++#ifdef MACOS_OPENGL
++        free(tc->review_source);
++#endif
+         vlc_object_release(tc);
+         return VLC_EGENERIC;
+     }
+@@ -751,6 +772,9 @@ vout_display_opengl_t *vout_display_opengl_New(video_format_t *fmt,
+         return NULL;
+ 
+     vgl->gl = gl;
++#ifdef MACOS_OPENGL
++    vgl->review.gain = 1.f;
++#endif
+ 
+ #if defined(USE_OPENGL_ES2) || defined(HAVE_GL_CORE_SYMBOLS)
+ #define GET_PROC_ADDR_CORE(name) vgl->vt.name = gl##name
+@@ -1010,6 +1034,10 @@ void vout_display_opengl_Delete(vout_display_opengl_t *vgl)
+     const size_t main_tex_count = vgl->prgm->tc->tex_count;
+     const bool main_del_texs = !vgl->prgm->tc->handle_texs_gen;
+ 
++#ifdef MACOS_OPENGL
++    if (vgl->review.program.id)
++        vgl->vt.DeleteProgram(vgl->review.program.id);
++#endif
+     if (vgl->pool)
+         picture_pool_Release(vgl->pool);
+     opengl_deinit_program(vgl, vgl->prgm);
+@@ -1584,10 +1612,106 @@ static int SetupCoords(vout_display_opengl_t *vgl,
+     return VLC_SUCCESS;
+ }
+ 
++#ifdef MACOS_OPENGL
++void vout_display_opengl_SetOrientation(vout_display_opengl_t *vgl,
++                                        unsigned turns, unsigned flips,
++                                        float zoom_x, float zoom_y,
++                                        float translate_x, float translate_y)
++{
++    if (vgl->fmt.projection_mode != PROJECTION_MODE_RECTANGULAR)
++        return;
++
++    /* Rotate positions, leaving the decoder's orientation and crop in
++     * texture space. The separate subpicture program stays upright. */
++    static const int cosine[] = { 1, 0, -1, 0 };
++    const int c = cosine[turns & 3], s = cosine[(turns + 3) & 3];
++    const float x = (flips & 1) ? -zoom_x : zoom_x;
++    const float y = (flips & 2) ? -zoom_y : zoom_y;
++    GLfloat *m = vgl->prgm->var.ZoomMatrix;
++    m[0] = x * c;
++    m[1] = -y * s;
++    m[4] = x * s;
++    m[5] = y * c;
++    m[12] = translate_x;
++    m[13] = translate_y;
++    vgl->review.mirrored = (flips & 3) == 1 || (flips & 3) == 2;
++}
++
++void vout_display_opengl_SetReview(vout_display_opengl_t *vgl,
++                                   float exposure_ev, int ultra)
++{
++    if (!isfinite(exposure_ev))
++        exposure_ev = 0.f;
++    exposure_ev = VLC_CLIP(exposure_ev, -4.f, 4.f);
++    /* Match the transfer of the samples before libplacebo tone mapping. */
++    switch (vgl->fmt.transfer)
++    {
++        case TRANSFER_FUNC_LINEAR:
++        case TRANSFER_FUNC_SMPTE_ST2084:
++        case TRANSFER_FUNC_HLG: break;
++        case TRANSFER_FUNC_BT709: exposure_ev *= .45f; break;
++        case TRANSFER_FUNC_BT470_BG: exposure_ev /= 2.8f; break;
++        default: exposure_ev /= 2.2f; break;
++    }
++    vgl->review.gain = exposure_ev == 0.f ? 1.f : exp2f(exposure_ev);
++    vgl->review.ultra = VLC_CLIP(ultra, 0, 2);
++}
++
++/* Compile at most once, on first request. The stock program remains
++ * available even if a driver cannot compile the larger fragment shader. */
++static struct prgm *ReviewProgram(vout_display_opengl_t *vgl)
++{
++    opengl_tex_converter_t *tc = vgl->prgm->tc;
++    struct prgm *effect = &vgl->review.program;
++    bool enable = vgl->review.ultra != 0 || vgl->review.gain != 1.f;
++
++    if (enable && tc->review_source)
++    {
++        tc->fshader = opengl_fragment_shader_review(tc);
++        if (tc->fshader)
++        {
++            effect->tc = tc;
++            if (opengl_link_program(effect) == VLC_SUCCESS)
++            {
++                vgl->review.params = tc->vt->GetUniformLocation(effect->id, "ReviewParams");
++                vgl->review.bounds = tc->vt->GetUniformLocation(effect->id, "ReviewBounds");
++                vgl->review.active = true;
++            }
++            else
++                tc->pf_fetch_locations(tc, vgl->prgm->id);
++        }
++        FREENULL(tc->review_source);
++    }
++    if (!effect->id)
++        return vgl->prgm;
++
++    /* The converter caches locations for one program. Refresh only when
++     * switching programs, never for changes in gain or Ultra strength. */
++    if (enable != vgl->review.active)
++    {
++        GLuint id = enable ? effect->id : vgl->prgm->id;
++        tc->pf_fetch_locations(tc, id);
++        vgl->review.active = enable;
++    }
++    if (!enable)
++        return vgl->prgm;
++    effect->var = vgl->prgm->var;
++    return effect;
++}
++#endif
++
+ static void DrawWithShaders(vout_display_opengl_t *vgl, struct prgm *prgm)
+ {
+     opengl_tex_converter_t *tc = prgm->tc;
+     tc->pf_prepare_shader(tc, vgl->tex_width, vgl->tex_height, 1.0f);
++#ifdef MACOS_OPENGL
++    if (vgl->review.active)
++    {
++        vgl->vt.Uniform4f(vgl->review.params, vgl->review.texel[0],
++                          vgl->review.texel[1], vgl->review.ultra, vgl->review.gain);
++        vgl->vt.Uniform4fv(vgl->review.bounds, 1, vgl->review.crop);
++    }
++#endif
+ 
+     for (unsigned j = 0; j < vgl->prgm->tc->tex_count; j++) {
+         assert(vgl->texture[j] != 0);
+@@ -1620,7 +1744,16 @@ static void DrawWithShaders(vout_display_opengl_t *vgl, struct prgm *prgm)
+     vgl->vt.UniformMatrix4fv(prgm->uloc.ZoomMatrix, 1, GL_FALSE,
+                              prgm->var.ZoomMatrix);
+ 
++#ifdef MACOS_OPENGL
++    /* A single mirror reverses triangle winding. */
++    if (vgl->review.mirrored)
++        vgl->vt.Disable(GL_CULL_FACE);
++#endif
+     vgl->vt.DrawElements(GL_TRIANGLES, vgl->nb_indices, GL_UNSIGNED_SHORT, 0);
++#ifdef MACOS_OPENGL
++    if (vgl->review.mirrored)
++        vgl->vt.Enable(GL_CULL_FACE);
++#endif
+ }
+ 
+ 
+@@ -1682,7 +1815,11 @@ int vout_display_opengl_Display(vout_display_opengl_t *vgl,
+        Currently, the OS X provider uses it to get a smooth window resizing */
+     vgl->vt.Clear(GL_COLOR_BUFFER_BIT);
+ 
+-    vgl->vt.UseProgram(vgl->prgm->id);
++    struct prgm *video = vgl->prgm;
++#ifdef MACOS_OPENGL
++    video = ReviewProgram(vgl);
++#endif
++    vgl->vt.UseProgram(video->id);
+ 
+     if (source->i_x_offset != vgl->last_source.i_x_offset
+      || source->i_y_offset != vgl->last_source.i_y_offset
+@@ -1719,6 +1856,18 @@ int vout_display_opengl_Display(vout_display_opengl_t *vgl,
+         }
+ 
+         TextureCropForStereo(vgl, left, top, right, bottom);
++#ifdef MACOS_OPENGL
++        /* Use source pixels, independent of display scale or zoom. Keep
++         * even the widest taps inside the visible crop, excluding padding. */
++        float dx = (float)tc->texs[0].w.num / tc->texs[0].w.den / vgl->tex_width[0];
++        float dy = (float)tc->texs[0].h.num / tc->texs[0].h.den / vgl->tex_height[0];
++        vgl->review.texel[0] = dx;
++        vgl->review.texel[1] = dy;
++        vgl->review.crop[0] = left[0] + .5f * dx;
++        vgl->review.crop[1] = top[0] + .5f * dy;
++        vgl->review.crop[2] = right[0] - .5f * dx;
++        vgl->review.crop[3] = bottom[0] - .5f * dy;
++#endif
+         int ret = SetupCoords(vgl, left, top, right, bottom);
+         if (ret != VLC_SUCCESS)
+             return ret;
+@@ -1728,7 +1877,7 @@ int vout_display_opengl_Display(vout_display_opengl_t *vgl,
+         vgl->last_source.i_visible_width = source->i_visible_width;
+         vgl->last_source.i_visible_height = source->i_visible_height;
+     }
+-    DrawWithShaders(vgl, vgl->prgm);
++    DrawWithShaders(vgl, video);
+ 
+     /* Draw the subpictures */
+     // Change the program for overlays
+diff --git a/modules/video_output/opengl/vout_helper.h b/modules/video_output/opengl/vout_helper.h
+index 48014b4..09432ba 100644
+--- a/modules/video_output/opengl/vout_helper.h
++++ b/modules/video_output/opengl/vout_helper.h
+@@ -260,6 +260,17 @@ void vout_display_opengl_SetWindowAspectRatio(vout_display_opengl_t *vgl,
+ void vout_display_opengl_Viewport(vout_display_opengl_t *vgl, int x, int y,
+                                   unsigned width, unsigned height);
+ 
++#ifdef MACOS_OPENGL
++/* Call with the display lock held. Translations use clip coordinates (+Y up)
++ * after clockwise quarter turns, screen-space flips (1=X, 2=Y) and zoom. */
++void vout_display_opengl_SetOrientation(vout_display_opengl_t *vgl,
++                                        unsigned turns, unsigned flips,
++                                        float zoom_x, float zoom_y,
++                                        float translate_x, float translate_y);
++void vout_display_opengl_SetReview(vout_display_opengl_t *vgl,
++                                   float exposure_ev, int ultra);
++#endif
++
+ int vout_display_opengl_Prepare(vout_display_opengl_t *vgl,
+                                 picture_t *picture, subpicture_t *subpicture);
+ int vout_display_opengl_Display(vout_display_opengl_t *vgl,
+diff --git a/src/libvlc-module.c b/src/libvlc-module.c
+index 907995b..f1064e4 100644
+--- a/src/libvlc-module.c
++++ b/src/libvlc-module.c
+@@ -2283,7 +2283,7 @@ vlc_module_begin ()
+ #   define KEY_PROGRAM_SID_NEXT   "x"
+ #   define KEY_PROGRAM_SID_PREV   "Shift+x"
+ #   define KEY_ASPECT_RATIO       "a"
+-#   define KEY_DVD_ANGLE_NEXT     "u"
++#   define KEY_DVD_ANGLE_NEXT     "3"
+ #   define KEY_CROP               "c"
+ #   define KEY_TOGGLE_AUTOSCALE   "o"
+ #   define KEY_SCALE_UP           "Alt+o"
+diff --git a/src/playlist/thread.c b/src/playlist/thread.c
+index 367a758..f5feef4 100644
+--- a/src/playlist/thread.c
++++ b/src/playlist/thread.c
+@@ -204,7 +204,7 @@ static bool PlayItem( playlist_t *p_playlist, playlist_item_t *p_item,
+ 
+     msg_Dbg( p_playlist, "creating new input thread" );
+ 
+-#ifdef _WIN32
++#if defined(_WIN32) || defined(__APPLE__)
+     /* A playlist entry may be reused after watching a different video.
+      * Only continuing the same entry should restore its display controls. */
+     if( p_item != get_current_status_item( p_playlist ) && p_item->i_nb_played )
+diff --git a/src/video_output/video_output.c b/src/video_output/video_output.c
+index c081f93..57d83ce 100644
+--- a/src/video_output/video_output.c
++++ b/src/video_output/video_output.c
+@@ -142,7 +142,7 @@ static void VoutChangeInput(vout_thread_t *vout, vlc_object_t *input)
+         vout->p->input = input;
+         vlc_mutex_unlock(&vout->p->spu_lock);
+     }
+-#ifdef _WIN32
++#if defined(_WIN32) || defined(__APPLE__)
+     var_TriggerCallback(vout, "video-inspection-input");
+ #endif
+ }
+diff --git a/src/video_output/video_text.c b/src/video_output/video_text.c
+index 63a0c34..e762fda 100644
+--- a/src/video_output/video_text.c
++++ b/src/video_output/video_text.c
+@@ -124,6 +124,8 @@ static void OSDTextUpdate(subpicture_t *subpic,
+                                 STYLE_HAS_OUTLINE_ALPHA | STYLE_HAS_FLAGS;
+ #ifdef _WIN32
+             style->psz_fontname = strdup("Segoe UI");
++#elif defined(__APPLE__)
++            style->psz_fontname = strdup("Helvetica Neue");
+ #endif
+             r->p_text->style = style;
+         }
+-- 
+2.56.1
+

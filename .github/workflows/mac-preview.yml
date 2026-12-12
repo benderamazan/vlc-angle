@@ -1,0 +1,92 @@
+name: Apple Silicon player
+on:
+  push:
+    branches: [codex/mac-player-review]
+    paths: ['patches/**', 'tests/**', '.github/workflows/mac-preview.yml']
+permissions:
+  contents: read
+env:
+  VLC_TAG: "3.0.24"
+jobs:
+  mac:
+    name: Apple Silicon native build and playback
+    runs-on: macos-26
+    timeout-minutes: 340
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Apply VLC player patches
+        run: |
+          sw_vers
+          uname -m
+          test "$(uname -m)" = arm64
+          sysctl -n machdep.cpu.brand_string
+          git clone --filter=blob:none --branch "$VLC_TAG" https://github.com/videolan/vlc.git vlc
+          cd vlc
+          git -c user.name=ci -c user.email=ci@localhost am ../patches/*.patch
+
+      - name: Gotove biblioteke od VideoLAN-a (ako postoje)
+        id: contribs
+        working-directory: vlc
+        run: |
+          SHA=$(git rev-list -1 HEAD -- extras/tools contrib extras/ci extras/package/macosx)
+          URL="https://artifacts.videolan.org/vlc-3.0/macos-arm64/vlc-contrib-aarch64-apple-darwin19-${SHA}.tar.zst"
+          echo "contrib SHA: $SHA"
+          if curl -sfIL "$URL" > /dev/null; then echo "url=$URL" >> "$GITHUB_OUTPUT"; echo "gotove: $URL";
+          else echo "url=" >> "$GITHUB_OUTPUT"; echo "nema gotovih, gradim sve (sporije)"; fi
+
+      - name: Build
+        working-directory: vlc
+        env:
+          VLC_FORCE_KERNELVERSION: 19
+          VLC_PREBUILT_CONTRIBS_URL: ${{ steps.contribs.outputs.url }}
+        run: |
+          if ! test -f "$(brew --prefix pkgconf)/share/aclocal/pkg.m4"; then
+            HOMEBREW_NO_AUTO_UPDATE=1 brew install pkgconf
+          fi
+          PKGCONF_MACROS="$(brew --prefix pkgconf)/share/aclocal"
+          test -f "$PKGCONF_MACROS/pkg.m4"
+          export ACLOCAL_PATH="$PKGCONF_MACROS${ACLOCAL_PATH:+:$ACLOCAL_PATH}"
+          export VLC_PATH="$PATH"
+          FLAGS=""
+          if [ -z "$VLC_PREBUILT_CONTRIBS_URL" ]; then FLAGS="-c"; fi
+          mkdir -p build && cd build
+          ../extras/package/macosx/build.sh $FLAGS -a aarch64
+
+      - name: Pakovanje
+        working-directory: vlc/build
+        run: |
+          test -d VLC.app
+          lipo -verify_arch arm64 VLC.app/Contents/MacOS/VLC
+          lipo -verify_arch arm64 VLC.app/Contents/MacOS/lib/libvlccore.dylib
+          lipo -verify_arch arm64 VLC.app/Contents/MacOS/plugins/libdvdnav_plugin.dylib
+          lipo -verify_arch arm64 VLC.app/Contents/MacOS/plugins/libcaopengllayer_plugin.dylib
+          lipo -verify_arch arm64 VLC.app/Contents/MacOS/plugins/libmacosx_plugin.dylib
+          xcrun vtool -show-build VLC.app/Contents/MacOS/VLC
+          mv VLC.app "VLC Angle.app"
+          codesign --verify --deep --strict "VLC Angle.app"
+          ditto -c -k --sequesterRsrc --keepParent "VLC Angle.app" "VLC-Angle-${VLC_TAG}-mac-apple-silicon.zip"
+          ls -la *.zip
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ${{ runner.arch == 'ARM64' && 'mac' || 'mac-cross' }}
+          path: vlc/build/*.zip
+          retention-days: 30
+          if-no-files-found: error
+
+      - uses: actions/setup-python@v5
+        if: runner.arch == 'ARM64'
+        with:
+          python-version: '3.12'
+
+      - name: Test DVD menija iz Mac paketa
+        if: runner.arch == 'ARM64'
+        run: |
+          python3 tests/check_dvd_iso.py 'vlc/build/VLC Angle.app' tests/interactive-udf-root-menu.iso.gz
+
+      - name: Apple Silicon playback, frame accuracy and latency
+        if: always() && runner.arch == 'ARM64' && hashFiles('vlc/build/*.zip') != ''
+        run: |
+          base64 -D -i tests/Frame_ID_VFR.mp4.b64 -o "$RUNNER_TEMP/timing.mp4"
+          python3 tests/check_mac_playback.py 'vlc/build/VLC Angle.app' "$RUNNER_TEMP/timing.mp4"

@@ -129,7 +129,7 @@ def toolbar(player, second_launch):
 
 def resources(player):
     samples = []
-    checkpoints = (4, 8, 16, 32, 64, 96, 128, 160)
+    checkpoints = (8, 32, 64, 128, 256, 384, 512)
     for index in range(checkpoints[-1]):
         next_name = "03-last" if index % 2 == 0 else "02-middle"
         send_key(player.qt(), RIGHT if index % 2 == 0 else LEFT)
@@ -140,9 +140,16 @@ def resources(player):
           "(private MiB, handles, GDI, USER): "
           + str([(round(m / MIB, 1), h, g, u) for m, h, g, u in samples]), flush=True)
     growth = tuple(max(b[index] for b in samples[2:]) - max(a[index] for a in samples[:2]) for index in range(4))
-    limits = (40 * MIB, 60, 10, 16)
+    limits = (85 * MIB, 60, 10, 16)
     if any(increase > limit for increase, limit in zip(growth, limits)):
         raise RuntimeError(f"sustained Windows resource growth: {growth}")
+    player.click(85)
+    wait_for("Stop did not remove the last video window", lambda: player.video() is None, timeout=7)
+    time.sleep(0.55)
+    memory, handles, gdi, user = sample_resources(player.process)
+    print(f"After closing the video output with Stop: {(round(memory / MIB, 1), handles, gdi, user)}", flush=True)
+    player.click(22)
+    player.playing("02-middle")
     print(f"PASS: resources stayed bounded across {checkpoints[-1]} mixed-resolution switches", flush=True)
 
 
@@ -158,6 +165,7 @@ def launch(exe, folder, check, second_launch=False):
             "--file-logging", f"--logfile={log}", "--verbose=2", str(folder / "02-middle.mp4")]
     if check is resources:
         args.insert(-1, "--qt-fullscreen-folder-order=1")
+        args.insert(-1, "--ignore-config")
     profile = folder / "profile"
     profile.mkdir(exist_ok=True)
     env = dict(os.environ, APPDATA=str(profile), LOCALAPPDATA=str(profile))

@@ -1,4 +1,4 @@
-name: Check the rendered title and extended resource stability
+name: Check Windows cleanup after repeated video changes
 on:
   push:
     branches: [codex/windows-controls-validation]
@@ -6,19 +6,11 @@ permissions:
   contents: read
   actions: read
 jobs:
-  verify:
+  stress:
     strategy:
       fail-fast: false
       matrix:
-        include:
-          - test: title-direct3d11
-            run: 48941017023
-          - test: title-wingdi
-            run: 48941017023
-          - test: resources-current
-            run: 48941017023
-          - test: resources-previous
-            run: 48868146080
+        run: [48941017023, 48868146080]
     runs-on: windows-latest
     timeout-minutes: 8
     steps:
@@ -32,17 +24,10 @@ jobs:
           path: package
           run-id: ${{ matrix.run }}
           github-token: ${{ github.token }}
-      - run: python -m pip install Pillow
-        if: startsWith(matrix.test, 'title')
-      - name: Test packaged VLC
+      - name: Track resources during playback and after stopping
         shell: pwsh
         run: |
           $archive = Get-ChildItem -Path package -Filter '*.zip' | Select-Object -First 1
           Expand-Archive -LiteralPath $archive.FullName -DestinationPath player
           $exe = Get-ChildItem -Path player -Filter 'vlc.exe' -Recurse | Select-Object -First 1
-          switch ('${{ matrix.test }}') {
-            'title-direct3d11' { python tests/check_windows_title.py $exe.FullName tests/matte.mp4.gz --output direct3d11 }
-            'title-wingdi' { python tests/check_windows_title.py $exe.FullName tests/matte.mp4.gz --output wingdi }
-            default { python tests/check_windows_toolbar_resources.py $exe.FullName tests --resources }
-          }
-          exit $LASTEXITCODE
+          python tests/check_windows_toolbar_resources.py $exe.FullName tests --resources

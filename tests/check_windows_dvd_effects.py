@@ -11,7 +11,7 @@ from PIL import ImageGrab
 
 from check_windows_controls import send_key
 from check_windows_effects import (
-    CW, DIAGONALS, HFLIP, NORMAL, Player, expect, gesture, noise,
+    CW, NORMAL, Player, expect, gesture, noise,
     restored, set_dpi_aware, set_foreground, viewport, wait_for,
 )
 
@@ -80,20 +80,20 @@ def test_title(player, fullscreen, orientation_only, ultra_only, output):
                 restored(before, value, "Q off on DVD")
         print(f"PASS: DVD Q reduced noise from {before} to {value} and restored it when off", flush=True)
     if not ultra_only:
+        gesture(player, "3", 1)
+        expect(player, "Single angle DVD 3+up stays upright", NORMAL, fullscreen)
         gesture(player, "3", -1)
-        expect(player, "DVD 3+down", HFLIP, fullscreen)
-        gesture(player, "Y", double=True)
-        expect(player, "DVD legacy double Y keeps flip", HFLIP, fullscreen)
+        expect(player, "Single angle DVD 3+down stays upright", NORMAL, fullscreen)
         gesture(player, "R", 1)
-        expect(player, "DVD R+up plus flip", DIAGONALS, fullscreen)
-        gesture(player, "R", double=True)
-        expect(player, "DVD double R retains flip", HFLIP, fullscreen)
+        expect(player, "DVD R+up", CW, fullscreen)
         gesture(player, "3", double=True)
-        expect(player, "DVD double 3", NORMAL, fullscreen)
+        expect(player, "First DVD angle preserves rotation", CW, fullscreen)
+        gesture(player, "R", double=True)
+        expect(player, "DVD double R restores image", NORMAL, fullscreen)
         # Leave rotation active at EOF to check the interactive menu is usable.
         gesture(player, "R", 1)
         expect(player, "DVD rotated again", CW, fullscreen)
-        print("PASS: DVD title rotation, flip, independent resets", flush=True)
+        print("PASS: single-angle DVD never flips on 3 and still rotates with R", flush=True)
 
 
 def run(exe, disc, args):
@@ -130,7 +130,13 @@ def run(exe, disc, args):
                 print("\n".join(line for line in lines if any(
                     term in line.lower() for term in ("using vout display module", "using access_demux",
                                                       "ultra", "voutdisplayevent 'key'", "error:",
-                                                      "rotation", "orientation", "dvdnav_vts_change")))[-2600:], flush=True)
+                                                      "rotation", "orientation", "alternate camera angles", "dvdnav_vts_change")))[-2600:], flush=True)
+
+        if not args.simple and not args.ultra_only:
+            text = log.read_text(encoding="utf-8", errors="replace")
+            if text.count("no alternate camera angles in this title") < 3:
+                raise RuntimeError("Expected three single-angle notices for 3+up, 3+down and double 3")
+            print("PASS: all three gestures reached dvdnav on the single-angle DVD", flush=True)
 
 
 def main():

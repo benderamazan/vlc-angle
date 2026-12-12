@@ -10,7 +10,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        test: [window, direct3d11, exposure, view-zoom]
+        test: [angle, angle-window, middle, middle-window, middle-dvd, middle-d3d9, ctrl-rotate, shift-exit, ultra-plus, ultra-plus-dvd, ultra-plus-window, ultra-plus-d3d9, m2ts, m2ts-silent, m2ts-hevc, direct3d11, navigation, window, dvd-direct3d11, dvd-simple, exposure, view-zoom, overlay, direct3d9, wingdi, portrait, title]
     runs-on: windows-latest
     timeout-minutes: 6
     steps:
@@ -22,7 +22,7 @@ jobs:
         with:
           name: windows
           path: package
-          run-id: 48968325786
+          run-id: 48969769304
           github-token: ${{ github.token }}
       - run: python -m pip install Pillow
       - name: Run pixel and control checks on the packaged Windows player
@@ -32,7 +32,11 @@ jobs:
           Expand-Archive -LiteralPath $archive.FullName -DestinationPath player
           $exe = Get-ChildItem -Path player -Filter 'vlc.exe' -Recurse | Select-Object -First 1
           $test = '${{ matrix.test }}'
-          if ($test -eq 'middle') {
+          if ($test -eq 'angle') {
+            python tests/check_windows_dvd_angles.py $exe.FullName tests/angles.iso.xz --fullscreen
+          } elseif ($test -eq 'angle-window') {
+            python tests/check_windows_dvd_angles.py $exe.FullName tests/angles.iso.xz
+          } elseif ($test -eq 'middle') {
             python tests/check_windows_ultra_plus.py $exe.FullName tests/ultra-plus.mp4.gz --middle
           } elseif ($test -eq 'middle-window') {
             python tests/check_windows_ultra_plus.py $exe.FullName tests/ultra-plus.mp4.gz --middle --windowed

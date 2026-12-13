@@ -179,6 +179,12 @@ jobs:
           $exe = Get-ChildItem -Path player -Filter 'vlc.exe' -Recurse | Select-Object -First 1
           python tests/check_windows_controls.py $exe.FullName tests/key-fixture.mp4.gz
 
+      - name: Test 100% zoom at the cursor and the edges of the video
+        shell: pwsh
+        run: |
+          $exe = Get-ChildItem -Path player -Filter 'vlc.exe' -Recurse | Select-Object -First 1
+          python tests/check_windows_cursor_zoom.py $exe.FullName
+
   release:
     needs: [mac, windows]
     if: always() && github.event_name != 'pull_request'

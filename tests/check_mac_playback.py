@@ -56,10 +56,16 @@ def mac_outputs():
 
 def launch(executable, video, interface, output):
     command = [executable, "-I", interface, "--vout=" + output, "--ignore-config",
-               "--no-media-library", "--no-audio", "--no-video-title-show",
+               "--no-media-library", "--no-metadata-network-access", "--no-audio", "--no-video-title-show",
                "--play-and-exit", "--stop-time=1.3", "-vv", video]
+    # Python needs a search path for LibVLC. Launch the bundle with just
+    # its own LC_RPATH so a broken application cannot pass the launch check.
+    env = os.environ.copy()
+    env.pop("DYLD_LIBRARY_PATH", None)
+    env.pop("VLC_PLUGIN_PATH", None)
+    print(f"Launching {interface}, {output}", flush=True)
     try:
-        result = subprocess.run(command, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+        result = subprocess.run(command, env=env, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
                                 text=True, errors="replace", timeout=40)
     except subprocess.TimeoutExpired as error:
         tail = (error.output or b"")[-12000:].decode(errors="replace")

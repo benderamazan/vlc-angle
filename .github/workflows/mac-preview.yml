@@ -5,11 +5,13 @@ on:
     paths: ['patches/**', 'tests/**', '.github/workflows/mac-preview.yml']
 permissions:
   contents: read
+  actions: read
 env:
   VLC_TAG: "3.0.24"
 jobs:
   mac:
     name: Build and sign the arm64 app
+    if: "!startsWith(github.event.head_commit.message, 'Retest Mac run ')"
     runs-on: macos-15-intel
     timeout-minutes: 340
     steps:
@@ -86,14 +88,40 @@ jobs:
   playback:
     name: Test the packaged app on Apple Silicon
     needs: mac
+    if: >-
+      !cancelled() && (needs.mac.result == 'success' ||
+      (needs.mac.result == 'skipped' && startsWith(github.event.head_commit.message, 'Retest Mac run ')))
     runs-on: macos-26
     timeout-minutes: 25
     steps:
       - uses: actions/checkout@v4
+      # For test-only fixes, reuse the exact package from an earlier run on
+      # this branch. The source patches must still be byte-for-byte identical.
+      - name: Select package built from these patches
+        id: package
+        env:
+          MESSAGE: ${{ github.event.head_commit.message }}
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          run_id="$GITHUB_RUN_ID"
+          if [[ "$MESSAGE" == "Retest Mac run "* ]]; then
+            [[ "$MESSAGE" =~ ^Retest\ Mac\ run\ ([0-9]+)([[:space:]]|$) ]] || exit 1
+            run_id="${BASH_REMATCH[1]}"
+            metadata=$(gh api "repos/$GITHUB_REPOSITORY/actions/runs/$run_id")
+            source=$(jq -er --arg branch "$GITHUB_REF_NAME" --arg repo "$GITHUB_REPOSITORY" '
+              select(.event == "push" and .head_branch == $branch and
+                     .head_repository.full_name == $repo and
+                     .path == ".github/workflows/mac-preview.yml") | .head_sha' <<< "$metadata")
+            git fetch --no-tags --depth=1 origin "$source"
+            git diff --exit-code --stat "$source" HEAD -- patches
+          fi
+          echo "run_id=$run_id" >> "$GITHUB_OUTPUT"
       - uses: actions/download-artifact@v4
         with:
           name: mac-cross
           path: package
+          github-token: ${{ github.token }}
+          run-id: ${{ steps.package.outputs.run_id }}
       - uses: actions/setup-python@v5
         with:
           python-version: '3.12'
@@ -104,10 +132,18 @@ jobs:
           sysctl -n machdep.cpu.brand_string
           ditto -x -k "package/VLC-Angle-${VLC_TAG}-mac-apple-silicon.zip" "$RUNNER_TEMP"
           codesign --verify --deep --strict "$RUNNER_TEMP/VLC Angle.app"
+          shasum -a 256 package/*.zip
+          # Only the ephemeral CI user's Cocoa settings. An unattended test
+          # cannot dismiss the optional online metadata dialog on first run.
+          defaults write org.videolan.vlc VLCFirstRun -bool true
+          defaults write org.videolan.vlc SUEnableAutomaticChecks -bool false
       - name: Test DVD menu, title and return
-        run: python3 tests/check_dvd_iso.py "$RUNNER_TEMP/VLC Angle.app" tests/interactive-udf-root-menu.iso.gz
+        run: |
+          DYLD_LIBRARY_PATH="$RUNNER_TEMP/VLC Angle.app/Contents/MacOS/lib" \
+            python3 tests/check_dvd_iso.py "$RUNNER_TEMP/VLC Angle.app" tests/interactive-udf-root-menu.iso.gz
       - name: Apple Silicon playback, frame accuracy and latency
         if: '!cancelled()'
         run: |
           base64 -D -i tests/Frame_ID_VFR.mp4.b64 -o "$RUNNER_TEMP/timing.mp4"
-          python3 tests/check_mac_playback.py "$RUNNER_TEMP/VLC Angle.app" "$RUNNER_TEMP/timing.mp4"
+          DYLD_LIBRARY_PATH="$RUNNER_TEMP/VLC Angle.app/Contents/MacOS/lib" \
+            python3 -u tests/check_mac_playback.py "$RUNNER_TEMP/VLC Angle.app" "$RUNNER_TEMP/timing.mp4"

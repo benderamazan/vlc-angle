@@ -153,6 +153,8 @@ def main():
     else:
         vlc_directory = vlc_directory / "Contents" / "MacOS"
         library = vlc_directory / "lib" / "libvlc.dylib"
+        # Unlike Contents/MacOS/VLC, Python has no bundle LC_RPATH.
+        c.CDLL(str(library.parent / "libvlccore.dylib"), mode=c.RTLD_GLOBAL)
         dll_directory = nullcontext()
     os.environ["VLC_PLUGIN_PATH"] = str(vlc_directory / "plugins")
     with dll_directory, tempfile.TemporaryDirectory(prefix="vlc-dvd-iso-") as scratch:

@@ -42,7 +42,7 @@ Za lokalnu kompilaciju potrebni su Apple Silicon Mac, Xcode sa izabranim alatima
 bash Build-Apple-Silicon.command
 ```
 
-Skripta preuzima VLC 3.0.24 i odgovarajuće VideoLAN biblioteke, primenjuje zakrpe i upisuje ZIP u novi podfolder pored skripte. Proverava arhitekturu i potpis, zatim izbor dugmadi DVD menija, pokretanje naslova, povratak u meni i frejmove testnog H.264 snimka promenljive brzine. Ako nema ubrzanog prikaza, test to ispisuje i koristi pomoćni video izlaz.
+Skripta preuzima VLC 3.0.24 i odgovarajuće VideoLAN biblioteke, primenjuje zakrpe i upisuje ZIP u novi podfolder pored skripte. Proverava arhitekturu i potpis, zatim izbor dugmadi DVD menija, pokretanje naslova, povratak u meni i frejmove testnog H.264 snimka promenljive brzine. Ako Mac ne nudi ubrzani OpenGL, plejer pokušava da prikaže sliku softverski. Na virtuelnom Macu test proverava i prvi iscrtani frejm. Samo ako nema dostupnog OpenGL konteksta ili ekrana, test koristi pomoćni izlaz bez prikaza.
 
 Vremena u testu predstavljaju dolazak dekodiranog frejma u memoriju. Za poređenje brzine na stvarnom ekranu koristi iste izvorne snimke na obe platforme. Posebno proveri HEVC sa dugim razmakom između ključnih frejmova, ProRes 422, portretni snimak na Retina ekranu i 8K uz uključeni i isključeni Ultra+.
 

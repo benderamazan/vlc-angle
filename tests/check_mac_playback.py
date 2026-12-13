@@ -63,12 +63,16 @@ def mac_outputs():
         return "macosx", "caopengllayer"
     if formats["view"] == "1":
         return "macosx", "vout_macosx"
-    print("No accelerated OpenGL context. Testing Cocoa with dummy video output.")
+    if formats["soft_view"] == "1":
+        print("Testing automatic fallback to an unaccelerated OpenGL view.")
+        return "macosx", "fallback"
+    print("No usable OpenGL context. Testing Cocoa with dummy video output.")
     return "macosx", "dummy"
 
 
 def launch(executable, video, interface, output):
-    command = [executable, "-I", interface, "--vout=" + output, "--ignore-config",
+    select_output = [] if output == "fallback" else ["--vout=" + output]
+    command = [executable, "-I", interface, *select_output, "--ignore-config",
                "--no-media-library", "--no-metadata-network-access", "--no-audio", "--no-video-title-show",
                "--play-and-exit", "--stop-time=1.3", "-vv", video]
     # Python needs a search path for LibVLC. Launch the bundle with just
@@ -84,10 +88,18 @@ def launch(executable, video, interface, output):
         tail = (error.output or b"")[-12000:].decode(errors="replace")
         raise RuntimeError(f"VLC did not exit after playback\n{tail}") from error
     log = result.stdout
-    display_module = "vdummy" if output == "dummy" else output
+    display_module = {"dummy": "vdummy", "fallback": "vout_macosx"}.get(output, output)
     markers = [f'using interface module "{interface}"', 'using video decoder module "',
                f'using vout display module "{display_module}"',
                "Received first picture", "end of playlist, exiting"]
+    if output == "fallback":
+        markers.append("Using fallback OpenGL pixel format")
+    if display_module == "vout_macosx":
+        markers.append("Presented first OpenGL frame")
+    for line in log.splitlines():
+        if any(marker in line for marker in ("using video decoder module", "using vout display module",
+                                              "Using fallback OpenGL", "Presented first OpenGL frame")):
+            print(line, flush=True)
     missing = [marker for marker in markers if marker not in log]
     if result.returncode or missing:
         raise RuntimeError(f"VLC exit={result.returncode}, missing={missing}\n{log[-12000:]}")

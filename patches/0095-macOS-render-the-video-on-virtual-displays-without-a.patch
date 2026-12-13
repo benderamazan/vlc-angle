@@ -1,0 +1,289 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: VLC Angle <dev@localhost>
+Date: Sun, 13 Dec 2026 15:14:54 +0100
+Subject: [PATCH] macOS: render the video on virtual displays without an
+ accelerated format
+
+Keep accelerated displays first. Only if an accelerated NSOpenGL view cannot be created, use the native fallback format and upload CPU planes through the existing CoreVideo filter. Balance GL and view lifetimes on failure, remove the screen observer with its view, and confirm the first completed draw.
+---
+ modules/video_output/caopengllayer.m | 14 ++--
+ modules/video_output/macosx.m        | 98 ++++++++++++++++++++--------
+ 2 files changed, 79 insertions(+), 33 deletions(-)
+
+diff --git a/modules/video_output/caopengllayer.m b/modules/video_output/caopengllayer.m
+index d170356..bbae6ba 100644
+--- a/modules/video_output/caopengllayer.m
++++ b/modules/video_output/caopengllayer.m
+@@ -164,11 +164,10 @@ CGLContextObj vlc_CreateCGLContext()
+     }
+ 
+     err = CGLCreateContext(pix, NULL, &ctx);
+-    if (err != kCGLNoError || ctx == NULL) {
++    CGLDestroyPixelFormat(pix);
++    if (err != kCGLNoError || ctx == NULL)
+         return NULL;
+-    }
+ 
+-    CGLDestroyPixelFormat(pix);
+     return ctx;
+ }
+ 
+@@ -315,11 +314,16 @@ static int Open(vlc_object_t *this)
+         // for VLC to deal with the CGL context. Usually this should be done
+         // by a proper opengl provider module, but we do not have that currently.
+         sys->gl = vlc_object_create(vd, sizeof(*sys->gl));
+-        if (unlikely(!sys->gl))
++        if (unlikely(!sys->gl)) {
++            CGLReleaseContext(cgl_ctx);
+             goto error;
+-        
++        }
++
+         struct vlc_gl_sys *glsys = sys->gl->sys = malloc(sizeof(*glsys));
+         if (unlikely(!glsys)) {
++            CGLReleaseContext(cgl_ctx);
++            vlc_object_release(sys->gl);
++            sys->gl = NULL;
+             Close(this);
+             return VLC_ENOMEM;
+         }
+diff --git a/modules/video_output/macosx.m b/modules/video_output/macosx.m
+index 483e169..17de22d 100644
+--- a/modules/video_output/macosx.m
++++ b/modules/video_output/macosx.m
+@@ -46,6 +46,7 @@
+ #include <vlc_plugin.h>
+ #include <vlc_vout_display.h>
+ #include <vlc_opengl.h>
++#include <vlc_atomic.h>
+ #include <vlc_dialog.h>
+ #include "opengl/vout_helper.h"
+ #include "mac_review.h"
+@@ -94,7 +95,10 @@ vlc_module_end ()
+ {
+     vout_display_t *vd;
+     BOOL _hasPendingReshape;
++    BOOL _fallbackFormat;
+ }
++- (id)initWithVLCAcceleration:(BOOL)accelerated;
++- (BOOL)usesFallbackFormat;
+ - (void)setVoutDisplay:(vout_display_t *)vd;
+ - (void)setVoutFlushing:(BOOL)flushing;
+ @end
+@@ -112,7 +116,8 @@ struct vout_display_sys_t
+ 
+     picture_pool_t *pool;
+     picture_t *current;
+-    bool has_first_frame;
++    bool prepared;
++    atomic_bool has_first_frame;
+ 
+     vout_display_place_t place;
+ };
+@@ -143,6 +148,7 @@ static int Open (vlc_object_t *this)
+             msg_Err (this, "no OpenGL hardware acceleration found. this can lead to slow output and unexpected results");
+ 
+         vd->sys = sys;
++        atomic_init(&sys->has_first_frame, false);
+         sys->pool = NULL;
+         sys->embed = NULL;
+         sys->vgl = NULL;
+@@ -178,6 +184,21 @@ static int Open (vlc_object_t *this)
+             goto error;
+         }
+ 
++        if ([sys->glView usesFallbackFormat]) {
++            /* A virtual display may offer no accelerated pixel format, even
++             * though CoreGraphics claims acceleration. Use the existing
++             * CoreVideo download filter instead of mapping an IOSurface
++             * into a software GL context. Leave the decoder format alone. */
++            msg_Warn(vd, "Using fallback OpenGL pixel format");
++            switch (vd->fmt.i_chroma) {
++                case VLC_CODEC_CVPX_NV12:
++                case VLC_CODEC_CVPX_I420: vd->fmt.i_chroma = VLC_CODEC_I420; break;
++                case VLC_CODEC_CVPX_P010: vd->fmt.i_chroma = VLC_CODEC_I420_10L; break;
++                case VLC_CODEC_CVPX_UYVY: vd->fmt.i_chroma = VLC_CODEC_UYVY; break;
++                case VLC_CODEC_CVPX_BGRA: vd->fmt.i_chroma = VLC_CODEC_BGRA; break;
++                default: break;
++            }
++        }
+         [sys->glView setVoutDisplay:vd];
+ 
+         /* We don't wait, that means that we'll have to be careful about releasing
+@@ -210,6 +231,7 @@ static int Open (vlc_object_t *this)
+         if( unlikely( !sys->gl->sys ) )
+         {
+             vlc_object_release(sys->gl);
++            sys->gl = NULL;
+             goto error;
+         }
+         glsys->locked_ctx = NULL;
+@@ -332,7 +354,7 @@ static void PictureRender (vout_display_t *vd, picture_t *pic, subpicture_t *sub
+ 
+     if (vlc_gl_MakeCurrent(sys->gl) == VLC_SUCCESS)
+     {
+-        vout_display_opengl_Prepare (sys->vgl, pic, subpicture);
++        sys->prepared = vout_display_opengl_Prepare(sys->vgl, pic, subpicture) == VLC_SUCCESS;
+         vlc_gl_ReleaseCurrent(sys->gl);
+     }
+ }
+@@ -341,7 +363,7 @@ static void PictureDisplay (vout_display_t *vd, picture_t *pic, subpicture_t *su
+ {
+     vout_display_sys_t *sys = vd->sys;
+     [sys->glView setVoutFlushing:YES];
+-    if (vlc_gl_MakeCurrent(sys->gl) == VLC_SUCCESS)
++    if (sys->prepared && vlc_gl_MakeCurrent(sys->gl) == VLC_SUCCESS)
+     {
+         if (@available(macOS 10.14, *)) {
+             vout_display_place_t place;
+@@ -352,12 +374,16 @@ static void PictureDisplay (vout_display_t *vd, picture_t *pic, subpicture_t *su
+                                          place.width, place.height);
+         }
+ 
+-        vout_display_opengl_Display (sys->vgl, &vd->source);
++        if (vout_display_opengl_Display(sys->vgl, &vd->source) == VLC_SUCCESS &&
++            !atomic_load(&sys->has_first_frame)) {
++            atomic_store(&sys->has_first_frame, true);
++            msg_Dbg(vd, "Presented first OpenGL frame");
++        }
+         vlc_gl_ReleaseCurrent(sys->gl);
+     }
+     [sys->glView setVoutFlushing:NO];
+     picture_Release (pic);
+-    sys->has_first_frame = true;
++    sys->prepared = false;
+ 
+     if (subpicture)
+         subpicture_Delete(subpicture);
+@@ -479,13 +505,15 @@ static void OpenglSwap (vlc_gl_t *gl)
+ + (void)getNewView:(NSValue *)value
+ {
+     id *ret = [value pointerValue];
+-    *ret = [[self alloc] init];
++    *ret = [[self alloc] initWithVLCAcceleration:YES];
++    if (!*ret)
++        *ret = [[self alloc] initWithVLCAcceleration:NO];
+ }
+ 
+ /**
+  * Gets called by the Open() method.
+  */
+-- (id)init
++- (id)initWithVLCAcceleration:(BOOL)accelerated
+ {
+     VLCAssertMainThread();
+ 
+@@ -494,26 +522,33 @@ static void OpenglSwap (vlc_gl_t *gl)
+     NSOpenGLPixelFormatAttribute attribs[] =
+     {
+         NSOpenGLPFADoubleBuffer,
+-        NSOpenGLPFAAccelerated,
+-        NSOpenGLPFANoRecovery,
+         NSOpenGLPFAColorSize, 24,
+         NSOpenGLPFAAlphaSize, 8,
+         NSOpenGLPFADepthSize, 0,
+         NSOpenGLPFAWindow,
+         NSOpenGLPFAAllowOfflineRenderers,
++        accelerated ? NSOpenGLPFAAccelerated : 0,
++        NSOpenGLPFANoRecovery,
+         0
+     };
+ 
+     NSOpenGLPixelFormat *fmt = [[NSOpenGLPixelFormat alloc] initWithAttributes:attribs];
+ 
+-    if (!fmt)
++    if (!fmt) {
++        [self release];
+         return nil;
++    }
+ 
+     self = [super initWithFrame:NSMakeRect(0,0,10,10) pixelFormat:fmt];
+     [fmt release];
+ 
+     if (!self)
+         return nil;
++    if (![[self openGLContext] CGLContextObj]) {
++        [self release];
++        return nil;
++    }
++    _fallbackFormat = !accelerated;
+ 
+     /* enable HiDPI support */
+     [self setWantsBestResolutionOpenGLSurface:YES];
+@@ -532,19 +567,26 @@ static void OpenglSwap (vlc_gl_t *gl)
+     GLint params[] = { 1 };
+     CGLSetParameter ([[self openGLContext] CGLContextObj], kCGLCPSwapInterval, params);
+ 
+-    [[NSNotificationCenter defaultCenter] addObserverForName:NSApplicationDidChangeScreenParametersNotification
+-                                                      object:[NSApplication sharedApplication]
+-                                                       queue:nil
+-                                                  usingBlock:^(NSNotification *notification) {
+-                                                      [self performSelectorOnMainThread:@selector(reshape)
+-                                                                             withObject:nil
+-                                                                          waitUntilDone:NO];
+-                                                  }];
++    [[NSNotificationCenter defaultCenter] addObserver:self
++                                             selector:@selector(screenParametersChanged:)
++                                                 name:NSApplicationDidChangeScreenParametersNotification
++                                               object:[NSApplication sharedApplication]];
+ 
+     [self setAutoresizingMask:NSViewWidthSizable | NSViewHeightSizable];
+     return self;
+ }
+ 
++- (BOOL)usesFallbackFormat
++{
++    return _fallbackFormat;
++}
++
++- (void)screenParametersChanged:(NSNotification *)notification
++{
++    (void)notification;
++    [self performSelectorOnMainThread:@selector(reshape) withObject:nil waitUntilDone:NO];
++}
++
+ - (void)dealloc
+ {
+     [[NSNotificationCenter defaultCenter] removeObserver:self];
+@@ -592,7 +634,7 @@ static void OpenglSwap (vlc_gl_t *gl)
+     VLCAssertMainThread();
+ 
+     @synchronized(self) {
+-        BOOL hasFirstFrame = vd && vd->sys->has_first_frame;
++        BOOL hasFirstFrame = vd && atomic_load(&vd->sys->has_first_frame);
+         return !_hasPendingReshape && hasFirstFrame;
+     }
+ }
+@@ -636,7 +678,7 @@ static void OpenglSwap (vlc_gl_t *gl)
+     /* The GL lock is already held by drawRect. Hold the view guard until
+      * drawing completes so setVoutDisplay:nil cannot retire this display. */
+     @synchronized(self) {
+-        if (!vd || !vd->sys->has_first_frame) {
++        if (!vd || !atomic_load(&vd->sys->has_first_frame)) {
+             glClear(GL_COLOR_BUFFER_BIT);
+             return;
+         }
+@@ -665,15 +707,15 @@ static void OpenglSwap (vlc_gl_t *gl)
+     vout_display_place_t place;
+ 
+     @synchronized(self) {
+-        if (vd) {
+-            vout_display_cfg_t cfg_tmp = *(vd->cfg);
+-            cfg_tmp.display.width  = bounds.size.width;
+-            cfg_tmp.display.height = bounds.size.height;
++        if (!vd)
++            return;
++        vout_display_cfg_t cfg_tmp = *(vd->cfg);
++        cfg_tmp.display.width  = bounds.size.width;
++        cfg_tmp.display.height = bounds.size.height;
+ 
+-            vout_display_PlacePicture (&place, &vd->source, &cfg_tmp, false);
+-            vd->sys->place = place;
+-            vout_display_SendEventDisplaySize (vd, bounds.size.width, bounds.size.height);
+-        }
++        vout_display_PlacePicture (&place, &vd->source, &cfg_tmp, false);
++        vd->sys->place = place;
++        vout_display_SendEventDisplaySize (vd, bounds.size.width, bounds.size.height);
+     }
+ 
+     if ([self lockgl]) {

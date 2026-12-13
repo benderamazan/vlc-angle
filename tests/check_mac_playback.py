@@ -88,18 +88,22 @@ def launch(executable, video, interface, output):
         tail = (error.output or b"")[-12000:].decode(errors="replace")
         raise RuntimeError(f"VLC did not exit after playback\n{tail}") from error
     log = result.stdout
-    display_module = {"dummy": "vdummy", "fallback": "vout_macosx"}.get(output, output)
+    # --vout=vout_macosx is a selection alias. VLC logs the first
+    # shortcut of that module ("macosx") once the view has opened.
+    display_module = {"dummy": "vdummy", "fallback": "macosx",
+                      "vout_macosx": "macosx"}.get(output, output)
     markers = [f'using interface module "{interface}"', 'using video decoder module "',
                f'using vout display module "{display_module}"',
                "Received first picture", "end of playlist, exiting"]
     if output == "fallback":
         markers.append("Using fallback OpenGL pixel format")
-    if display_module == "vout_macosx":
+    if display_module == "macosx":
         markers.append("Presented first OpenGL frame")
     for line in log.splitlines():
         if any(marker in line for marker in ("using video decoder module", "using vout display module",
                                               "Using fallback OpenGL", "Presented first OpenGL frame")):
             print(line, flush=True)
+    print("Late-picture warnings during launch:", log.count("picture is too late to be displayed"))
     missing = [marker for marker in markers if marker not in log]
     if result.returncode or missing:
         raise RuntimeError(f"VLC exit={result.returncode}, missing={missing}\n{log[-12000:]}")

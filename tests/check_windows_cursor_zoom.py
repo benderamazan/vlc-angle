@@ -1,4 +1,4 @@
-"""Exercise 1 and 0 using the real Windows cursor and rendered desktop colors."""
+"""Check both states of the 1 hotkey using the real Windows cursor and desktop colors."""
 import argparse
 import ctypes as c
 from ctypes import wintypes as w
@@ -77,28 +77,28 @@ def verify(player, screen, movie):
     qt = window("Qt")
     bind("SetForegroundWindow", w.BOOL, w.HWND)(qt)
     time.sleep(.35)
-    for label, u, v, repeat in (("Center", .5, .5, False),
-                                 ("Recenter at 100%", .9, .9, True),
-                                 ("Bottom edge", .5, .995, False),
-                                 ("Upper left", .005, .005, False),
-                                 ("Lower right", .995, .995, False),
-                                 ("Off-center", .3, .35, False)):
-        x, y, width, height = full if repeat else fit
+    x, y, width, height = fit
+    for label, u, v in (("Center", .5, .5), ("Bottom edge", .5, .995),
+                         ("Upper left", .005, .005), ("Lower right", .995, .995),
+                         ("Off-center", .3, .35)):
         if not move(x + int(u * width), y + int(v * height)):
             raise c.WinError(c.get_last_error())
         time.sleep(.08)
         send_key(hwnd, ord("1"))
-        # The second press acts within the existing central 1:1 crop.
-        if repeat:
-            cx, cy = mw / 2 + (u - .5) * sw, mh / 2 + (v - .5) * sh
-        else:
-            cx, cy = u * mw, v * mh
-        left = round(max(0, min(cx - sw / 2, mw - sw)))
-        top = round(max(0, min(cy - sh / 2, mh - sh)))
-        hwnd = expect(label, full, (left, top, sw, sh))
-        if label != "Center":
-            send_key(hwnd, ord("0"))
-            hwnd = expect("Reset", fit, (0, 0, mw, mh))
+        left = round(max(0, min(u * mw - sw / 2, mw - sw)))
+        top = round(max(0, min(v * mh - sh / 2, mh - sh)))
+        crop = (left, top, sw, sh)
+        hwnd = expect(label, full, crop)
+        if label == "Center":
+            send_key(hwnd, ord("1"), repeat=True)
+            time.sleep(.4)
+            hwnd = expect("Held key does not toggle", full, crop)
+
+        # Returning to fit is independent of the pointer's new position.
+        if not move(int(sw * .8), int(sh * .25)):
+            raise c.WinError(c.get_last_error())
+        send_key(hwnd, ord("1"))
+        hwnd = expect("Second 1 restores the whole video", fit, (0, 0, mw, mh))
     post_message(qt, 0x0010, 0, 0)  # WM_CLOSE
     if player.wait(timeout=8):
         raise RuntimeError("VLC failed to close cleanly")

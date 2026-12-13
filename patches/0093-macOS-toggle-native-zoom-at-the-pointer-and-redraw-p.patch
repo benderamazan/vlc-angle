@@ -1,0 +1,314 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: VLC Angle <dev@localhost>
+Date: Sun, 13 Dec 2026 14:41:37 +0100
+Subject: [PATCH 93/93] macOS: toggle native zoom at the pointer and redraw
+ paused effects on demand
+
+Map AppKit coordinates through the visible crop and keep the physical viewport inside the source. Coalesce inspection updates and reuse successful IOSurface bindings when the same image is redrawn. Do not retain extra VideoToolbox surfaces.
+---
+ modules/gui/macosx/VLCVoutView.m             | 35 ++++++++++++++++----
+ modules/video_output/caopengllayer.m         |  2 +-
+ modules/video_output/mac_review.h            | 34 ++++++++++++++-----
+ modules/video_output/mac_review_gesture.h    |  2 +-
+ modules/video_output/macosx.m                |  2 +-
+ modules/video_output/opengl/converter_cvpx.c | 14 ++++++++
+ src/video_output/video_output.c              | 31 +++++++++++++++--
+ src/video_output/vout_internal.h             |  3 ++
+ 8 files changed, 103 insertions(+), 20 deletions(-)
+
+diff --git a/modules/gui/macosx/VLCVoutView.m b/modules/gui/macosx/VLCVoutView.m
+index c57110f..0a97fee 100644
+--- a/modules/gui/macosx/VLCVoutView.m
++++ b/modules/gui/macosx/VLCVoutView.m
+@@ -276,6 +276,32 @@
+     }
+ }
+ 
++- (void)sendReviewGesture:(mac_review_gesture_t *)gesture
++{
++    if (var_SetAddress(p_vout, "mac-review-area", gesture) == VLC_SUCCESS) {
++        vlc_value_t clear = { .p_address = NULL };
++        var_Change(p_vout, "mac-review-area", VLC_VAR_SETVALUE, &clear, NULL);
++    }
++}
++
++- (void)toggleNativeAtCursor
++{
++    [self cancelInspectionGesture];
++    // A keyboard event has no reliable mouse location. Normalize in points
++    // here. The display computes the 1:1 crop in physical backing pixels.
++    mac_review_gesture_t g = { .native_pixels = true, .x0 = -1, .y0 = -1 };
++    NSRect bounds = self.bounds;
++    NSWindow *window = self.window;
++    if (window && NSWidth(bounds) > 0 && NSHeight(bounds) > 0) {
++        NSPoint p = [self convertPoint:[window mouseLocationOutsideOfEventStream] fromView:nil];
++        g.x0 = (p.x - NSMinX(bounds)) / NSWidth(bounds);
++        g.y0 = (p.y - NSMinY(bounds)) / NSHeight(bounds);
++        if (!self.isFlipped)
++            g.y0 = 1 - g.y0;
++    }
++    [self sendReviewGesture:&g];
++}
++
+ - (BOOL)reviewKeyDown:(NSEvent *)event modifiers:(NSUInteger)modifiers menu:(BOOL)menu
+ {
+     NSString *characters = [[event charactersIgnoringModifiers] lowercaseString];
+@@ -314,11 +340,9 @@
+             var_SetInteger(p_vout->obj.libvlc, "key-action",
+                            modifiers ? ACTIONID_FRAME_PREVIOUS : ACTIONID_FRAME_WHEEL_NEXT);
+             return YES;
+-        case '0':
+         case '1':
+             if (![event isARepeat])
+-                var_SetInteger(p_vout, "mac-review-command",
+-                               key == '0' ? ACTIONID_ZOOM_FIT_SCREEN : ACTIONID_ZOOM_NATIVE_PIXELS);
++                [self toggleNativeAtCursor];
+             return YES;
+         case 'u':
+             return var_GetBool(p_vout, "dvd-video");
+@@ -534,10 +558,7 @@
+             g.y0 = 1 - g.y0;
+             g.y1 = 1 - g.y1;
+         }
+-        if (var_SetAddress(p_vout, "mac-review-area", &g) == VLC_SUCCESS) {
+-            vlc_value_t clear = { .p_address = NULL };
+-            var_Change(p_vout, "mac-review-area", VLC_VAR_SETVALUE, &clear, NULL);
+-        }
++        [self sendReviewGesture:&g];
+         _reviewStart = point;
+     }
+     if (up)
+diff --git a/modules/video_output/caopengllayer.m b/modules/video_output/caopengllayer.m
+index 80931ef..d170356 100644
+--- a/modules/video_output/caopengllayer.m
++++ b/modules/video_output/caopengllayer.m
+@@ -146,7 +146,7 @@ CGLContextObj vlc_CreateCGLContext()
+         kCGLPFANoRecovery,
+         kCGLPFAColorSize, 24,
+         kCGLPFAAlphaSize, 8,
+-        kCGLPFADepthSize, 24,
++        kCGLPFADepthSize, 0, // The video renderer disables depth testing.
+         0, // If ever extending this list, adjust the offset below!
+         0
+     };
+diff --git a/modules/video_output/mac_review.h b/modules/video_output/mac_review.h
+index d88b91e..4a45f92 100644
+--- a/modules/video_output/mac_review.h
++++ b/modules/video_output/mac_review.h
+@@ -50,9 +50,33 @@ static inline double MacClamp(double v, double pad)
+ 
+ static void MacReviewArea(mac_review_t *r, const mac_review_gesture_t *g)
+ {
+-    if (!g || r->width <= 0 || r->height <= 0)
++    if (!g)
+         return;
+     video_inspection_t *v = &r->view;
++    if (g->native_pixels) {
++        const bool fit = v->mode == INSPECTION_NATIVE;
++        v->mode = fit ? INSPECTION_FIT : INSPECTION_NATIVE;
++        v->width = v->height = 1;
++        v->center_x = v->center_y = 0.5;
++        if (fit || r->width <= 0 || r->height <= 0)
++            return;
++
++        /* The last drawn rectangle already includes rotation, flips and
++         * any panned region. A point in a margin has no video target. */
++        double x = g->x0, y = g->y0;
++        const double left = fmax(0, r->left), top = fmax(0, r->top);
++        const double right = fmin(1, r->left + r->width);
++        const double bottom = fmin(1, r->top + r->height);
++        if (!(x >= left && x < right && y >= top && y < bottom)) {
++            x = (left + right) * 0.5;
++            y = (top + bottom) * 0.5;
++        }
++        v->center_x = (x - r->left) / r->width;
++        v->center_y = (y - r->top) / r->height;
++        return;
++    }
++    if (r->width <= 0 || r->height <= 0)
++        return;
+     if (g->pan) {
+         if (v->mode == INSPECTION_FIT)
+             return;
+@@ -98,13 +122,6 @@ static int MacReviewCommand(vlc_object_t *obj, const char *name, vlc_value_t old
+     if (!strcmp(name, "mac-review-area"))
+         MacReviewArea(r, value.p_address);
+     else switch (value.i_int) {
+-        case ACTIONID_ZOOM_FIT_SCREEN:
+-        case ACTIONID_ZOOM_NATIVE_PIXELS:
+-            v->mode = value.i_int == ACTIONID_ZOOM_NATIVE_PIXELS && v->mode != INSPECTION_NATIVE
+-                    ? INSPECTION_NATIVE : INSPECTION_FIT;
+-            v->center_x = v->center_y = 0.5;
+-            v->width = v->height = 1;
+-            break;
+         case ACTIONID_VIEW_ROTATE_CW:
+         case ACTIONID_VIEW_ROTATE_CCW:
+         case ACTIONID_VIEW_ROTATE_RESET: {
+@@ -153,6 +170,7 @@ static int MacReviewCommand(vlc_object_t *obj, const char *name, vlc_value_t old
+     }
+     input_item_SetVideoInspection(r->item, v);
+     vlc_mutex_unlock(&r->lock);
++    var_TriggerCallback(obj, "mac-review-redraw");
+     if (message)
+         vout_OSDMessage((vout_thread_t *)obj, VOUT_SPU_CHANNEL_OSD, "%s", message);
+     return VLC_SUCCESS;
+diff --git a/modules/video_output/mac_review_gesture.h b/modules/video_output/mac_review_gesture.h
+index 3f19573..64c79d9 100644
+--- a/modules/video_output/mac_review_gesture.h
++++ b/modules/video_output/mac_review_gesture.h
+@@ -4,7 +4,7 @@
+ /* Coordinates are relative to the drawable, with the origin at the top left.
+  * The sender owns the payload for the duration of the synchronous callback. */
+ typedef struct {
+-    bool pan;
++    bool pan, native_pixels;
+     double x0, y0, x1, y1;
+ } mac_review_gesture_t;
+ #endif
+diff --git a/modules/video_output/macosx.m b/modules/video_output/macosx.m
+index 7d5c864..483e169 100644
+--- a/modules/video_output/macosx.m
++++ b/modules/video_output/macosx.m
+@@ -498,7 +498,7 @@ static void OpenglSwap (vlc_gl_t *gl)
+         NSOpenGLPFANoRecovery,
+         NSOpenGLPFAColorSize, 24,
+         NSOpenGLPFAAlphaSize, 8,
+-        NSOpenGLPFADepthSize, 24,
++        NSOpenGLPFADepthSize, 0,
+         NSOpenGLPFAWindow,
+         NSOpenGLPFAAllowOfflineRenderers,
+         0
+diff --git a/modules/video_output/opengl/converter_cvpx.c b/modules/video_output/opengl/converter_cvpx.c
+index 906533f..982a93f 100644
+--- a/modules/video_output/opengl/converter_cvpx.c
++++ b/modules/video_output/opengl/converter_cvpx.c
+@@ -40,6 +40,7 @@ struct priv
+     CVOpenGLESTextureRef last_cvtexs[PICTURE_PLANE_MAX];
+ #else
+     picture_t *last_pic;
++    bool mapped;
+     CGLContextObj gl_ctx;
+ #endif
+ };
+@@ -107,7 +108,19 @@ tc_cvpx_update(const opengl_tex_converter_t *tc, GLuint *textures,
+ 
+     CVPixelBufferRef pixelBuffer = cvpxpic_get_ref(pic);
+ 
++    /* The main textures live for the lifetime of the converter. Retaining
++     * last_pic keeps its CVPixelBuffer alive. A paused redisplay may use a
++     * different picture wrapper for the very same buffer. The draw still
++     * binds the textures and updates the crop, effects and subtitles. */
++    if (priv->mapped && priv->last_pic &&
++        cvpxpic_get_ref(priv->last_pic) == pixelBuffer)
++        return VLC_SUCCESS;
++
++    /* Never reuse a partial set of planes after a failed mapping. */
++    priv->mapped = false;
+     IOSurfaceRef surface = CVPixelBufferGetIOSurface(pixelBuffer);
++    if (!surface)
++        return VLC_EGENERIC;
+ 
+     for (unsigned i = 0; i < tc->tex_count; ++i)
+     {
+@@ -135,6 +148,7 @@ tc_cvpx_update(const opengl_tex_converter_t *tc, GLuint *textures,
+             picture_Release(priv->last_pic);
+         priv->last_pic = picture_Hold(pic);
+     }
++    priv->mapped = true;
+ 
+     return VLC_SUCCESS;
+ }
+diff --git a/src/video_output/video_output.c b/src/video_output/video_output.c
+index 5133637..3fe56d1 100644
+--- a/src/video_output/video_output.c
++++ b/src/video_output/video_output.c
+@@ -157,6 +157,20 @@ input_thread_t *vout_HoldInput(vout_thread_t *vout)
+     return (input_thread_t *)input;
+ }
+ 
++#ifdef __APPLE__
++static int RequestReviewRedraw(vlc_object_t *obj, const char *name,
++                               vlc_value_t old, vlc_value_t value, void *opaque)
++{
++    VLC_UNUSED(obj); VLC_UNUSED(name); VLC_UNUSED(old); VLC_UNUSED(value);
++    vout_thread_t *vout = opaque;
++    /* A drag may generate many updates during one draw. Consume only the
++     * latest state, without queuing commands or waiting on AppKit. */
++    if (!atomic_exchange(&vout->p->review_redraw, true))
++        vout_control_Wake(&vout->p->control);
++    return VLC_SUCCESS;
++}
++#endif
++
+ static vout_thread_t *VoutCreate(vlc_object_t *object,
+                                  const vout_configuration_t *cfg)
+ {
+@@ -185,6 +199,11 @@ static vout_thread_t *VoutCreate(vlc_object_t *object,
+     VoutSetDvdState(vout, cfg->input);
+ 
+     vout_control_Init(&vout->p->control);
++#ifdef __APPLE__
++    atomic_init(&vout->p->review_redraw, false);
++    var_Create(vout, "mac-review-redraw", VLC_VAR_VOID);
++    var_AddCallback(vout, "mac-review-redraw", RequestReviewRedraw, vout);
++#endif
+     vout_control_PushVoid(&vout->p->control, VOUT_CONTROL_INIT);
+ 
+     vout_statistic_Init(&vout->p->statistic);
+@@ -332,6 +351,9 @@ static void VoutDestructor(vlc_object_t *object)
+     free(vout->p->splitter_name);
+ 
+     /* Destroy the locks */
++#ifdef __APPLE__
++    var_DelCallback(vout, "mac-review-redraw", RequestReviewRedraw, vout);
++#endif
+     vlc_mutex_destroy(&vout->p->spu_lock);
+     vlc_mutex_destroy(&vout->p->filter.lock);
+     vout_control_Clean(&vout->p->control);
+@@ -1401,6 +1423,11 @@ static void ThreadPrepareStepPicture(vout_thread_t *vout, vlc_tick_t pts,
+ static int ThreadDisplayPicture(vout_thread_t *vout, vlc_tick_t *deadline)
+ {
+     bool paused = vout->p->pause.is_on;
++#ifdef __APPLE__
++    const bool redraw = atomic_exchange(&vout->p->review_redraw, false) && paused;
++#else
++    const bool redraw = false;
++#endif
+     const bool dvd = ThreadDvdTitle(vout);
+     if (!dvd && vout->p->dvd_history.count != 0)
+         ThreadClearDvdHistory(vout);
+@@ -1409,7 +1436,7 @@ static int ThreadDisplayPicture(vout_thread_t *vout, vlc_tick_t *deadline)
+     if (paused && deadline && preview >= 0) {
+         *deadline = vout->p->displayed.date + VOUT_REDISPLAY_DELAY;
+         const vlc_tick_t now = mdate();
+-        if (*deadline <= now) {
++        if (redraw || *deadline <= now) {
+             ThreadRenderDvdPreview(vout, vout->p->dvd_history.pictures[preview]);
+             *deadline = mdate() + VOUT_REDISPLAY_DELAY;
+         }
+@@ -1472,7 +1499,7 @@ static int ThreadDisplayPicture(vout_thread_t *vout, vlc_tick_t *deadline)
+         date_refresh = vout->p->displayed.date + VOUT_REDISPLAY_DELAY;
+         if (!paused)
+             date_refresh -= render_delay;
+-        refresh = date_refresh <= date;
++        refresh = redraw || date_refresh <= date;
+     }
+     bool force_refresh = !drop_next_frame && refresh;
+ 
+diff --git a/src/video_output/vout_internal.h b/src/video_output/vout_internal.h
+index 2e13fd0..131f600 100644
+--- a/src/video_output/vout_internal.h
++++ b/src/video_output/vout_internal.h
+@@ -97,6 +97,9 @@ struct vout_thread_sys_t
+ 
+     atomic_int_fast64_t displayed_media_pts;
+     atomic_uint displayed_media_serial;
++#ifdef __APPLE__
++    atomic_bool review_redraw;
++#endif
+ 
+     struct {
+         vlc_tick_t  last;
+-- 
+2.56.1
+

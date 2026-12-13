@@ -77,10 +77,16 @@ jobs:
           retention-days: 30
           if-no-files-found: error
 
+      - name: Check cursor zoom and crop geometry on macOS
+        run: |
+          cc -std=gnu11 -O2 -Ivlc/include -Ivlc/modules/video_output \
+            tests/check_mac_zoom.c -lm -o "$RUNNER_TEMP/check_mac_zoom"
+          "$RUNNER_TEMP/check_mac_zoom"
+
   playback:
     name: Test the packaged app on Apple Silicon
     needs: mac
-    runs-on: macos-15
+    runs-on: macos-26
     timeout-minutes: 25
     steps:
       - uses: actions/checkout@v4

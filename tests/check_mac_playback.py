@@ -9,7 +9,7 @@ import subprocess
 import tempfile
 from pathlib import Path
 from statistics import median
-from threading import Lock
+from threading import Condition
 from time import monotonic, sleep
 
 
@@ -118,7 +118,7 @@ def verify(vlc, core, clips):
     storage = c.create_string_buffer(size + 31)
     pixels = (c.c_ubyte * size).from_buffer(storage, -c.addressof(storage) % 32)
     shown = []
-    lock = Lock()
+    lock = Condition()
 
     @VideoFormat
     def video_format(_opaque, chroma, width, height, pitches, lines):
@@ -144,6 +144,7 @@ def verify(vlc, core, clips):
         with lock:
             if not shown or shown[-1][0] != frame:
                 shown.append((frame, now))
+                lock.notify_all()
 
     def frames():
         with lock:
@@ -157,6 +158,28 @@ def verify(vlc, core, clips):
                 return snapshot
             sleep(0.004)
         raise RuntimeError(f"{label} timed out, state={state(player)}, frames={frames()[-8:]}")
+
+    def check_steps(deltas):
+        before = frames()
+        expected = before[-1][0]
+        samples = []
+        for index, delta in enumerate(deltas, start=len(before)):
+            expected += delta
+            started = monotonic()
+            step(delta)
+            # Wake on the actual callback. A fixed sleep between detents can
+            # hide a race between presenting a frame and reversing direction.
+            with lock:
+                require(lock.wait_for(lambda: len(shown) > index, timeout=10),
+                        f"Step to {expected} timed out, recent frames={shown[-8:]}")
+                observed, timestamp = shown[index]
+                require(len(shown) == index + 1 and observed == expected and timestamp >= started,
+                        f"Expected one frame at {expected}, got {shown[index:]}")
+            require(state(player) == PAUSED, f"Player left pause at frame {expected}")
+            latency = (timestamp - started) * 1000
+            timings[delta].append(latency)
+            samples.append(latency)
+        return samples
 
     args = [b"--ignore-config", b"--no-plugins-cache", b"--no-audio", b"--aout=dummy",
             b"--codec=avcodec,none", b"--avcodec-hw=none", b"--no-video-title-show",
@@ -188,17 +211,14 @@ def verify(vlc, core, clips):
             pause(player, 1)
             wait_for("Pause", lambda _: state(player) == PAUSED)
             sleep(0.2)
-            for delta in [-1] * 5 + [1] * 5 + [-1, 1, -1, 1]:
-                before = frames()
-                expected = before[-1][0] + delta
-                started = monotonic()
-                step(delta)
-                after = wait_for(f"Step to {expected}", lambda seq: len(seq) > len(before))
-                observed, timestamp = after[len(before)]
-                require(observed == expected and len(after) == len(before) + 1
-                        and state(player) == PAUSED,
-                        f"Expected paused frame {expected}, got {observed}")
-                timings[delta].append((timestamp - started) * 1000)
+            check_steps([-1] * 5 + [1] * 5 + [-1, 1, -1, 1])
+            # Reverse through the six most recent pictures, then step four
+            # frames past the newest cached picture and reverse again.
+            sequence = [1] * 10 + [-1] * 6 + [1] * 10 + [-1] * 6 + [1] * 6
+            samples = check_steps(sequence)
+            print(f"{label} verified {len(samples)} frame IDs (+10 -6 +10 -6 +6), "
+                  f"first reverse {samples[10]:.2f} ms, second reverse {samples[26]:.2f} ms, "
+                  f"sum of step-to-I420 latencies {sum(samples):.2f} ms", flush=True)
             paused = frames()
             paused_id = paused[-1][0]
             pause(player, 0)

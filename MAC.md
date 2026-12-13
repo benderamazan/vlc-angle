@@ -18,7 +18,7 @@ Oznaka **mac-cross** znači da je arm64 aplikacija napravljena na Intel Macu. Od
 | Skrol ili E / Shift + E | Frejm napred ili nazad. Inercija na trackpadu se ignoriše. |
 | Shift + povlačenje | Zumiraj označenu oblast. Ceo izbor ostaje u kadru. |
 | Control + povlačenje | Pomeri uvećanu sliku |
-| 0 / 1 | Uklopi sliku / prikaži u izvornoj veličini u fizičkim pikselima |
+| 1 | Prvi pritisak prikazuje 100% oko kursora u fizičkim pikselima. Sledeći uklapa ceo video. |
 | Control + skrol ili R + skrol | Rotiraj po 90°. Dvaput Control ili R vraća početni položaj. |
 | 2 + skrol | Ekspozicija u koracima od 0,25 EV. Dvaput 2 vraća nulu. |
 | 3 + skrol u fajlu | Gore obrće sliku vertikalno, dole horizontalno. Dvaput 3 vraća sliku. |
@@ -29,6 +29,10 @@ Oznaka **mac-cross** znači da je arm64 aplikacija napravljena na Intel Macu. Od
 U celom ekranu pomeri pokazivač u donja 24 pt da bi se pojavili traka i zvuk. Na DVD-u postoji i dugme za glavni meni. U samom DVD meniju miš, strelice i Enter ostaju namenjeni izboru stavki.
 
 Zum, položaj, rotacija i filteri ostaju pri ponavljanju istog snimka. Novi snimak kreće bez efekata. Plejer pamti do 2.048 nedovršenih lokalnih fajlova kada je uključena istorija. Ranije sačuvana VLC podešavanja mogu imati prednost nad novim podrazumevanim vrednostima.
+
+Ako pritisneš **1** blizu ivice, plejer pomeri kadar do kraja slike bez otvaranja dodatnog praznog prostora. Ako je kursor u crnoj margini ili van prozora, koristi sredinu trenutno vidljivog dela. Ponovni pritisak zadržava rotaciju, ekspoziciju i Ultra režim.
+
+Pri kretanju po frejmovima softverski dekoder čuva do osam slika uz ograničenje od 192 MiB. Broj zavisi od formata i rezolucije. VideoToolbox koristi sopstvene bafere. Pri skoku van sačuvanih frejmova plejer može ponovo da dekodira deo klipa od prethodnog ključnog frejma.
 
 ## Lokalna kompilacija i provere
 

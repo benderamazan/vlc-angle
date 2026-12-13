@@ -48,10 +48,23 @@ def mac_outputs():
     if not display or not bind(cg, "CGDisplayIsActive", U, U)(display):
         print("No active display. Native launch will use dummy interface and output.")
         return "dummy", "dummy"
-    if not bind(cg, "CGDisplayUsesOpenGLAcceleration", U, U)(display):
-        print("No accelerated OpenGL. Testing the Cocoa interface with dummy video output.")
-        return "macosx", "dummy"
-    return "macosx", "vout_macosx"
+    with tempfile.TemporaryDirectory() as folder:
+        probe = Path(folder) / "check-gl"
+        source = Path(__file__).with_name("check_mac_opengl.m")
+        subprocess.run(["xcrun", "clang", "-fobjc-arc", "-framework", "Cocoa",
+                        "-framework", "OpenGL", source, "-o", probe], check=True)
+        result = subprocess.check_output([probe], text=True, timeout=15).strip()
+    print(f"OpenGL context probe: {result}", flush=True)
+    formats = dict(item.split("=") for item in result.split())
+    for mode in ("layer", "view"):
+        require(formats[mode] == "1" or formats["old_" + mode] == "0",
+                f"Lost the accelerated {mode} format relative to the original build")
+    if formats["layer"] == "1":
+        return "macosx", "caopengllayer"
+    if formats["view"] == "1":
+        return "macosx", "vout_macosx"
+    print("No accelerated OpenGL context. Testing Cocoa with dummy video output.")
+    return "macosx", "dummy"
 
 
 def launch(executable, video, interface, output):
@@ -252,7 +265,12 @@ def main():
             "Run with native Apple Silicon Python")
     root = args.app.resolve() / "Contents" / "MacOS"
     video = args.video.resolve(strict=True)
-    launch(root / "VLC", video, *mac_outputs())
+    launch_error = None
+    try:
+        launch(root / "VLC", video, *mac_outputs())
+    except (RuntimeError, subprocess.SubprocessError) as error:
+        launch_error = error
+        print("Native launch check failed, continuing with the independent frame check.", flush=True)
     os.environ["VLC_PLUGIN_PATH"] = str(root / "plugins")
     core = c.CDLL(str(root / "lib/libvlccore.dylib"), mode=c.RTLD_GLOBAL)
     vlc = c.CDLL(str(root / "lib/libvlc.dylib"))
@@ -261,6 +279,8 @@ def main():
         second = Path(folder) / "Second clip.mp4"
         shutil.copyfile(video, second)
         verify(vlc, core, [video, second])
+    if launch_error:
+        raise launch_error
 
 
 if __name__ == "__main__":

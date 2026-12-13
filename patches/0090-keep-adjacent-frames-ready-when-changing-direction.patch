@@ -1,0 +1,491 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: VLC Angle <dev@localhost>
+Date: Sun, 13 Dec 2026 09:13:07 +0100
+Subject: [PATCH] Keep adjacent frames ready when changing wheel direction
+
+Extend bounded software history as the paused decoder advances, reuse compatible allocations and continue from the cached frontier only when decoder and output agree. Keep reordered step scans fed and finish in-flight draws before using a new origin. Use indexed composition offsets for paused H.264 and HEVC MP4 scans, preserving normal resume preroll.
+
+Avoid continuous paused redraws under expensive effects. Release the shared D3D11 context lock while waiting on the render fence and remove the unused depth attachment.
+---
+ include/vlc_demux.h                     |  3 +-
+ modules/demux/mp4/mp4.c                 | 34 +++++++++++--
+ modules/demux/mp4/mp4.h                 |  1 +
+ modules/video_output/win32/direct3d11.c | 53 +++-----------------
+ src/input/decoder.c                     | 64 ++++++++++++++++++-------
+ src/input/es_out.c                      |  8 +++-
+ src/input/input.c                       | 27 +++++++++--
+ src/video_output/video_output.c         | 14 +++++-
+ 8 files changed, 129 insertions(+), 75 deletions(-)
+
+diff --git a/include/vlc_demux.h b/include/vlc_demux.h
+index 2013b5e..676e0f4 100644
+--- a/include/vlc_demux.h
++++ b/include/vlc_demux.h
+@@ -338,7 +338,8 @@ enum demux_query_e
+ 
+     /** Find a safe position just before the frame at this elapsed time.
+      * Can fail if an earlier random-access position is needed.
+-     * arg1 = vlc_tick_t time, arg2 = vlc_tick_t *seek_start */
++     * arg1 = vlc_tick_t time, arg2 = vlc_tick_t *seek_start,
++     * arg3 = bool paused_step (false when restoring normal playback) */
+     DEMUX_GET_FRAME_SEEK_START
+ };
+ 
+diff --git a/modules/demux/mp4/mp4.c b/modules/demux/mp4/mp4.c
+index fcd6a72..7b530a3 100644
+--- a/modules/demux/mp4/mp4.c
++++ b/modules/demux/mp4/mp4.c
+@@ -2079,6 +2079,7 @@ static int Control( demux_t *p_demux, int i_query, va_list args )
+         {
+             i64 = va_arg( args, vlc_tick_t );
+             pi64 = va_arg( args, vlc_tick_t * );
++            const bool paused_step = va_arg( args, int );
+             const mp4_track_t *video = NULL;
+             if( p_sys->b_fragmented )
+                 return VLC_EGENERIC;
+@@ -2091,12 +2092,18 @@ static int Control( demux_t *p_demux, int i_query, va_list args )
+                     return VLC_EGENERIC;
+                 video = track;
+             }
+-            if( video == NULL || MP4_BoxGet( video->p_stbl, "ctts" ) != NULL )
++            if( video == NULL )
++                return VLC_EGENERIC;
++            const bool reordered = MP4_BoxGet( video->p_stbl, "ctts" ) != NULL;
++            /* Keep the normal A/V resume preroll for reordered tracks. */
++            if( reordered && (!paused_step || video->i_step_preroll <= 0 ||
++                              video->i_step_preroll >= 2 * CLOCK_FREQ) )
+                 return VLC_EGENERIC;
+             if( video->p_elst != NULL )
+             {
+                 const MP4_Box_data_elst_t *edits = video->BOXDATA(p_elst);
+-                if( edits->i_entry_count != 1 || edits->i_media_time[0] != 0 ||
++                if( edits->i_entry_count != 1 || edits->i_media_time[0] < 0 ||
++                    (!reordered && edits->i_media_time[0] != 0) ||
+                     edits->i_media_rate_integer[0] != 1 || edits->i_media_rate_fraction[0] != 0 )
+                     return VLC_EGENERIC;
+             }
+@@ -2120,6 +2127,13 @@ static int Control( demux_t *p_demux, int i_query, va_list args )
+                     return VLC_EGENERIC;
+             }
+ 
++            if( reordered )
++            {
++                if( codec != VLC_CODEC_H264 && codec != VLC_CODEC_HEVC )
++                    return VLC_EGENERIC;
++                *pi64 = i64 > video->i_step_preroll ? i64 - video->i_step_preroll : 0;
++                return VLC_SUCCESS;
++            }
+             /* DTS equals PTS. Seek just before the visible sample so the
+              * existing index finds a sync sample at or before its predecessor,
+              * including when the visible sample itself starts a new GOP. */
+@@ -2724,6 +2738,8 @@ static int TrackCreateSamplesIndex( demux_t *p_demux,
+       *        differing in 2/2 fields and 1 signedness */
+ 
+     vlc_tick_t i_next_dts = 0;
++    uint32_t max_duration = 0;
++    p_demux_track->i_step_preroll = 0;
+     /* Find stts
+      *  Gives mapping between sample and decoding time
+      */
+@@ -2824,7 +2840,7 @@ static int TrackCreateSamplesIndex( demux_t *p_demux,
+                         i_index++;
+                     }
+                 }
+-
++                max_duration = __MAX( max_duration, ck->p_sample_delta_dts[i] );
+             }
+         }
+     }
+@@ -2837,6 +2853,7 @@ static int TrackCreateSamplesIndex( demux_t *p_demux,
+     if( p_box && p_box->data.p_ctts )
+     {
+         MP4_Box_data_ctts_t *ctts = p_box->data.p_ctts;
++        uint32_t max_offset = 0;
+ 
+         msg_Warn( p_demux, "CTTS table of %"PRIu32" entries", ctts->i_entry_count );
+ 
+@@ -2893,6 +2910,7 @@ static int TrackCreateSamplesIndex( demux_t *p_demux,
+                 if( i_ctsdelta < 0 ) /* should not */
+                     i_ctsdelta = 0;
+                 ck->p_sample_offset_pts[i] = i_ctsdelta;
++                max_offset = __MAX( max_offset, ck->p_sample_offset_pts[i] );
+                 if ( i_current_index_samples_left )
+                 {
+                     if ( i_current_index_samples_left > i_sample_count )
+@@ -2930,6 +2948,16 @@ static int TrackCreateSamplesIndex( demux_t *p_demux,
+                 }
+             }
+         }
++
++        /* Let M bound PTS-DTS after applying the composition shift, and
++         * D bound the gap between decoding timestamps. For target T, the
++         * last DTS below T-M gives a picture with PTS in [T-M-D,T).
++         * Any sample before T-2M-D presents earlier than that picture.
++         * Allow for the separate tick conversions and seek to the preceding
++         * sync sample. The decoder still picks the neighbour by actual PTS. */
++        if( max_duration != 0 && p_demux_track->i_timescale != 0 )
++            p_demux_track->i_step_preroll = 4 + MP4_rescale_mtime(
++                2 * (int64_t)max_offset + max_duration, p_demux_track->i_timescale );
+     }
+ 
+     msg_Dbg( p_demux, "track[Id 0x%x] read %"PRIu32" samples length:%"PRId64"s",
+diff --git a/modules/demux/mp4/mp4.h b/modules/demux/mp4/mp4.h
+index cf8cd8a..8a258ec 100644
+--- a/modules/demux/mp4/mp4.h
++++ b/modules/demux/mp4/mp4.h
+@@ -102,6 +102,7 @@ typedef struct
+ 
+     /* more internal data */
+     uint32_t        i_timescale;    /* time scale for this track only */
++    vlc_tick_t      i_step_preroll; /* bound for reordered frame seeks */
+ 
+     /* elst */
+     int             i_elst;         /* current elst */
+diff --git a/modules/video_output/win32/direct3d11.c b/modules/video_output/win32/direct3d11.c
+index cdaaab6..b226666 100644
+--- a/modules/video_output/win32/direct3d11.c
++++ b/modules/video_output/win32/direct3d11.c
+@@ -163,7 +163,6 @@ struct vout_display_sys_t
+     HANDLE                   sharedHandle;
+ 
+     ID3D11RenderTargetView   *d3drenderTargetView;
+-    ID3D11DepthStencilView   *d3ddepthStencilView;
+ 
+     ID3D11InputLayout         *pVertexLayout;
+     ID3D11VertexShader        *flatVSShader;
+@@ -675,7 +674,6 @@ static HRESULT UpdateBackBuffer(vout_display_t *vd)
+ {
+     vout_display_sys_t *sys = vd->sys;
+     HRESULT hr;
+-    ID3D11Texture2D* pDepthStencil;
+     ID3D11Texture2D* pBackBuffer;
+     UINT window_width, window_height;
+     bool proc_upscale = sys->upscaleMode == upscale_VideoProcessor || sys->upscaleMode == upscale_SuperResolution;
+@@ -718,10 +716,6 @@ static HRESULT UpdateBackBuffer(vout_display_t *vd)
+         ID3D11RenderTargetView_Release(sys->d3drenderTargetView);
+         sys->d3drenderTargetView = NULL;
+     }
+-    if (sys->d3ddepthStencilView) {
+-        ID3D11DepthStencilView_Release(sys->d3ddepthStencilView);
+-        sys->d3ddepthStencilView = NULL;
+-    }
+ 
+     /* TODO detect is the size is the same as the output and switch to fullscreen mode */
+     hr = IDXGISwapChain_ResizeBuffers(sys->dxgiswapChain, 0, window_width, window_height,
+@@ -744,41 +738,6 @@ static HRESULT UpdateBackBuffer(vout_display_t *vd)
+         return hr;
+     }
+ 
+-    D3D11_TEXTURE2D_DESC deptTexDesc;
+-    memset(&deptTexDesc, 0,sizeof(deptTexDesc));
+-    deptTexDesc.ArraySize = 1;
+-    deptTexDesc.BindFlags = D3D11_BIND_DEPTH_STENCIL;
+-    deptTexDesc.CPUAccessFlags = 0;
+-    deptTexDesc.Format = DXGI_FORMAT_D24_UNORM_S8_UINT;
+-    deptTexDesc.Width = window_width;
+-    deptTexDesc.Height = window_height;
+-    deptTexDesc.MipLevels = 1;
+-    deptTexDesc.MiscFlags = 0;
+-    deptTexDesc.SampleDesc.Count = 1;
+-    deptTexDesc.SampleDesc.Quality = 0;
+-    deptTexDesc.Usage = D3D11_USAGE_DEFAULT;
+-
+-    hr = ID3D11Device_CreateTexture2D(sys->d3d_dev.d3ddevice, &deptTexDesc, NULL, &pDepthStencil);
+-    if (FAILED(hr)) {
+-       msg_Err(vd, "Could not create the depth stencil texture. (hr=0x%lX)", hr);
+-       return hr;
+-    }
+-
+-    D3D11_DEPTH_STENCIL_VIEW_DESC depthViewDesc;
+-    memset(&depthViewDesc, 0, sizeof(depthViewDesc));
+-
+-    depthViewDesc.Format = deptTexDesc.Format;
+-    depthViewDesc.ViewDimension = D3D11_DSV_DIMENSION_TEXTURE2D;
+-    depthViewDesc.Texture2D.MipSlice = 0;
+-
+-    hr = ID3D11Device_CreateDepthStencilView(sys->d3d_dev.d3ddevice, (ID3D11Resource *)pDepthStencil, &depthViewDesc, &sys->d3ddepthStencilView);
+-    ID3D11Texture2D_Release(pDepthStencil);
+-
+-    if (FAILED(hr)) {
+-       msg_Err(vd, "Could not create the depth stencil view. (hr=0x%lX)", hr);
+-       return hr;
+-    }
+-
+     return S_OK;
+ }
+ 
+@@ -1397,7 +1356,6 @@ static void Prepare(vout_display_t *vd, picture_t *picture, subpicture_t *subpic
+ 
+     /* no ID3D11Device operations should come here */
+ 
+-    ID3D11DeviceContext_ClearDepthStencilView(sys->d3d_dev.d3dcontext, sys->d3ddepthStencilView, D3D11_CLEAR_DEPTH | D3D11_CLEAR_STENCIL, 1.0f, 0);
+ 
+     ID3D11ShaderResourceView *SRV[D3D11_MAX_SHADER_VIEW];
+     /* Render the quad using the last stage of processing */
+@@ -1460,10 +1418,16 @@ static void Prepare(vout_display_t *vd, picture_t *picture, subpicture_t *subpic
+             hr = ID3D11DeviceContext4_Signal(sys->d3dcontext4, sys->d3dRenderFence, sys->renderFence);
+         if (SUCCEEDED(hr))
+         {
++            /* All immediate-context commands are submitted. Keep the
++             * picture alive through the fence, but let D3D11VA submit
++             * unrelated work while the GPU finishes the draw. */
++            if (is_d3d11_opaque(picture->format.i_chroma))
++                d3d11_device_unlock( &sys->d3d_dev );
+             WaitForSingleObject(sys->renderFinished, INFINITE);
+             if (sys->log_level >= 4)
+                 msg_Dbg(vd, "waited %" PRId64 " ms for the render fence",
+                         (mdate() - render_start) * 1000 / CLOCK_FREQ);
++            return;
+         }
+         else
+             msg_Dbg(vd, "cannot signal the render fence (0x%lX)", hr);
+@@ -2448,11 +2412,6 @@ static void Direct3D11DestroyResources(vout_display_t *vd)
+         ID3D11RenderTargetView_Release(sys->d3drenderTargetView);
+         sys->d3drenderTargetView = NULL;
+     }
+-    if (sys->d3ddepthStencilView)
+-    {
+-        ID3D11DepthStencilView_Release(sys->d3ddepthStencilView);
+-        sys->d3ddepthStencilView = NULL;
+-    }
+     if (sys->pSPUPixelShader)
+     {
+         ID3D11PixelShader_Release(sys->pSPUPixelShader);
+diff --git a/src/input/decoder.c b/src/input/decoder.c
+index 88b5056..bcf736d 100644
+--- a/src/input/decoder.c
++++ b/src/input/decoder.c
+@@ -1053,18 +1053,9 @@ static void DecoderCacheFrame( decoder_owner_sys_t *owner, const picture_t *sour
+ 
+     /* Cache only software pictures close to this paused step. Hardware
+      * pictures pin reference surfaces, so only the decoder may retain those. */
+-    vlc_tick_t window = CLOCK_FREQ / 4;
+-    if( source->format.i_frame_rate && source->format.i_frame_rate_base )
+-    {
+-        /* Keep cache copies bounded at GoPro-style slow-motion timebases.
+-         * Use this only to size the cache, never to choose a frame. */
+-        const vlc_tick_t nominal = (vlc_tick_t)(FRAME_STEP_CACHE_COUNT + 2) *
+-                                   CLOCK_FREQ * source->format.i_frame_rate_base /
+-                                   source->format.i_frame_rate;
+-        window = __MIN( window, nominal );
+-    }
+-    if( source->context != NULL || source->i_planes == 0 ||
+-        pts < owner->step_boundary - window )
++    if( source->context != NULL || source->i_planes <= 0 ||
++        (owner->step_boundary != VLC_TICK_INVALID &&
++         pts < owner->step_boundary - CLOCK_FREQ / 4) )
+         return;
+ 
+     size_t bytes = 0;
+@@ -1078,17 +1069,36 @@ static void DecoderCacheFrame( decoder_owner_sys_t *owner, const picture_t *sour
+         bytes += (size_t)input->i_pitch * input->i_lines;
+     }
+ 
++    if( owner->step_boundary != VLC_TICK_INVALID &&
++        source->format.i_frame_rate && source->format.i_frame_rate_base )
++    {
++        /* Large frames hit the byte limit before the picture limit. Use
++         * nominal fps only to bound preroll copies, never to select a PTS. */
++        const size_t capacity = __MIN( FRAME_STEP_CACHE_COUNT, FRAME_STEP_CACHE_BYTES / bytes );
++        const vlc_tick_t window = (vlc_tick_t)(capacity + 2) * CLOCK_FREQ *
++                                  source->format.i_frame_rate_base / source->format.i_frame_rate;
++        if( pts < owner->step_boundary - window )
++            return;
++    }
++
++    picture_t *copy = NULL;
+     while( owner->step_cache_count == FRAME_STEP_CACHE_COUNT ||
+            bytes > FRAME_STEP_CACHE_BYTES - owner->step_cache_bytes )
+     {
+         frame_step_cache_entry_t *oldest = &owner->step_cache[0];
+         owner->step_cache_bytes -= oldest->bytes;
+-        picture_Release( oldest->picture );
++        /* The vout copies a hit into its own pool before returning. */
++        if( copy == NULL && oldest->bytes == bytes &&
++            video_format_IsSimilar( &oldest->picture->format, &source->format ) )
++            copy = oldest->picture;
++        else
++            picture_Release( oldest->picture );
+         --owner->step_cache_count;
+         memmove( oldest, oldest + 1, owner->step_cache_count * sizeof( *oldest ) );
+     }
+ 
+-    picture_t *copy = picture_NewFromFormat( &source->format );
++    if( copy == NULL )
++        copy = picture_NewFromFormat( &source->format );
+     if( copy == NULL )
+         return;
+     picture_Copy( copy, source );
+@@ -1139,7 +1149,9 @@ static int DecoderPlayVideo( decoder_t *p_dec, picture_t *p_picture,
+ 
+         const vlc_tick_t pts = p_picture->date;
+         const bool backward = p_owner->step_backward;
+-        DecoderCacheFrame( p_owner, p_picture );
++        /* Generation zero is a resume seek. Its preroll is never stepped. */
++        if( p_owner->step_generation != 0 )
++            DecoderCacheFrame( p_owner, p_picture );
+         if( pts == VLC_TICK_INVALID ||
+             (backward ? pts < p_owner->step_boundary : pts <= p_owner->step_boundary) )
+         {
+@@ -1175,6 +1187,16 @@ static int DecoderPlayVideo( decoder_t *p_dec, picture_t *p_picture,
+         picture_Release( p_picture );
+         return -1;
+     }
++    else if( p_owner->step_cache_count != 0 )
++    {
++        /* Keep the same history when paused forward steps consume new
++         * decoder output without seeking. Use media PTS before DecoderFixTs. */
++        vlc_fifo_Lock( p_owner->p_fifo );
++        const bool remember = p_owner->paused && !p_owner->flushing;
++        vlc_fifo_Unlock( p_owner->p_fifo );
++        if( remember )
++            DecoderCacheFrame( p_owner, p_picture );
++    }
+ 
+     prerolled = p_owner->i_preroll_end > INT64_MIN;
+     p_owner->i_preroll_end = INT64_MIN;
+@@ -2605,7 +2627,17 @@ bool input_DecoderStepBuffered( decoder_t *dec, vlc_tick_t current,
+             {
+                 moved = vout_DisplayCachedPicture( vout, entry->picture );
+                 if( moved )
+-                    *ready_forward = false;
++                {
++                    /* At the newest cached frame the decoder can continue
++                     * in place, unless the scan decoded past what it sent
++                     * to the vout (e.g. a backward seek candidate). */
++                    vlc_fifo_Lock( owner->p_fifo );
++                    *ready_forward = !backward && owner->paused && !owner->flushing &&
++                                     !owner->step_canceled && owner->step_boundary == VLC_TICK_INVALID &&
++                                     entry->picture->media_pts == owner->step_last_decoded_pts &&
++                                     owner->queued_video_pts == owner->step_last_decoded_pts;
++                    vlc_fifo_Unlock( owner->p_fifo );
++                }
+                 break;
+             }
+         }
+diff --git a/src/input/es_out.c b/src/input/es_out.c
+index fe7c1a8..4d14007 100644
+--- a/src/input/es_out.c
++++ b/src/input/es_out.c
+@@ -2581,7 +2581,9 @@ static int EsOutControlLocked( es_out_t *out, int i_query, va_list args )
+         }
+         else if( p_pgrm == p_sys->p_pgrm )
+         {
+-            if( p_sys->p_next_frame_es != NULL )
++            /* Paused frame requests are paced by the display, not PCR.
++             * A late-PCR reset here would flush the active scan. */
++            if( p_sys->p_next_frame_es != NULL || p_sys->p_buffered_step_es != NULL )
+                 return VLC_SUCCESS;
+ 
+             if( b_late && ( !input_priv(p_sys->p_input)->p_sout ||
+@@ -2955,6 +2957,10 @@ static int EsOutControlLocked( es_out_t *out, int i_query, va_list args )
+             return VLC_EGENERIC;
+ 
+         p_sys->p_next_frame_es = NULL;
++        /* A reordered frame may need packets beyond the normal buffering
++         * target. Feed the paused decoder on demand until the vout publishes
++         * it or the step is canceled. A resume seek plays normally. */
++        p_sys->p_buffered_step_es = generation != 0 ? es : NULL;
+         p_sys->b_frame_seek = true;
+         p_sys->i_preroll_end = boundary;
+         input_DecoderSeekFrame( es->p_dec, boundary, backward, generation );
+diff --git a/src/input/input.c b/src/input/input.c
+index 213c52d..98302ef 100644
+--- a/src/input/input.c
++++ b/src/input/input.c
+@@ -1793,16 +1793,32 @@ static inline int ControlPop( input_thread_t *p_input,
+     input_thread_private_t *p_sys = input_priv(p_input);
+ 
+     vlc_mutex_lock( &p_sys->lock_control );
+-    while( p_sys->i_control <= 0 ||
+-           ( b_postpone_seek && ControlIsSeekRequest( p_sys->control[0].i_type ) ) ||
+-           ( step_pending && p_sys->control[0].i_type == INPUT_CONTROL_STEP_FRAME ) )
++    for( ;; )
+     {
+-        if( p_sys->is_stopped )
++        /* A reversal or transport command can arrive during the wait.
++         * Retire the old scan before taking a new position, even for Play. */
++        if( p_sys->is_stopped ||
++            (step_pending && atomic_load( &p_sys->frame_step_generation ) !=
++                             p_sys->frame_step_active_generation) )
+         {
+             vlc_mutex_unlock( &p_sys->lock_control );
+             return VLC_EGENERIC;
+         }
+ 
++        const bool queued_step = step_pending && p_sys->i_control > 0 &&
++                                 p_sys->control[0].i_type == INPUT_CONTROL_STEP_FRAME;
++        if( p_sys->i_control > 0 && !queued_step &&
++            !(b_postpone_seek && ControlIsSeekRequest( p_sys->control[0].i_type )) )
++            break;
++
++        /* Poll display completion sooner only while a detent is queued. */
++        if( queued_step )
++        {
++            const vlc_tick_t check = mdate() + VLC_TICK_FROM_MS(4);
++            if( i_deadline < 0 || i_deadline > check )
++                i_deadline = check;
++        }
++
+         if( i_deadline >= 0 )
+         {
+             if( vlc_cond_timedwait( &p_sys->wait_control, &p_sys->lock_control,
+@@ -1937,7 +1953,8 @@ static bool ControlSeekFrame( input_thread_t *input, vlc_tick_t pts,
+      * The seek margin only chooses where to start; the decoder selects the
+      * adjacent frame by the actual presentation timestamps. */
+     vlc_tick_t start;
+-    if( demux_Control( demux, DEMUX_GET_FRAME_SEEK_START, time, &start ) != VLC_SUCCESS )
++    if( demux_Control( demux, DEMUX_GET_FRAME_SEEK_START, time, &start,
++                       generation != 0 ) != VLC_SUCCESS )
+         start = __MAX( 0, time - 2 * CLOCK_FREQ );
+     if( demux_Control( demux, DEMUX_SET_TIME, start, false ) != VLC_SUCCESS )
+         return false;
+diff --git a/src/video_output/video_output.c b/src/video_output/video_output.c
+index c081f93..e441c15 100644
+--- a/src/video_output/video_output.c
++++ b/src/video_output/video_output.c
+@@ -462,6 +462,9 @@ bool vout_StepDvdPicture(vout_thread_t *vout, bool backward,
+ void vout_CancelFrameStep(vout_thread_t *vout)
+ {
+     vout_control_PushVoid(&vout->p->control, VOUT_CONTROL_STEP_CANCEL);
++    /* A draw in progress can still publish its PTS. Finish it before
++     * using the visible position as the origin of a direction change. */
++    vout_control_WaitEmpty(&vout->p->control);
+ }
+ 
+ void vout_DisplayTitle(vout_thread_t *vout, const char *title)
+@@ -1408,7 +1411,7 @@ static int ThreadDisplayPicture(vout_thread_t *vout, vlc_tick_t *deadline)
+         const vlc_tick_t now = mdate();
+         if (*deadline <= now) {
+             ThreadRenderDvdPreview(vout, vout->p->dvd_history.pictures[preview]);
+-            *deadline = now + VOUT_REDISPLAY_DELAY;
++            *deadline = mdate() + VOUT_REDISPLAY_DELAY;
+         }
+         return VLC_EGENERIC;
+     }
+@@ -1463,7 +1466,12 @@ static int ThreadDisplayPicture(vout_thread_t *vout, vlc_tick_t *deadline)
+ 
+     vlc_tick_t date_refresh = VLC_TICK_INVALID;
+     if (vout->p->displayed.date > VLC_TICK_INVALID) {
+-        date_refresh = vout->p->displayed.date + VOUT_REDISPLAY_DELAY - render_delay;
++        /* An unchanged paused picture needs no rendering lead time. A slow
++         * effect could otherwise make every refresh immediately due again.
++         * New frames and controls wake the vout independently. */
++        date_refresh = vout->p->displayed.date + VOUT_REDISPLAY_DELAY;
++        if (!paused)
++            date_refresh -= render_delay;
+         refresh = date_refresh <= date;
+     }
+     bool force_refresh = !drop_next_frame && refresh;
+@@ -1491,6 +1499,8 @@ static int ThreadDisplayPicture(vout_thread_t *vout, vlc_tick_t *deadline)
+     /* display the picture immediately */
+     bool is_forced = frame_by_frame || force_refresh || vout->p->displayed.current->b_force;
+     int ret = ThreadDisplayRenderPicture(vout, vout->p->displayed.current, is_forced);
++    if (paused && force_refresh && deadline)
++        *deadline = mdate() + VOUT_REDISPLAY_DELAY;
+     if (ret == VLC_SUCCESS && (first || drop_next_frame)) {
+         ThreadPublishPicture(vout, vout->p->displayed.current);
+         if (dvd)
+-- 
+2.56.1
+

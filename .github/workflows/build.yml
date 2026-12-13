@@ -150,6 +150,9 @@ jobs:
     name: Windows DVD ISO test
     if: github.event_name == 'pull_request'
     needs: windows
+    permissions:
+      contents: read
+      actions: read
     runs-on: windows-latest
     timeout-minutes: 10
     steps:
@@ -184,6 +187,38 @@ jobs:
         run: |
           $exe = Get-ChildItem -Path player -Filter 'vlc.exe' -Recurse | Select-Object -First 1
           python tests/check_windows_cursor_zoom.py $exe.FullName
+
+      - name: Find the previous Windows build for an optional timing comparison
+        if: github.event.action == 'synchronize' && github.event.pull_request.head.repo.full_name == github.repository
+        continue-on-error: true
+        id: previous
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PREVIOUS_SHA: ${{ github.event.before }}
+        run: |
+          if ($env:PREVIOUS_SHA -notmatch '^[a-f0-9]{40}$') { exit 0 }
+          $run = gh api "repos/$env:GITHUB_REPOSITORY/actions/runs?head_sha=$env:PREVIOUS_SHA&event=pull_request&status=success" --jq '[.workflow_runs[] | select(.path == ".github/workflows/build.yml")][0].id // empty'
+          if ($run) {
+            gh run download $run --repo $env:GITHUB_REPOSITORY --name windows --dir previous-package
+            if ($LASTEXITCODE -eq 0) { 'available=yes' >> $env:GITHUB_OUTPUT }
+          }
+
+      - name: Measure the previous binary on this desktop
+        if: steps.previous.outputs.available == 'yes'
+        continue-on-error: true
+        shell: pwsh
+        run: |
+          $archive = Get-ChildItem -Path previous-package -Filter '*.zip' | Select-Object -First 1
+          Expand-Archive -LiteralPath $archive.FullName -DestinationPath previous-player
+          $exe = Get-ChildItem -Path previous-player -Filter 'vlc.exe' -Recurse | Select-Object -First 1
+          python tests/check_windows_step_latency.py $exe.FullName
+
+      - name: Verify wheel frame IDs and measure latency with zoom, EV and Ultra
+        shell: pwsh
+        run: |
+          $exe = Get-ChildItem -Path player -Filter 'vlc.exe' -Recurse | Select-Object -First 1
+          python tests/check_windows_step_latency.py $exe.FullName
 
   release:
     needs: [mac, windows]

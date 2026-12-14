@@ -216,7 +216,7 @@ def verify(vlc, core, clips):
             samples.append(latency)
         return samples
 
-    args = [b"--ignore-config", b"--no-plugins-cache", b"--no-audio", b"--aout=dummy",
+    args = [b"--ignore-config", b"--plugins-cache", b"--no-audio", b"--aout=dummy",
             b"--codec=avcodec,none", b"--avcodec-hw=none", b"--no-video-title-show",
             b"--no-drop-late-frames"]
     instance = new(len(args), (S * len(args))(*args))

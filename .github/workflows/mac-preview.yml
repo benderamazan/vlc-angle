@@ -93,9 +93,11 @@ jobs:
       (needs.mac.result == 'skipped' && startsWith(github.event.head_commit.message, 'Retest Mac run ')))
     runs-on: macos-26
     timeout-minutes: 25
+    outputs:
+      source_run: ${{ steps.package.outputs.run_id }}
     steps:
       - uses: actions/checkout@v4
-      # For test-only fixes, reuse the exact package from an earlier run on
+      # For packaging and test fixes, reuse the exact package from an earlier run on
       # this branch. The source patches must still be byte-for-byte identical.
       - name: Select package built from these patches
         id: package
@@ -125,25 +127,77 @@ jobs:
       - uses: actions/setup-python@v5
         with:
           python-version: '3.12'
-      - name: Verify extracted Apple Silicon package
+      - name: Index and sign the Apple Silicon package
+        id: index
         run: |
           test "$(uname -m)" = arm64
           sw_vers
           sysctl -n machdep.cpu.brand_string
-          ditto -x -k "package/VLC-Angle-${VLC_TAG}-mac-apple-silicon.zip" "$RUNNER_TEMP"
-          codesign --verify --deep --strict "$RUNNER_TEMP/VLC Angle.app"
+          ditto -x -k "package/VLC-Angle-${VLC_TAG}-mac-apple-silicon.zip" "$RUNNER_TEMP/original"
           shasum -a 256 package/*.zip
+          python3 -u tests/package_mac_cache.py "$RUNNER_TEMP/original/VLC Angle.app" \
+            "indexed/VLC-Angle-${VLC_TAG}-Mac-Apple-Silicon-FastStart.zip" "$RUNNER_TEMP/shipped"
+          shasum -a 256 indexed/*.zip | tee -a "$GITHUB_STEP_SUMMARY"
+          shasum -a 256 "$RUNNER_TEMP/shipped/VLC Angle.app/Contents/MacOS/plugins/plugins.dat" > "$RUNNER_TEMP/cache.sha"
           # Only the ephemeral CI user's Cocoa settings. An unattended test
           # cannot dismiss the optional online metadata dialog on first run.
           defaults write org.videolan.vlc VLCFirstRun -bool true
           defaults write org.videolan.vlc SUEnableAutomaticChecks -bool false
       - name: Test DVD menu, title and return
         run: |
-          DYLD_LIBRARY_PATH="$RUNNER_TEMP/VLC Angle.app/Contents/MacOS/lib" \
-            python3 tests/check_dvd_iso.py "$RUNNER_TEMP/VLC Angle.app" tests/interactive-udf-root-menu.iso.gz
+          DYLD_LIBRARY_PATH="$RUNNER_TEMP/shipped/VLC Angle.app/Contents/MacOS/lib" \
+            python3 tests/check_dvd_iso.py "$RUNNER_TEMP/shipped/VLC Angle.app" tests/interactive-udf-root-menu.iso.gz
       - name: Apple Silicon playback, frame accuracy and latency
-        if: '!cancelled()'
+        if: "!cancelled() && steps.index.outcome == 'success'"
         run: |
           base64 -D -i tests/Frame_ID_VFR.mp4.b64 -o "$RUNNER_TEMP/timing.mp4"
-          DYLD_LIBRARY_PATH="$RUNNER_TEMP/VLC Angle.app/Contents/MacOS/lib" \
-            python3 -u tests/check_mac_playback.py "$RUNNER_TEMP/VLC Angle.app" "$RUNNER_TEMP/timing.mp4"
+          DYLD_LIBRARY_PATH="$RUNNER_TEMP/shipped/VLC Angle.app/Contents/MacOS/lib" \
+            python3 -u tests/check_mac_playback.py "$RUNNER_TEMP/shipped/VLC Angle.app" "$RUNNER_TEMP/timing.mp4"
+      - name: Verify the bundle was unchanged by playback
+        run: |
+          shasum -a 256 -c "$RUNNER_TEMP/cache.sha"
+          codesign --verify --deep --strict "$RUNNER_TEMP/shipped/VLC Angle.app"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: mac-faststart
+          path: indexed/*.zip
+          retention-days: 30
+          if-no-files-found: error
+
+  startup:
+    name: Launch without media (${{ matrix.first }} first, ${{ matrix.trial }})
+    needs: playback
+    if: "!cancelled() && needs.playback.result == 'success'"
+    runs-on: macos-26
+    timeout-minutes: 8
+    strategy:
+      fail-fast: false
+      matrix:
+        first: [baseline, candidate]
+        trial: [1, 2]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - uses: actions/download-artifact@v4
+        with:
+          name: mac-cross
+          path: package
+          github-token: ${{ github.token }}
+          run-id: ${{ needs.playback.outputs.source_run }}
+      - uses: actions/download-artifact@v4
+        with:
+          name: mac-faststart
+          path: indexed
+      - name: Measure time to visible Cocoa window
+        run: |
+          sysctl -n machdep.cpu.brand_string
+          sw_vers
+          ditto -x -k "package/VLC-Angle-${VLC_TAG}-mac-apple-silicon.zip" "$RUNNER_TEMP/old"
+          ditto -x -k "indexed/VLC-Angle-${VLC_TAG}-Mac-Apple-Silicon-FastStart.zip" "$RUNNER_TEMP/new"
+          defaults write org.videolan.vlc VLCFirstRun -bool true
+          defaults write org.videolan.vlc SUEnableAutomaticChecks -bool false
+          python3 -u tests/check_mac_startup.py "$RUNNER_TEMP/old/VLC Angle.app" \
+            "$RUNNER_TEMP/new/VLC Angle.app" --first "${{ matrix.first }}" | tee -a "$GITHUB_STEP_SUMMARY"
+          codesign --verify --deep --strict "$RUNNER_TEMP/new/VLC Angle.app"

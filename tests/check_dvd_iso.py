@@ -55,7 +55,8 @@ def verify(library, image, require_mount=True):
     stop = bind(vlc, "media_player_stop", None, P)
     navigate = bind(vlc, "media_player_navigate", None, P, U)
 
-    options = (b"--ignore-config", b"--no-plugins-cache", b"--no-audio",
+    cache = b"--no-plugins-cache" if os.name == "nt" else b"--plugins-cache"
+    options = (b"--ignore-config", cache, b"--no-audio",
                b"--no-video-title-show", b"--disc-caching=100", b"--verbose=2")
     argv = (c.c_char_p * len(options))(*options)
     instance = new(len(options), argv)

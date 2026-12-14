@@ -1,0 +1,30 @@
+name: AVC replay
+on:
+  push:
+    branches: [codex/mac-player-review]
+    paths: ['.github/workflows/avc-replay.yml', 'tests/build-avc-replay.sh']
+permissions:
+  contents: read
+jobs:
+  replay:
+    runs-on: ubuntu-24.04
+    container: debian:trixie-slim
+    timeout-minutes: 28
+    steps:
+      - name: Install portable decoder build dependencies
+        run: |
+          apt-get update -q
+          DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
+            git ca-certificates build-essential libtool pkg-config gettext autopoint bison flex \
+            autoconf automake python3 libavformat-dev libavcodec-dev libswscale-dev \
+            libavutil-dev libswresample-dev libgcrypt20-dev libxml2-dev libebml-dev libmatroska-dev \
+            libmad0-dev liba52-0.7.4-dev libmpeg2-4-dev libdvbpsi-dev liblua5.2-dev lua5.2 zlib1g-dev
+      - uses: actions/checkout@v4
+      - name: Compile VLC with the Mac AVC playback path for headless QA
+        run: bash tests/build-avc-replay.sh
+      - uses: actions/upload-artifact@v4
+        with:
+          name: avc-replay
+          path: avc-replay.tar.gz
+          retention-days: 3
+          if-no-files-found: error

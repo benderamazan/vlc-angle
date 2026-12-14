@@ -15,7 +15,9 @@ jobs:
     # Keep Intel cross builds by default. A native build can use either
     # Apple Silicon pool without changing the arm64 target or packaging.
     runs-on: >-
-      ${{ startsWith(github.event.head_commit.message, 'Build Mac natively ') &&
+      ${{ startsWith(github.event.head_commit.message, 'Check AVC playback ') &&
+          (github.run_attempt == '1' && 'xcode-27' || 'macos-26-intel') ||
+          startsWith(github.event.head_commit.message, 'Build Mac natively ') &&
           (github.run_attempt == '1' && 'macos-15' || 'macos-26') ||
           startsWith(github.event.head_commit.message, 'Build Mac on Tahoe ') &&
           'macos-26-intel' || 'macos-15-intel' }}

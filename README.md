@@ -18,6 +18,13 @@ Točkić ne menja ugao. Preslikavanje slike na DVD-u je isključeno.
 
 Početni ugao biraš u *Preferences › Show All › Input/Codecs › Access modules › DVD with menus › DVD angle*.
 
+## Pokretanje na Windowsu
+
+Raspakuj kompletan ZIP u nov folder i pokreni `vlc.exe`. Sačuvaj i `plugins/plugins.dat`.
+To je indeks dodataka koji omogućava da se njihove biblioteke učitaju tek kad zatrebaju.
+Ako program za raspakivanje promeni datume fajlova ili obrišeš indeks, prvi start može trajati duže.
+Plejer obnavlja indeks u svom folderu kada ima dozvolu za upis. Postavke i sačuvane pozicije klipova ostaju odvojene.
+
 ## Komande za Windows
 
 Dok video ide u prozoru ili preko celog ekrana, drži taster i okreni točkić miša.

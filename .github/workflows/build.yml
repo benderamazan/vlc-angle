@@ -142,14 +142,40 @@ jobs:
 
       - uses: actions/upload-artifact@v4
         with:
-          name: windows
+          name: windows-raw
           path: vlc/win64/*.zip
+          retention-days: 1
+
+  windows-package:
+    name: Index portable Windows plug-ins
+    needs: windows
+    runs-on: windows-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - uses: actions/download-artifact@v4
+        with:
+          name: windows-raw
+          path: raw
+      - name: Generate plugins.dat using the packaged cache generator
+        shell: pwsh
+        run: |
+          $archive = Get-ChildItem -Path raw -Filter '*.zip' | Select-Object -First 1
+          python tests/package_windows_cache.py $archive.FullName indexed
+      - uses: actions/upload-artifact@v4
+        with:
+          name: windows
+          path: indexed/*.zip
+          if-no-files-found: error
           retention-days: 30
 
   windows-dvd-test:
-    name: Windows DVD ISO test
+    name: Windows startup, DVD and controls
     if: github.event_name == 'pull_request'
-    needs: windows
+    needs: windows-package
     permissions:
       contents: read
       actions: read
@@ -164,11 +190,17 @@ jobs:
         with:
           name: windows
           path: package
-      - name: Test DVD meni iz Windows paketa
+      - name: Verify packaged plug-in cache and measure startup without a video
         shell: pwsh
         run: |
           $archive = Get-ChildItem -Path package -Filter '*.zip' | Select-Object -First 1
           Expand-Archive -LiteralPath $archive.FullName -DestinationPath player
+          $exe = Get-ChildItem -Path player -Filter 'vlc.exe' -Recurse | Select-Object -First 1
+          python tests/check_windows_startup.py $exe.FullName
+      - name: Test DVD meni iz Windows paketa
+        if: '!cancelled()'
+        shell: pwsh
+        run: |
           $library = Get-ChildItem -Path player -Filter 'libvlc.dll' -Recurse | Select-Object -First 1
           python tests/check_dvd_iso.py $library.DirectoryName tests/interactive-iso9660-only.iso.gz
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
@@ -212,6 +244,8 @@ jobs:
           $archive = Get-ChildItem -Path previous-package -Filter '*.zip' | Select-Object -First 1
           Expand-Archive -LiteralPath $archive.FullName -DestinationPath previous-player
           $exe = Get-ChildItem -Path previous-player -Filter 'vlc.exe' -Recurse | Select-Object -First 1
+          python tests/check_windows_startup.py $exe.FullName --baseline
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           python tests/check_windows_step_latency.py $exe.FullName
 
       - name: Verify wheel frame IDs and measure latency with zoom, EV and Ultra
@@ -221,7 +255,7 @@ jobs:
           python tests/check_windows_step_latency.py $exe.FullName
 
   release:
-    needs: [mac, windows]
+    needs: [mac, windows-package]
     if: always() && github.event_name != 'pull_request'
     runs-on: ubuntu-latest
     permissions:
@@ -231,6 +265,7 @@ jobs:
         continue-on-error: true
         with:
           path: dist
+          pattern: '{mac,mac-cross,windows}'
           merge-multiple: true
       - run: ls -la dist || true
       - uses: softprops/action-gh-release@v2

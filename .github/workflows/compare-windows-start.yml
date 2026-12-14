@@ -1,0 +1,45 @@
+name: Compare first and repeated Windows launches
+on:
+  push:
+    branches: [codex/windows-startup-validation]
+    paths: ['.github/workflows/compare-windows-start.yml', 'tests/compare_windows_start.py']
+permissions:
+  contents: read
+  actions: read
+jobs:
+  idle:
+    strategy:
+      fail-fast: false
+      matrix:
+        first: [Stepping, FastStart]
+        trial: [1, 2, 3]
+    runs-on: windows-latest
+    timeout-minutes: 6
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - uses: actions/download-artifact@v4
+        with:
+          name: windows
+          path: Stepping
+          run-id: 49085943829
+          github-token: ${{ github.token }}
+      - uses: actions/download-artifact@v4
+        with:
+          name: windows
+          path: FastStart
+          run-id: 49221711458
+          github-token: ${{ github.token }}
+      - name: Launch both packages with fresh profiles and no media
+        shell: pwsh
+        env:
+          FIRST: ${{ matrix.first }}
+        run: |
+          foreach ($label in 'Stepping','FastStart') {
+            $zip = Get-ChildItem -Path $label -Filter '*.zip' | Select-Object -First 1
+            Get-FileHash -Algorithm SHA256 -LiteralPath $zip.FullName
+            Expand-Archive -LiteralPath $zip.FullName -DestinationPath $label
+          }
+          python -u tests/compare_windows_start.py $env:FIRST

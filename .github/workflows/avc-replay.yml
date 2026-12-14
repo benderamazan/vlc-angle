@@ -15,7 +15,7 @@ jobs:
         run: |
           apt-get update -q
           DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
-            git curl xz-utils ca-certificates build-essential libtool pkg-config gettext autopoint bison flex \
+            git curl lld-19 xz-utils ca-certificates build-essential libtool pkg-config gettext autopoint bison flex \
             autoconf automake python3 libavformat-dev libavcodec-dev libswscale-dev \
             libavutil-dev libswresample-dev libgcrypt20-dev libxml2-dev libebml-dev libmatroska-dev \
             libmad0-dev liba52-0.7.4-dev libmpeg2-4-dev libdvbpsi-dev liblua5.2-dev lua5.2 zlib1g-dev
@@ -41,9 +41,9 @@ jobs:
         run: |
           mkdir -p kit
           cd kit
-          curl -fsSL --retry 3 https://ziglang.org/download/0.14.1/zig-x86_64-linux-0.14.1.tar.xz -o zig.tar.xz
-          echo '24aeeec8af16c381934a6cd7d95c807a8cb2cf7df9fa40d359aa884195c4716c  zig.tar.xz' | sha256sum -c -
-          tar xf zig.tar.xz
+          echo 'ziglang==0.14.1 --hash=sha256:6eb9d4d759b292c83810dbee2e9e8e3fbfbf01d864e6e9811bae711fd74e1c2f' > packages.txt
+          pip download --only-binary=:all: --no-deps --require-hashes -r packages.txt
+          unzip -q ziglang-*.whl
           stem=apple-codesign-0.29.0-x86_64-unknown-linux-musl.tar.gz
           url=https://github.com/indygreg/apple-platform-rs/releases/download/apple-codesign/0.29.0/$stem
           curl -fsSL --retry 3 "$url" -o "$stem"
@@ -53,18 +53,18 @@ jobs:
           mv apple-codesign-*/rcodesign .
           echo '#include <stdint.h>
           uint64_t avc_bytes(uint32_t w, uint32_t h) { return (uint64_t)w*h*3/2; }' > check.c
-          ./zig-x86_64-linux-0.14.1/zig cc -target aarch64-macos.11.0 -c check.c -o avc.o
+          ./ziglang/zig cc -target aarch64-macos.11.0 -c check.c -o avc.o
           file avc.o | grep 'Mach-O 64-bit arm64'
           echo 'int main(void) {return 0;}' > sample.c
-          ./zig-x86_64-linux-0.14.1/zig cc -target aarch64-macos.11.0 sample.c -o sample
+          ./ziglang/zig cc -target aarch64-macos.11.0 sample.c -o sample
           ./rcodesign sign sample
           ./rcodesign verify sample
       - uses: actions/upload-artifact@v4
-        if: success()
+        if: always()
         with:
           name: arm64-replay-compiler
           path: |
-            kit/*.tar.xz
+            kit/*.whl
             kit/*.tar.gz
             kit/signer.sha
             kit/avc.o

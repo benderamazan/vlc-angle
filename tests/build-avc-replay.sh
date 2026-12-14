@@ -36,9 +36,12 @@ cp -L lib/.libs/libvlc.so.5 src/.libs/libvlccore.so.9 ../bundle/
 find modules -type f -name '*_plugin.so' -path '*/.libs/*' -exec cp {} ../bundle/plugins/ \;
 # Keep the exact core, generated headers and link inputs for offline
 # differential tests. The working tree is temporary and contains no media.
-tar czf "$root/avc-source.tar.gz" --exclude=.git --exclude=.deps --exclude=*.a \
+# Bundle the matching link driver for incremental Darwin and ELF builds.
+cp -L /usr/lib/llvm-19/bin/lld .
+./lld -flavor darwin --version
+tar czf "$root/avc-source.tar.gz" lld --exclude=.git --exclude=.deps --exclude='*.a' \
   --exclude='*/.libs/*.so*' --exclude='*/.libs/*.la*' \
-  config.h include src compat modules/demux/mp4 modules/demux/Makefile \
+  config.h include src compat modules/demux/mp4 modules/Makefile modules/demux/Makefile.am \
   modules/packetizer/*.h modules/packetizer/*.c modules/demux/*.h \
   modules/codec/*.h modules/codec/avcodec/*.h modules/mux/mp4/*.h \
   modules/gui/macosx/VLCApplication.m COPYING*

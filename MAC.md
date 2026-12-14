@@ -30,7 +30,7 @@ Za komande mišem ili trackpadom drži pokazivač na videu. Za skrol na trackpad
 | Q ili srednji klik | Jednom Ultra, dvaput brzo Ultra+, sledeći pritisak isključuje efekat |
 | Dvaput brzo Shift ili Esc | Zatvori aplikaciju tokom gledanja |
 
-U celom ekranu pomeri pokazivač u donja 24 pt da bi se pojavili traka i zvuk. Na DVD-u postoji i dugme za glavni meni. U DVD meniju jedan klik bira stavku čim istekne sistemski interval za dvoklik. Dvoklik uključuje ili isključuje ceo ekran, čak i na dugmetu menija. Strelice i Enter i dalje služe za izbor stavki.
+U celom ekranu pomeri pokazivač u donja 24 pt da bi se pojavili traka i zvuk. Na DVD-u postoji i dugme za glavni meni. U DVD meniju pritisak na dugme odmah bira stavku. Za ulazak ili izlazak iz celog ekrana dvoklikni na deo slike van dugmadi ili na crnu marginu. Drugi klik na dugmetu se ignoriše kako se komanda ne bi ponovila na sledećem ekranu. Strelice i Enter i dalje služe za izbor stavki.
 
 Zum, položaj, rotacija i filteri ostaju pri ponavljanju istog snimka. Novi snimak kreće bez efekata. Plejer pamti do 2.048 nedovršenih lokalnih fajlova kada je uključena istorija. Kad za klip još nema pozicije ili zapis ima neispravnu vrednost, sledeće čuvanje upisuje novu poziciju uz očuvanje ostale istorije. Ranije sačuvana VLC podešavanja mogu imati prednost nad novim podrazumevanim vrednostima.
 

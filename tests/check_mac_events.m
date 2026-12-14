@@ -171,45 +171,47 @@ static void waitForPlayback(NSView *view, BOOL playing, int attempt)
 
 // Both ISO fixtures start in a two-button PAL menu. Do not move the
 // pointer to button 2 before pressing it: a stale hover must not win.
-static void pressDVD(NSView *view, int count)
+static BOOL pressDVD(NSView *view, int count, BOOL button)
 {
     NSRect bounds = view.bounds;
+    CGFloat y = button ? .57 : .06;
     NSPoint p = [view convertPoint:NSMakePoint(NSMinX(bounds) + .4 * NSWidth(bounds),
-                    NSMinY(bounds) + (view.isFlipped ? .57 : .43) * NSHeight(bounds)) toView:nil];
+                    NSMinY(bounds) + (view.isFlipped ? y : 1 - y) * NSHeight(bounds)) toView:nil];
+    BOOL immediate = NO;
     for (int up = 0; up <= 1; ++up) {
         [NSApp sendEvent:[NSEvent mouseEventWithType:up ? NSEventTypeLeftMouseUp : NSEventTypeLeftMouseDown
                           location:p modifierFlags:0 timestamp:NSProcessInfo.processInfo.systemUptime
                           windowNumber:view.window.windowNumber context:nil eventNumber:100 + 2 * count + up
                           clickCount:count pressure:!up]];
+        if (!up)
+            immediate = dvdClicks == 1;
     }
+    return immediate;
 }
 
 static void checkDVD(NSView *view, void *vout, int phase)
 {
-    // The same button must allow entering and leaving fullscreen without
-    // selecting a title. Retain the vout until the deferred click is observed.
-    if (phase == 0)
-        var_AddCallback(vout, "mouse-clicked", observe, NULL);
+    // Toggle fullscreen on the backdrop, then check button 2 on mouse-down.
     Value fs;
-    if (phase == 3) {
-        fprintf(stderr, "[event-test] DVD clicks=%d source=%d,%d\n", dvdClicks, dvdX, dvdY);
-        passed = dvdClicks == 1 && dvdX >= 64 && dvdX < 498 && dvdY >= 264 && dvdY < 390;
-    } else if (!view.window || dvdClicks ||
-               var_GetChecked(vout, "fullscreen", 0x0020 /* VLC_VAR_BOOL */, &fs) ||
-               fs.boolean != (phase == 1)) {
-        fprintf(stderr, "[event-test] FAIL DVD fullscreen phase=%d clicks=%d\n", phase, dvdClicks);
-    } else {
-        if (phase == 2)
-            fprintf(stderr, "[event-test] DVD press without preceding mouseMoved\n");
-        pressDVD(view, 1);
-        if (phase < 2)
-            pressDVD(view, 2);
-        NSTimeInterval wait = MAX(1.25, [NSEvent doubleClickInterval] + .3);
-        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(wait * NSEC_PER_SEC)),
+    if (!view.window || var_GetChecked(vout, "fullscreen", 0x0020 /* VLC_VAR_BOOL */, &fs) ||
+        fs.boolean != (phase == 1)) {
+        fprintf(stderr, "[event-test] FAIL DVD fullscreen phase=%d\n", phase);
+    } else if (phase < 2) {
+        pressDVD(view, 1, NO);
+        pressDVD(view, 2, NO);
+        // Give the window animation time to finish before measuring its bounds.
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 1250 * NSEC_PER_MSEC),
                        dispatch_get_main_queue(), ^{ checkDVD(view, vout, phase + 1); });
         return;
+    } else {
+        var_AddCallback(vout, "mouse-clicked", observe, NULL);
+        fprintf(stderr, "[event-test] DVD press without preceding mouseMoved\n");
+        BOOL immediate = pressDVD(view, 1, YES);
+        var_DelCallback(vout, "mouse-clicked", observe, NULL);
+        fprintf(stderr, "[event-test] DVD clicks=%d source=%d,%d immediate=%d\n",
+                dvdClicks, dvdX, dvdY, immediate);
+        passed = immediate && dvdClicks == 1 && dvdX >= 64 && dvdX < 498 && dvdY >= 264 && dvdY < 390;
     }
-    var_DelCallback(vout, "mouse-clicked", observe, NULL);
     vlc_object_release(vout);
     // Let dvdnav handle the command and play the short second title.
     dispatch_after(dispatch_time(DISPATCH_TIME_NOW, passed ? 6 * NSEC_PER_SEC : 0),

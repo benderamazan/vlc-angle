@@ -10,6 +10,7 @@ vlc = Path(sys.argv[1])
 gui = vlc / "modules/gui/macosx"
 manager = (gui / "VLCInputManager.m").read_text()
 view = (gui / "VLCVoutView.m").read_text()
+dvdnav = (vlc / "modules/access/dvdnav.c").read_text()
 
 
 def between(source, start, stop):
@@ -18,14 +19,14 @@ def between(source, start, stop):
 
 
 # Substitute the VLC callbacks and surface, but keep the real decision logic,
-# URL classification, Cocoa double-click interval, coordinate map and timers.
+# URL classification, coordinate map and dvdnav's synchronous mouse callback.
 program = r'''
 #import <Cocoa/Cocoa.h>
 #include <assert.h>
 #include <stdbool.h>
 #include "mac_review_gesture.h"
 
-typedef struct { bool repeat, loop, disc, menu, buttons; const char *url; }
+typedef struct { bool repeat, loop, disc, menu, buttons, hit; const char *url; }
     playlist_t, input_thread_t, input_item_t, vout_thread_t, intf_thread_t;
 static playlist_t player;
 #define getIntf() (&player)
@@ -40,6 +41,7 @@ static bool *flag(playlist_t *p, const char *key) {
     if (!strcmp(key, "loop")) return &p->loop;
     if (!strcmp(key, "dvd-video")) return &p->disc;
     if (!strcmp(key, "dvd-menu-domain")) return &p->menu;
+    if (!strcmp(key, "mac-dvd-button-hit")) return &p->hit;
     assert(!strcmp(key, "dvd-interactive"));
     return &p->buttons;
 }
@@ -67,17 +69,32 @@ static int toggles, clicks, moves;
 - (void)toggleFullscreen { ++toggles; }
 @end
 
-typedef union { void *p_address; } vlc_value_t;
+typedef union { void *p_address; struct { int x, y; } coords; } vlc_value_t;
+typedef vout_thread_t vlc_object_t;
+typedef struct { int x_start, x_end, y_start, y_end; } btni_t;
+typedef struct {
+    bool button_packet_valid;
+    struct { int lock; bool pending, click; int x, y; unsigned button_count; btni_t buttons[2]; } mouse;
+} demux_sys_t;
+typedef struct { demux_sys_t *p_sys; } demux_t;
+static demux_sys_t state;
+static demux_t dvd = {&state};
+#define vlc_mutex_lock(p) ((void)(p))
+#define vlc_mutex_unlock(p) ((void)(p))
+#define read_test_flag(p) (*(p))
 #define VLC_SUCCESS 0
 #define var_Change(p,k,op,v,a) ((void)(v))
 static int var_SetAddress(vout_thread_t *p, const char *k, mac_dvd_layout_t *layout) {
     *layout = (mac_dvd_layout_t){720,576,0,0,720,576,0,0,720,576};
     return VLC_SUCCESS;
 }
+''' + between(dvdnav, 'static int EventMouse( vlc_object_t *p_vout,',
+              'static void UpdateMouse(').replace('atomic_load(', 'read_test_flag(') + r'''
 static void var_SetCoords(vout_thread_t *p, const char *key, int x, int y) {
-    if (!strcmp(key, "mouse-moved")) { ++moves; return; }
-    assert(!strcmp(key, "mouse-clicked") && x == 360 && y == 288);
-    ++clicks;
+    vlc_value_t val = { .coords = { x, y } };
+    EventMouse(p, key, val, val, &dvd);
+    if (!strcmp(key, "mouse-moved")) ++moves;
+    else if (p->hit) ++clicks;
 }
 
 @interface VLCVoutView : NSObject {
@@ -96,7 +113,7 @@ static void var_SetCoords(vout_thread_t *p, const char *key, int x, int y) {
 - (void)mouseMoved:(NSEvent *)e {}
 - (void)cancelInspectionGesture {}
 ''' + between(view, '- (void)cancelReviewInput\n', '- (void)resetReviewRotation') + between(
-    view, '- (void)queueDVDClick\n', '    if (menu)\n        [self cancelReviewInput];') + r'''
+    view, '- (BOOL)sendDVDPointer:', '    if (menu)\n        [self cancelReviewInput];') + r'''
     return NO;
 }
 @end
@@ -107,17 +124,12 @@ static void sendMouse(VLCVoutView *v, NSEventType type, int count, int x) {
         windowNumber:0 context:nil eventNumber:1 clickCount:count pressure:0];
     assert(event && [v handleReviewEvent:event]);
 }
-static void tap(VLCVoutView *v, int count) {
-    sendMouse(v, NSLeftMouseDown, count, 360);
-    sendMouse(v, NSLeftMouseUp, count, 360);
-}
-static void settle(void) {
-    [[NSRunLoop mainRunLoop] runUntilDate:
-        [NSDate dateWithTimeIntervalSinceNow:[NSEvent doubleClickInterval] + .15]];
+static void tap(VLCVoutView *v, int count, int x) {
+    sendMouse(v, NSLeftMouseDown, count, x);
+    sendMouse(v, NSLeftMouseUp, count, x);
 }
 int main(void) {
     @autoreleasepool {
-        [[NSRunLoop mainRunLoop] addPort:[NSPort port] forMode:NSDefaultRunLoopMode];
         Input *in = [Input new];
         player.loop = true;
         [in start];
@@ -149,28 +161,35 @@ int main(void) {
         VLCVoutView *v = [VLCVoutView new];
         v->p_vout = &player;
         player.menu = true;
-        tap(v,1); tap(v,2);
-        assert(toggles == 1 && clicks == 0);
-        settle();
-        assert(clicks == 0);
-        tap(v,1); tap(v,2);
-        settle();
-        assert(toggles == 2 && clicks == 0);
-        tap(v,1);
-        sendMouse(v, NSMouseMoved, 0, 120);
-        assert(moves == 1 && clicks == 0);
-        settle();
-        assert(clicks == 1);
-        tap(v,1);
-        [v cancelReviewInput];
-        settle();
-        assert(clicks == 1);
+        state.button_packet_valid = true;
+        state.mouse.button_count = 2;
+        state.mouse.buttons[0] = (btni_t){64,497,120,200};
+        state.mouse.buttons[1] = (btni_t){64,497,264,389};
+        // A click must already be in dvdnav before release or a run-loop turn.
+        sendMouse(v, NSLeftMouseDown, 1, 360);
+        assert(clicks == 1 && state.mouse.pending && state.mouse.click);
+        assert(state.mouse.x == 360 && state.mouse.y == 288);
+        sendMouse(v, NSMouseMoved, 0, 600);
+        assert(moves == 1 && state.mouse.click && state.mouse.x == 360);
+        player.menu = false;  // title starts before release
+        sendMouse(v, NSLeftMouseUp, 1, 360);
+        tap(v,2,360);
+        assert(clicks == 1 && toggles == 0);
+        player.menu = true;
+        tap(v,1,64);
+        tap(v,1,497);
+        assert(clicks == 3 && toggles == 0);
+        tap(v,1,498); tap(v,2,498);
+        assert(toggles == 1 && clicks == 3);
+        tap(v,1,600); tap(v,2,600);
+        assert(toggles == 2 && clicks == 3);
         player.menu = false;
         player.buttons = true;
-        tap(v,1); tap(v,2);
-        settle();
-        assert(toggles == 3 && clicks == 1);
-        puts("PASS: DVD single tap, hover, fullscreen both ways, cancellation and title buttons");
+        tap(v,1,360); tap(v,2,360);
+        assert(clicks == 4 && toggles == 2);
+        tap(v,1,600); tap(v,2,600);
+        assert(clicks == 4 && toggles == 3);
+        puts("PASS: synchronous DVD press, rapid taps, title change, button edges and fullscreen both ways");
     }
     return 0;
 }

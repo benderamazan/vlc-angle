@@ -1,0 +1,237 @@
+From fec2d910ebddd3dc8dc23cba4f75140b21e307c7 Mon Sep 17 00:00:00 2001
+From: VLC Angle <dev@localhost>
+Date: Mon, 14 Dec 2026 14:16:38 +0100
+Subject: [PATCH] macOS: dispatch DVD menu presses immediately and reserve
+ backdrop double-clicks for fullscreen
+
+---
+ modules/access/dvdnav.c          | 45 +++++++++++++++++++++
+ modules/gui/macosx/VLCVoutView.m | 69 +++++++++++---------------------
+ 2 files changed, 68 insertions(+), 46 deletions(-)
+
+diff --git a/modules/access/dvdnav.c b/modules/access/dvdnav.c
+index 2d35e16..113fc68 100644
+--- a/modules/access/dvdnav.c
++++ b/modules/access/dvdnav.c
+@@ -181,6 +181,10 @@ struct demux_sys_t
+         bool pending;
+         bool click;
+         int x, y;
++#if defined(__APPLE__) && TARGET_OS_OSX
++        unsigned button_count;
++        btni_t buttons[ARRAY_SIZE( ((pci_t *)0)->hli.btnit )];
++#endif
+     } mouse;
+ 
+     /* palette for menus */
+@@ -654,6 +658,9 @@ static void Close( vlc_object_t *p_this )
+         msg_Warn( p_sys->p_vout, "removing dangling mouse DVD callbacks" );
+         var_DelCallback( p_sys->p_vout, "mouse-moved", EventMouse, p_demux );
+         var_DelCallback( p_sys->p_vout, "mouse-clicked", EventMouse, p_demux );
++#if defined(__APPLE__) && TARGET_OS_OSX
++        var_Destroy( p_sys->p_vout, "mac-dvd-button-hit" );
++#endif
+         vlc_object_release( p_sys->p_vout );
+     }
+     vlc_mutex_destroy( &p_sys->vout_lock );
+@@ -1364,6 +1371,15 @@ static int Demux( demux_t *p_demux )
+         SetVideoDomain( p_demux, !b_title, b_has_buttons || !b_title );
+         if( b_has_buttons || b_title )
+             p_sys->b_retry_root_menu = false;
++#if defined(__APPLE__) && TARGET_OS_OSX
++        /* Only the demux thread can read dvdnav's reusable PCI buffer.
++         * Snapshot the validated table for Cocoa's first-press hit test. */
++        vlc_mutex_lock( &p_sys->mouse.lock );
++        p_sys->mouse.button_count = b_has_buttons ? p_pci->hli.hl_gi.btn_ns : 0;
++        memcpy( p_sys->mouse.buttons, p_pci->hli.btnit,
++                p_sys->mouse.button_count * sizeof(btni_t) );
++        vlc_mutex_unlock( &p_sys->mouse.lock );
++#endif
+         bool b_had_buttons = atomic_exchange( &p_sys->button_packet_valid,
+                                               b_has_buttons );
+         if( p_sys->b_spu_change || b_has_buttons != b_had_buttons ||
+@@ -1948,9 +1964,28 @@ static int EventMouse( vlc_object_t *p_vout, char const *psz_var,
+     demux_sys_t *p_sys = p_demux->p_sys;
+ 
+     const bool b_click = psz_var[6] == 'c';
++#if defined(__APPLE__) && TARGET_OS_OSX
++    bool button_hit = false;
++#endif
+     if( atomic_load( &p_sys->button_packet_valid ) )
+     {
+         vlc_mutex_lock( &p_sys->mouse.lock );
++#if defined(__APPLE__) && TARGET_OS_OSX
++        if( b_click )
++        {
++            const int x = val.coords.x, y = val.coords.y;
++            for( unsigned i = 0; i < p_sys->mouse.button_count; ++i )
++            {
++                const btni_t *b = &p_sys->mouse.buttons[i];
++                if( x >= b->x_start && x <= b->x_end &&
++                    y >= b->y_start && y <= b->y_end )
++                {
++                    button_hit = true;
++                    break;
++                }
++            }
++        }
++#endif
+         if( !p_sys->mouse.pending || !p_sys->mouse.click || b_click )
+         {
+             p_sys->mouse.pending = true;
+@@ -1960,6 +1995,10 @@ static int EventMouse( vlc_object_t *p_vout, char const *psz_var,
+         }
+         vlc_mutex_unlock( &p_sys->mouse.lock );
+     }
++#if defined(__APPLE__) && TARGET_OS_OSX
++    if( b_click )
++        var_SetBool( p_vout, "mac-dvd-button-hit", button_hit );
++#endif
+     (void)p_vout;
+     (void)oldval;
+     return VLC_SUCCESS;
+@@ -2012,6 +2051,9 @@ static int EventIntf( vlc_object_t *p_input, char const *psz_var,
+         {
+             var_DelCallback( p_sys->p_vout, "mouse-moved", EventMouse, p_demux );
+             var_DelCallback( p_sys->p_vout, "mouse-clicked", EventMouse, p_demux );
++#if defined(__APPLE__) && TARGET_OS_OSX
++            var_Destroy( p_sys->p_vout, "mac-dvd-button-hit" );
++#endif
+             vlc_object_release( p_sys->p_vout );
+         }
+ 
+@@ -2022,6 +2064,9 @@ static int EventIntf( vlc_object_t *p_input, char const *psz_var,
+                          p_sys->interactive_video );
+             var_SetBool( p_sys->p_vout, "dvd-menu-domain", p_sys->menu_domain );
+             var_AddCallback( p_sys->p_vout, "mouse-moved", EventMouse, p_demux );
++#if defined(__APPLE__) && TARGET_OS_OSX
++            var_Create( p_sys->p_vout, "mac-dvd-button-hit", VLC_VAR_BOOL );
++#endif
+             var_AddCallback( p_sys->p_vout, "mouse-clicked", EventMouse, p_demux );
+         }
+         vlc_mutex_unlock( &p_sys->vout_lock );
+diff --git a/modules/gui/macosx/VLCVoutView.m b/modules/gui/macosx/VLCVoutView.m
+index 4be874c..0e61fbc 100644
+--- a/modules/gui/macosx/VLCVoutView.m
++++ b/modules/gui/macosx/VLCVoutView.m
+@@ -58,9 +58,7 @@
+     NSEventType _mouseDown;
+     NSPoint _mouseOrigin;
+     BOOL _dragged, _inspection, _clickToggled, _dvdPress;
+-    BOOL _dvdTarget;
+-    int _dvdX, _dvdY;
+-    NSUInteger _dvdClickGeneration;
++    BOOL _dvdButtonClick;
+ 
+     NSPoint _reviewStart;
+     NSUInteger _reviewGesture;
+@@ -253,8 +251,7 @@
+     _lastWheelAction = 0;
+     _wheelDistance = 0;
+     _mouseDown = 0;
+-    _dvdPress = _dvdTarget = NO;
+-    ++_dvdClickGeneration;
++    _dvdPress = _dvdButtonClick = NO;
+     _clickToggled = NO;
+     [self cancelInspectionGesture];
+ }
+@@ -438,36 +435,13 @@
+     return hit && (hit == self || [hit isDescendantOf:self]);
+ }
+ 
+-// A DVD activation cannot be undone. Delay only that action, using
+-// AppKit's double-click speed. Keep the coordinates from mouse-down.
+-- (void)queueDVDClick
+-{
+-    const NSUInteger generation = ++_dvdClickGeneration;
+-    const int x = _dvdX, y = _dvdY;
+-    const BOOL menu = var_GetBool(p_vout, "dvd-menu-domain");
+-    __weak VLCVoutView *weakView = self;
+-    NSTimeInterval delay = [NSEvent doubleClickInterval];
+-    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(delay * NSEC_PER_SEC)),
+-                   dispatch_get_main_queue(), ^{
+-        VLCVoutView *view = weakView;
+-        if (!view || view->_dvdClickGeneration != generation ||
+-            !view.window || view.isHiddenOrHasHiddenAncestor)
+-            return;
+-        vout_thread_t *vout = view->p_vout;
+-        if (!vout || var_GetBool(vout, "dvd-menu-domain") != menu ||
+-            (!menu && !var_GetBool(vout, "dvd-interactive")))
+-            return;
+-        var_SetCoords(vout, "mouse-clicked", x, y);
+-    });
+-}
+-
+ - (BOOL)sendDVDPointer:(NSEvent *)event
+ {
+     if (![self reviewHitVideo:event])
+         return NO;
+     BOOL press = event.type == NSLeftMouseDown;
+     if (press && event.clickCount >= 2) {
+-        // Also allow a double-click on a DVD button or on a black bar.
++        // A double-click on the backdrop or black bars is for fullscreen.
+         [self cancelReviewInput];
+         _dvdPress = YES;
+         if (event.clickCount == 2)
+@@ -489,15 +463,20 @@
+     if (!self.isFlipped)
+         v = 1 - v;
+ 
++    int x, y;
++    BOOL mapped = MacDVDMap(&layout, u, v, &x, &y);
+     if (press) {
+         [self cancelReviewInput];
+         _dvdPress = YES;
+-        _mouseOrigin = event.locationInWindow;
+-        _dvdTarget = MacDVDMap(&layout, u, v, &_dvdX, &_dvdY);
++        // Submit on mouse-down, including taps without any prior hover.
++        // Record the original button hit even if navigation changes the menu.
++        if (mapped) {
++            var_SetCoords(p_vout, "mouse-clicked", x, y);
++            _dvdButtonClick = var_GetBool(p_vout, "mac-dvd-button-hit");
++        }
+         [self.window makeFirstResponder:self];
+     } else {
+-        int x, y;
+-        if (MacDVDMap(&layout, u, v, &x, &y))
++        if (mapped)
+             var_SetCoords(p_vout, "mouse-moved", x, y);
+         [self mouseMoved:event]; // preserve the fullscreen controls
+     }
+@@ -520,22 +499,20 @@
+         return NO;
+     }
+     BOOL menu = var_GetBool(p_vout, "dvd-menu-domain");
+-    if (type == NSLeftMouseDown || type == NSKeyDown ||
+-        type == NSRightMouseDown || type == NSOtherMouseDown) {
+-        ++_dvdClickGeneration;
+-        _dvdPress = _dvdTarget = NO;
++    if (type == NSLeftMouseDown) {
++        _dvdPress = NO;
++        // The first press may already have switched to another menu or
++        // started the title. Never replay it or toggle fullscreen there.
++        if (_dvdButtonClick && event.clickCount > 1 && !modifiers &&
++            [self reviewHitVideo:event]) {
++            _dvdPress = YES;
++            return YES;
++        }
++        _dvdButtonClick = NO;
+     }
+     if (_dvdPress && (type == NSLeftMouseDragged || type == NSLeftMouseUp)) {
+-        NSPoint p = event.locationInWindow;
+-        if (modifiers || fabs(p.x - _mouseOrigin.x) > 3 || fabs(p.y - _mouseOrigin.y) > 3)
+-            _dvdTarget = NO;
+-        if (type == NSLeftMouseUp) {
++        if (type == NSLeftMouseUp)
+             _dvdPress = NO;
+-            if (_dvdTarget && (menu || var_GetBool(p_vout, "dvd-interactive")) &&
+-                [self reviewHitVideo:event])
+-                [self queueDVDClick];
+-            _dvdTarget = NO;
+-        }
+         return YES;
+     }
+     if (type == NSMouseMoved || (type == NSLeftMouseDown && !modifiers)) {
+-- 
+2.56.1
+

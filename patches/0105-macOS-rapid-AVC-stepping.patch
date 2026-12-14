@@ -1,0 +1,50 @@
+From d1e64ccb6b9c5813ffb62c6297902a990dcf4c3e Mon Sep 17 00:00:00 2001
+From: VLC Angle <dev@localhost>
+Date: Mon, 14 Dec 2026 21:18:29 +0100
+Subject: [PATCH] macOS: allow rapid contiguous AVC steps ahead of the paused
+ clock
+
+---
+ src/input/decoder.c | 12 +++++++++++-
+ 1 file changed, 11 insertions(+), 1 deletion(-)
+
+diff --git a/src/input/decoder.c b/src/input/decoder.c
+index f09fa32..d43bdbf 100644
+--- a/src/input/decoder.c
++++ b/src/input/decoder.c
+@@ -1163,6 +1163,7 @@ static int DecoderPlayVideo( decoder_t *p_dec, picture_t *p_picture,
+     decoder_owner_sys_t *p_owner = p_dec->p_owner;
+     vout_thread_t  *p_vout = p_owner->p_vout;
+     bool prerolled;
++    vlc_tick_t video_delay_bound = DECODER_BOGUS_VIDEO_DELAY;
+ 
+     vlc_mutex_lock( &p_owner->lock );
+     if( p_owner->step_canceled ||
+@@ -1239,6 +1240,15 @@ static int DecoderPlayVideo( decoder_t *p_dec, picture_t *p_picture,
+         vlc_fifo_Lock( p_owner->p_fifo );
+         const bool remember = (p_owner->keep_step_history || p_owner->paused) &&
+                               !p_owner->flushing;
++        /* A long run of manual steps can advance media time much faster
++         * than real time. Only relax the future-clock check for successive,
++         * closely spaced pictures of paused local AVC. Keep real PTS for
++         * the cache, and normal checks for a jump, flush or playback. */
++        const vlc_tick_t prior = p_owner->step_last_decoded_pts;
++        if( remember && p_owner->keep_step_history && p_owner->paused &&
++            prior > VLC_TICK_INVALID && p_picture->date > prior &&
++            p_picture->date - prior <= CLOCK_FREQ )
++            video_delay_bound = INT64_MAX;
+         vlc_fifo_Unlock( p_owner->p_fifo );
+         if( remember )
+             DecoderCacheFrame( p_owner, p_picture );
+@@ -1286,7 +1296,7 @@ static int DecoderPlayVideo( decoder_t *p_dec, picture_t *p_picture,
+     const bool b_dated = p_picture->date > VLC_TICK_INVALID;
+     int i_rate = INPUT_RATE_DEFAULT;
+     DecoderFixTs( p_dec, &p_picture->date, NULL, NULL,
+-                  &i_rate, DECODER_BOGUS_VIDEO_DELAY );
++                  &i_rate, video_delay_bound );
+     /* The first picture is forced immediately while the playback clock
+      * is still buffering. Its provisional deadline can be after that of
+      * the next picture. The clock correction must not flush it from the
+-- 
+2.56.1
+

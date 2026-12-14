@@ -41,7 +41,7 @@ cp -L /usr/lib/llvm-19/bin/lld .
 ./lld -flavor darwin --version
 tar czf "$root/avc-source.tar.gz" lld --exclude=.git --exclude=.deps --exclude='*.a' \
   --exclude='*/.libs/*.so*' --exclude='*/.libs/*.la*' \
-  config.h include src compat modules/demux/mp4 modules/Makefile modules/demux/Makefile.am \
+  config.h include src compat lib/libvlc_internal.h modules/demux/asf modules/meta_engine/*.h modules/demux/mp4 modules/Makefile modules/demux/Makefile.am \
   modules/packetizer/*.h modules/packetizer/*.c modules/demux/*.h \
   modules/codec/*.h modules/codec/avcodec/*.h modules/mux/mp4/*.h \
   modules/gui/macosx/VLCApplication.m COPYING*

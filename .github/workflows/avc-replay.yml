@@ -2,7 +2,7 @@ name: AVC replay
 on:
   push:
     branches: [codex/mac-player-review]
-    paths: ['.github/workflows/avc-replay.yml', 'tests/build-avc-replay.sh']
+    paths: ['.github/workflows/avc-replay.yml', 'tests/build-avc-replay.sh', 'tests/verify_adhoc.py', 'patches/*AVC*.patch']
 permissions:
   contents: read
 jobs:
@@ -58,9 +58,10 @@ jobs:
           echo 'int main(void) {return 0;}' > sample.c
           ./ziglang/zig cc -target aarch64-macos.11.0 sample.c -o sample
           ./rcodesign sign sample
-          ./rcodesign verify sample
+          # Ad hoc builds have no CMS certificate. Verify their page hashes.
+          python3 ../tests/verify_adhoc.py sample
       - uses: actions/upload-artifact@v4
-        if: always()
+        if: success()
         with:
           name: arm64-replay-compiler
           path: |
@@ -69,4 +70,30 @@ jobs:
             kit/signer.sha
             kit/avc.o
           if-no-files-found: error
+          retention-days: 1
+  apple-libraries:
+    name: Match the Apple Silicon localization and compression libraries
+    if: startsWith(github.event.head_commit.message, 'Build Mac on Tahoe ')
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - name: Extract the runtime dependencies matching VLC 3.0.24
+        run: |
+          set -euo pipefail
+          rev=6de05adcbaf2e8b85fe86aad4169393098628119
+          url="https://artifacts.videolan.org/vlc-3.0/macos-arm64/vlc-contrib-aarch64-apple-darwin19-${rev}.tar.zst"
+          curl -fsSL --retry 4 --retry-all-errors --max-time 180 "$url" -o contrib.tar.zst
+          zstd -t contrib.tar.zst
+          mkdir -p libraries
+          tar --zstd -tf contrib.tar.zst | grep -E '/(lib/lib(intl|z)\.a|include/(libintl|zlib|zconf)\.h)$' > selected
+          cat selected
+          tar --zstd -xf contrib.tar.zst --no-same-owner --no-same-permissions -T selected
+          while read -r f; do cp "$f" libraries/; done < selected
+          test -s libraries/libintl.a
+          test -s libraries/libintl.h
+          (cd libraries && sha256sum * > manifest.txt)
+      - uses: actions/upload-artifact@v4
+        with:
+          name: darwin-3.0.24-libraries
+          path: libraries/
           retention-days: 1

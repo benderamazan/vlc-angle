@@ -1,0 +1,172 @@
+From 403d2bf39007bed2e51a71800cd79848382180cd Mon Sep 17 00:00:00 2001
+From: VLC Angle <dev@localhost>
+Date: Mon, 14 Dec 2026 16:27:40 +0100
+Subject: [PATCH] macOS: accept mapped Shift taps while a side button is down
+
+---
+ modules/gui/macosx/VLCApplication.m | 120 ++++++++++++++++++----------
+ 1 file changed, 79 insertions(+), 41 deletions(-)
+
+diff --git a/modules/gui/macosx/VLCApplication.m b/modules/gui/macosx/VLCApplication.m
+index 75091fb..611e4a9 100644
+--- a/modules/gui/macosx/VLCApplication.m
++++ b/modules/gui/macosx/VLCApplication.m
+@@ -38,14 +38,77 @@
+  * VLCApplication implementation
+  *****************************************************************************/
+ 
++typedef struct {
++    NSUInteger down, last;
++    NSTimeInterval downTime, tapTime;
++} ReviewTapState;
++
++// Some mouse drivers send the mapped Shift as a flags change, others as
++// key down/up. A side button can remain physically down in either case.
++// A mouse button by itself never synthesizes a tap.
++static NSUInteger ReviewModifierTap(ReviewTapState *state, NSEventType type,
++                                    NSInteger code, NSUInteger flags,
++                                    NSUInteger buttons, NSTimeInterval now)
++{
++    flags &= NSShiftKeyMask | NSControlKeyMask | NSAlternateKeyMask |
++             NSCommandKeyMask | NSFunctionKeyMask;
++    NSUInteger modifier = 0;
++    if (type == NSFlagsChanged) {
++        switch (code) {
++            case 56: case 60: modifier = NSShiftKeyMask; break;
++            case 59: case 62: modifier = NSControlKeyMask; break;
++            case 0: case 0xff: case 0xffff:
++                // A synthetic modifier may carry no physical key code.
++                if (flags == NSShiftKeyMask || (!flags && state->down == NSShiftKeyMask))
++                    modifier = NSShiftKeyMask;
++                break;
++        }
++    } else if ((type == NSKeyDown || type == NSKeyUp) && (code == 56 || code == 60)) {
++        modifier = NSShiftKeyMask;
++        if (type == NSKeyDown)
++            flags |= NSShiftKeyMask;
++        else
++            flags &= ~NSShiftKeyMask;
++    } else if ((type == NSOtherMouseDown || type == NSOtherMouseUp ||
++                type == NSOtherMouseDragged) && code >= 3 &&
++               !(buttons & 7) && !(flags & ~NSShiftKeyMask) &&
++               (state->down == NSShiftKeyMask || state->last == NSShiftKeyMask)) {
++        // Keep the raw side-button event paired with its mapped Shift.
++        return 0;
++    }
++    if (!modifier || (flags && flags != modifier) ||
++        (modifier == NSShiftKeyMask ? (buttons & 7) : buttons)) {
++        *state = (ReviewTapState){0};
++        return 0;
++    }
++    if (flags == modifier) {
++        if (state->down != modifier) {
++            if (state->down)
++                state->last = 0;
++            state->down = modifier;
++            state->downTime = now;
++        }
++        return 0;
++    }
++    // Ignore duplicate release notifications for the same physical press.
++    if (!state->down)
++        return 0;
++    BOOL tap = state->down == modifier && now >= state->downTime && now - state->downTime <= .4;
++    state->down = 0;
++    if (tap && state->last == modifier && now > state->tapTime && now - state->tapTime <= .45) {
++        state->last = 0;
++        return modifier;
++    }
++    state->last = tap ? modifier : 0;
++    state->tapTime = now;
++    return 0;
++}
++
+ @interface VLCApplication ()
+ {
+     __weak VLCVoutView *_reviewView;
+     __weak VLCVoutView *_escapeView;
+-    NSUInteger _modifierDown;
+-    NSUInteger _lastTap;
+-    NSTimeInterval _downTime;
+-    NSTimeInterval _tapTime;
++    ReviewTapState _reviewTaps;
+     NSTimeInterval _escapeTime;
+ }
+ @end
+@@ -65,7 +128,7 @@
+ 
+ - (void)cancelReviewInput
+ {
+-    _modifierDown = _lastTap = 0;
++    _reviewTaps = (ReviewTapState){0};
+     [_reviewView cancelReviewInput];
+     _reviewView = nil;
+ }
+@@ -76,39 +139,6 @@
+         [self cancelReviewInput];
+ }
+ 
+-// Count only complete, short, unchorded taps. A drag, wheel event, another
+-// modifier or key cancels both halves before that event is dispatched.
+-- (void)reviewModifierChanged:(NSEvent *)event
+-{
+-    NSUInteger modifier;
+-    switch ([event keyCode]) {
+-        case 56: case 60: modifier = NSShiftKeyMask; break;
+-        case 59: case 62: modifier = NSControlKeyMask; break;
+-        default: _modifierDown = _lastTap = 0; return;
+-    }
+-
+-    NSTimeInterval now = [event timestamp];
+-    NSUInteger flags = [event modifierFlags] & (NSShiftKeyMask | NSControlKeyMask |
+-                                                NSAlternateKeyMask | NSCommandKeyMask | NSFunctionKeyMask);
+-    if (flags == modifier && !_modifierDown && ![NSEvent pressedMouseButtons]) {
+-        _modifierDown = modifier;
+-        _downTime = now;
+-        return;
+-    }
+-    BOOL tap = !flags && _modifierDown == modifier && now - _downTime <= .4;
+-    _modifierDown = 0;
+-    if (tap && _lastTap == modifier && now - _tapTime <= .45) {
+-        _lastTap = 0;
+-        if (modifier == NSShiftKeyMask)
+-            [self terminate:nil];
+-        else
+-            [_reviewView resetReviewRotation];
+-    } else {
+-        _lastTap = tap ? modifier : 0;
+-        _tapTime = now;
+-    }
+-}
+-
+ // Route the event before menu equivalents and the embedded OpenGL responder
+ // can turn bare arrows into seeks or swallow mouse presses.
+ - (BOOL)routeReviewEvent:(NSEvent *)event
+@@ -156,13 +186,21 @@
+         [self cancelReviewInput];
+         _reviewView = view;
+     }
+-    if ([event type] == NSFlagsChanged) {
++    BOOL otherMouse = event.type == NSOtherMouseDown || event.type == NSOtherMouseUp ||
++                      event.type == NSOtherMouseDragged;
++    NSInteger code = keyboard ? event.keyCode : (otherMouse ? event.buttonNumber : -1);
++    NSUInteger action = ReviewModifierTap(&_reviewTaps, event.type, code, event.modifierFlags,
++                                         keyboard || otherMouse ? [NSEvent pressedMouseButtons] : 0,
++                                         event.timestamp);
++    if (action == NSShiftKeyMask)
++        [self terminate:nil];
++    else if (action == NSControlKeyMask)
++        [view resetReviewRotation];
++    if (event.type == NSFlagsChanged || (keyboard && (code == 56 || code == 60))) {
+         _escapeTime = 0;
+-        [self reviewModifierChanged:event];
+         return NO;
+     }
+ 
+-    _modifierDown = _lastTap = 0;
+     if ([event type] == NSKeyDown && [event keyCode] == 53 &&
+         !([event modifierFlags] & (NSShiftKeyMask | NSAlternateKeyMask | NSCommandKeyMask | NSControlKeyMask))) {
+         if (![event isARepeat]) {
+-- 
+2.56.1
+

@@ -5,14 +5,16 @@
 #import <Cocoa/Cocoa.h>
 #import <CoreGraphics/CoreGraphics.h>
 #include <signal.h>
+#include <stdbool.h>
 #include <stdio.h>
 #include <string.h>
 #include <vlc/vlc.h>
 
 /* Only public libvlc headers ship in the app. These are the VLC 3 core
  * callback ABI and the plugin selectors used by the probe. */
-typedef union { int64_t integer; void *address; struct { int32_t x, y; } coords; } Value;
+typedef union { bool boolean; int64_t integer; void *address; struct { int32_t x, y; } coords; } Value;
 typedef int (*Callback)(void *, const char *, Value, Value, void *);
+extern int var_GetChecked(void *, const char *, int, Value *);
 extern int var_Type(void *, const char *);
 extern void var_AddCallback(void *, const char *, Callback, void *);
 extern void var_DelCallback(void *, const char *, Callback, void *);
@@ -169,25 +171,48 @@ static void waitForPlayback(NSView *view, BOOL playing, int attempt)
 
 // Both ISO fixtures start in a two-button PAL menu. Do not move the
 // pointer to button 2 before pressing it: a stale hover must not win.
-static void clickDVD(NSView *view, void *vout)
+static void pressDVD(NSView *view, int count)
 {
     NSRect bounds = view.bounds;
     NSPoint p = [view convertPoint:NSMakePoint(NSMinX(bounds) + .4 * NSWidth(bounds),
                     NSMinY(bounds) + (view.isFlipped ? .57 : .43) * NSHeight(bounds)) toView:nil];
-    var_AddCallback(vout, "mouse-clicked", observe, NULL);
-    fprintf(stderr, "[event-test] DVD press without preceding mouseMoved\n");
     for (int up = 0; up <= 1; ++up) {
         [NSApp sendEvent:[NSEvent mouseEventWithType:up ? NSEventTypeLeftMouseUp : NSEventTypeLeftMouseDown
                           location:p modifierFlags:0 timestamp:NSProcessInfo.processInfo.systemUptime
-                          windowNumber:view.window.windowNumber context:nil eventNumber:100 + up
-                          clickCount:1 pressure:!up]];
+                          windowNumber:view.window.windowNumber context:nil eventNumber:100 + 2 * count + up
+                          clickCount:count pressure:!up]];
+    }
+}
+
+static void checkDVD(NSView *view, void *vout, int phase)
+{
+    // The same button must allow entering and leaving fullscreen without
+    // selecting a title. Retain the vout until the deferred click is observed.
+    if (phase == 0)
+        var_AddCallback(vout, "mouse-clicked", observe, NULL);
+    Value fs;
+    if (phase == 3) {
+        fprintf(stderr, "[event-test] DVD clicks=%d source=%d,%d\n", dvdClicks, dvdX, dvdY);
+        passed = dvdClicks == 1 && dvdX >= 64 && dvdX < 498 && dvdY >= 264 && dvdY < 390;
+    } else if (!view.window || dvdClicks ||
+               var_GetChecked(vout, "fullscreen", 0x0020 /* VLC_VAR_BOOL */, &fs) ||
+               fs.boolean != (phase == 1)) {
+        fprintf(stderr, "[event-test] FAIL DVD fullscreen phase=%d clicks=%d\n", phase, dvdClicks);
+    } else {
+        if (phase == 2)
+            fprintf(stderr, "[event-test] DVD press without preceding mouseMoved\n");
+        pressDVD(view, 1);
+        if (phase < 2)
+            pressDVD(view, 2);
+        NSTimeInterval wait = MAX(1.25, [NSEvent doubleClickInterval] + .3);
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(wait * NSEC_PER_SEC)),
+                       dispatch_get_main_queue(), ^{ checkDVD(view, vout, phase + 1); });
+        return;
     }
     var_DelCallback(vout, "mouse-clicked", observe, NULL);
-    fprintf(stderr, "[event-test] DVD clicks=%d source=%d,%d\n", dvdClicks, dvdX, dvdY);
-    passed = dvdClicks == 1 && dvdX >= 64 && dvdX < 498 && dvdY >= 264 && dvdY < 390;
-    // Keep Cocoa running while the navigation thread handles the command
-    // and the short second title plays back. The shell checks the DVD log.
-    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 6 * NSEC_PER_SEC),
+    vlc_object_release(vout);
+    // Let dvdnav handle the command and play the short second title.
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, passed ? 6 * NSEC_PER_SEC : 0),
                    dispatch_get_main_queue(), ^{ [NSApp terminate:nil]; });
 }
 
@@ -213,8 +238,7 @@ static void poll(int attempt)
                     vlc_object_release(vout);
                     continue;
                 }
-                clickDVD(view, vout);
-                vlc_object_release(vout);
+                checkDVD(view, vout, 0);
                 return;
             }
             var_AddCallback(vout, command, observe, NULL);
@@ -250,7 +274,7 @@ int main(int argc, char **argv)
         // Match darwinvlc.m. Do not instantiate NSApplication before OpenIntf.
         const char *args[] = {"-I", "macosx", "--ignore-config", "--no-media-library",
             "--no-metadata-network-access", "--no-macosx-recentitems", "--no-audio",
-            "--no-video-title-show", "--repeat", "-vv", argv[1]};
+            "--no-video-title-show", "--no-fullscreen", "-vv", argv[1]};
         libvlc_instance_t *vlc = libvlc_new(sizeof(args) / sizeof(*args), args);
         if (!vlc) return 1;
         libvlc_add_intf(vlc, "hotkeys,none");

@@ -1,0 +1,241 @@
+From 746e82759e90fb753f27b589b0718a70f27efa6b Mon Sep 17 00:00:00 2001
+From: VLC Angle <dev@localhost>
+Date: Mon, 14 Dec 2026 12:55:40 +0100
+Subject: [PATCH] macOS: distinguish DVD clicks from fullscreen and repeat
+ local files by default
+
+---
+ modules/gui/macosx/VLCInputManager.m | 41 ++++++++++++++++
+ modules/gui/macosx/VLCMain.m         |  7 ++-
+ modules/gui/macosx/VLCVoutView.m     | 71 +++++++++++++++++++++++-----
+ 3 files changed, 104 insertions(+), 15 deletions(-)
+
+diff --git a/modules/gui/macosx/VLCInputManager.m b/modules/gui/macosx/VLCInputManager.m
+index 355fe2e..99cce02 100644
+--- a/modules/gui/macosx/VLCInputManager.m
++++ b/modules/gui/macosx/VLCInputManager.m
+@@ -45,6 +45,7 @@ NSString *VLCPlayerRateChanged = @"VLCPlayerRateChanged";
+ 
+ @interface VLCInputManager()
+ - (void)updateMainMenu;
++- (void)updateFileRepeatMode;
+ - (void)updateMainWindow;
+ - (void)updateMetaAndInfo;
+ - (void)updateDelays;
+@@ -161,6 +162,7 @@ static int InputEvent(vlc_object_t *p_this, const char *psz_var,
+     dispatch_queue_t informInputChangedQueue;
+     BOOL _closing;
+     BOOL _resumeChecked;
++    BOOL _manageFileRepeat, _outsideFiles, _savedFileRepeat, _savedFileLoop;
+     NSString *_resumeKey;
+     vlc_tick_t _lastResumeSave;
+ 
+@@ -213,6 +215,21 @@ static int InputEvent(vlc_object_t *p_this, const char *psz_var,
+         msg_Dbg(p_intf, "Initializing input manager");
+ 
+         o_main = o_mainObj;
++        // Default to Repeat One on each GUI launch. Do not change explicit
++        // command-line playback modes or the play-and-exit smoke tests.
++        playlist_t *playlist = pl_Get(p_intf);
++        NSArray *arguments = [NSProcessInfo processInfo].arguments;
++        _manageFileRepeat = !var_InheritBool(playlist, "play-and-exit") &&
++                            !var_InheritBool(playlist, "play-and-stop");
++        for (NSString *option in @[@"--no-repeat", @"--norepeat", @"--loop", @"-L",
++                                   @"--repeat", @"-R"]) {
++            if ([arguments containsObject:option])
++                _manageFileRepeat = NO;
++        }
++        if (_manageFileRepeat) {
++            var_SetBool(playlist, "loop", false);
++            var_SetBool(playlist, "repeat", true);
++        }
+         var_AddCallback(pl_Get(p_intf), "input-current", InputThreadChanged, (__bridge void *)self);
+ 
+         _folderQueue = dispatch_queue_create("org.videolan.vlc.folderNavigation", DISPATCH_QUEUE_SERIAL);
+@@ -362,6 +379,8 @@ static int InputEvent(vlc_object_t *p_this, const char *psz_var,
+     intf_thread_t *p_intf = getIntf();
+     int state = -1;
+     if (p_current_input) {
++        // The demuxer can identify a DVD only after input-current fires.
++        [self updateFileRepeatMode];
+         state = var_GetInteger(p_current_input, "state");
+         if (!_resumeChecked && (state == PLAYING_S || state == PAUSE_S))
+             [self continuePlaybackWhereYouLeftOff:p_current_input];
+@@ -667,6 +686,28 @@ static NSURL *LocalMediaURL(input_thread_t *input)
+     return url;
+ }
+ 
++// Only switch modes across the file/disc boundary. Repeating a clip,
++// switching files and pausing must respect the user's current selection.
++- (void)updateFileRepeatMode
++{
++    if (!_manageFileRepeat || !p_current_input)
++        return;
++    NSURL *file = LocalMediaURL(p_current_input);
++    BOOL outside = !file || [file.lastPathComponent.uppercaseString isEqualToString:@"VIDEO_TS"] ||
++                   [file.pathExtension.lowercaseString isEqualToString:@"ifo"];
++    if (outside == _outsideFiles)
++        return;
++
++    playlist_t *playlist = pl_Get(getIntf());
++    if (outside) {
++        _savedFileRepeat = var_GetBool(playlist, "repeat");
++        _savedFileLoop = var_GetBool(playlist, "loop");
++    }
++    _outsideFiles = outside;
++    var_SetBool(playlist, "loop", !outside && _savedFileLoop);
++    var_SetBool(playlist, "repeat", !outside && _savedFileRepeat);
++}
++
+ static BOOL IsFolderVideo(NSString *name)
+ {
+     static NSSet *videoPatterns;
+diff --git a/modules/gui/macosx/VLCMain.m b/modules/gui/macosx/VLCMain.m
+index e20d7a8..905f8b1 100644
+--- a/modules/gui/macosx/VLCMain.m
++++ b/modules/gui/macosx/VLCMain.m
+@@ -312,6 +312,9 @@ static VLCMain *sharedInstance = nil;
+     [[self mainWindow] updateTimeSlider];
+     [[self mainWindow] updateVolumeSlider];
+ 
++    // The playlist model connects after the input manager sets Repeat One.
++    var_TriggerCallback(pl_Get(getIntf()), "repeat");
++
+     // respect playlist-autostart
+     // note that PLAYLIST_PLAY will not stop any playback if already started
+     playlist_t * p_playlist = pl_Get(getIntf());
+@@ -371,8 +374,8 @@ static VLCMain *sharedInstance = nil;
+ 
+     /* Save some interface state in configuration, at module quit */
+     config_PutInt(p_intf, "random", var_GetBool(p_playlist, "random"));
+-    config_PutInt(p_intf, "loop", var_GetBool(p_playlist, "loop"));
+-    config_PutInt(p_intf, "repeat", var_GetBool(p_playlist, "repeat"));
++    // File defaults and the temporary DVD override belong to this session.
++    // Explicit menu changes are persisted by VLCCoreInteraction itself.
+ 
+     var_DelCallback(p_intf->obj.libvlc, "intf-toggle-fscontrol", ShowController, (__bridge void *)self);
+     var_DelCallback(p_intf->obj.libvlc, "intf-show", ShowController, (__bridge void *)self);
+diff --git a/modules/gui/macosx/VLCVoutView.m b/modules/gui/macosx/VLCVoutView.m
+index 4b41371..4be874c 100644
+--- a/modules/gui/macosx/VLCVoutView.m
++++ b/modules/gui/macosx/VLCVoutView.m
+@@ -58,6 +58,9 @@
+     NSEventType _mouseDown;
+     NSPoint _mouseOrigin;
+     BOOL _dragged, _inspection, _clickToggled, _dvdPress;
++    BOOL _dvdTarget;
++    int _dvdX, _dvdY;
++    NSUInteger _dvdClickGeneration;
+ 
+     NSPoint _reviewStart;
+     NSUInteger _reviewGesture;
+@@ -250,7 +253,8 @@
+     _lastWheelAction = 0;
+     _wheelDistance = 0;
+     _mouseDown = 0;
+-    _dvdPress = NO;
++    _dvdPress = _dvdTarget = NO;
++    ++_dvdClickGeneration;
+     _clickToggled = NO;
+     [self cancelInspectionGesture];
+ }
+@@ -434,10 +438,42 @@
+     return hit && (hit == self || [hit isDescendantOf:self]);
+ }
+ 
++// A DVD activation cannot be undone. Delay only that action, using
++// AppKit's double-click speed. Keep the coordinates from mouse-down.
++- (void)queueDVDClick
++{
++    const NSUInteger generation = ++_dvdClickGeneration;
++    const int x = _dvdX, y = _dvdY;
++    const BOOL menu = var_GetBool(p_vout, "dvd-menu-domain");
++    __weak VLCVoutView *weakView = self;
++    NSTimeInterval delay = [NSEvent doubleClickInterval];
++    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(delay * NSEC_PER_SEC)),
++                   dispatch_get_main_queue(), ^{
++        VLCVoutView *view = weakView;
++        if (!view || view->_dvdClickGeneration != generation ||
++            !view.window || view.isHiddenOrHasHiddenAncestor)
++            return;
++        vout_thread_t *vout = view->p_vout;
++        if (!vout || var_GetBool(vout, "dvd-menu-domain") != menu ||
++            (!menu && !var_GetBool(vout, "dvd-interactive")))
++            return;
++        var_SetCoords(vout, "mouse-clicked", x, y);
++    });
++}
++
+ - (BOOL)sendDVDPointer:(NSEvent *)event
+ {
+     if (![self reviewHitVideo:event])
+         return NO;
++    BOOL press = event.type == NSLeftMouseDown;
++    if (press && event.clickCount >= 2) {
++        // Also allow a double-click on a DVD button or on a black bar.
++        [self cancelReviewInput];
++        _dvdPress = YES;
++        if (event.clickCount == 2)
++            [[VLCCoreInteraction sharedInstance] toggleFullscreen];
++        return YES;
++    }
+     NSRect bounds = self.bounds;
+     if (NSWidth(bounds) <= 0 || NSHeight(bounds) <= 0)
+         return NO;
+@@ -453,19 +489,18 @@
+     if (!self.isFlipped)
+         v = 1 - v;
+ 
+-    // dvdnav's mouse-clicked callback does its own select + activate.
+-    // Use this press, even when no mouseMoved preceded a trackpad tap.
+-    BOOL press = event.type == NSLeftMouseDown;
+-    int x, y;
+-    if (MacDVDMap(&layout, u, v, &x, &y))
+-        var_SetCoords(p_vout, press ? "mouse-clicked" : "mouse-moved", x, y);
+-    // Consume blank margins too, so a stale highlight cannot activate.
+     if (press) {
+         [self cancelReviewInput];
+         _dvdPress = YES;
++        _mouseOrigin = event.locationInWindow;
++        _dvdTarget = MacDVDMap(&layout, u, v, &_dvdX, &_dvdY);
+         [self.window makeFirstResponder:self];
+-    } else
++    } else {
++        int x, y;
++        if (MacDVDMap(&layout, u, v, &x, &y))
++            var_SetCoords(p_vout, "mouse-moved", x, y);
+         [self mouseMoved:event]; // preserve the fullscreen controls
++    }
+     return YES;
+ }
+ 
+@@ -485,12 +520,22 @@
+         return NO;
+     }
+     BOOL menu = var_GetBool(p_vout, "dvd-menu-domain");
+-    if (type == NSLeftMouseDown)
+-        _dvdPress = NO;
++    if (type == NSLeftMouseDown || type == NSKeyDown ||
++        type == NSRightMouseDown || type == NSOtherMouseDown) {
++        ++_dvdClickGeneration;
++        _dvdPress = _dvdTarget = NO;
++    }
+     if (_dvdPress && (type == NSLeftMouseDragged || type == NSLeftMouseUp)) {
+-        // A DVD command can change to title playback before mouse-up.
+-        if (type == NSLeftMouseUp)
++        NSPoint p = event.locationInWindow;
++        if (modifiers || fabs(p.x - _mouseOrigin.x) > 3 || fabs(p.y - _mouseOrigin.y) > 3)
++            _dvdTarget = NO;
++        if (type == NSLeftMouseUp) {
+             _dvdPress = NO;
++            if (_dvdTarget && (menu || var_GetBool(p_vout, "dvd-interactive")) &&
++                [self reviewHitVideo:event])
++                [self queueDVDClick];
++            _dvdTarget = NO;
++        }
+         return YES;
+     }
+     if (type == NSMouseMoved || (type == NSLeftMouseDown && !modifiers)) {
+-- 
+2.56.1
+

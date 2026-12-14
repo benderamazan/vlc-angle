@@ -36,7 +36,7 @@ Zum, položaj, rotacija i filteri ostaju pri ponavljanju istog snimka. Novi snim
 
 Ako pritisneš **1** blizu ivice, plejer pomeri kadar do kraja slike bez otvaranja dodatnog praznog prostora. Ako je kursor u crnoj margini ili van prozora, koristi sredinu trenutno vidljivog dela. Ponovni pritisak zadržava rotaciju, ekspoziciju i Ultra režim.
 
-Pri kretanju po frejmovima softverski dekoder čuva do osam slika uz ograničenje od 192 MiB. Broj zavisi od formata i rezolucije. VideoToolbox koristi sopstvene bafere. Pri skoku van sačuvanih frejmova plejer može ponovo da dekodira deo klipa od prethodnog ključnog frejma.
+Za lokalne H.264 klipove (avc1/avc3) do 921.600 piksela i 60 fps, plejer pri automatskom izboru daje prednost softverskom dekoderu. Već tokom reprodukcije pamti do 64 frejma, ukupno do 64 MiB, za skrol unazad i Shift + E. Za ostale formate softverski dekoder pri kretanju po frejmovima čuva do osam slika uz ograničenje od 192 MiB. Broj zavisi od formata i rezolucije. VideoToolbox koristi sopstvene bafere. Pri skoku van sačuvanih frejmova plejer može ponovo da dekodira deo klipa od prethodnog ključnog frejma.
 
 ## Lokalna kompilacija i provere
 

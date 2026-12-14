@@ -86,6 +86,7 @@ jobs:
           "$RUNNER_TEMP/check_mac_zoom"
           python3 tests/check_mac_transform.py vlc
           python3 tests/check_mac_interactions.py vlc
+          python3 tests/check_mac_avc_history.py vlc
 
   playback:
     name: Test the packaged app on Apple Silicon

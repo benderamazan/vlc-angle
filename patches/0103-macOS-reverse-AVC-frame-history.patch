@@ -1,0 +1,205 @@
+From 92d3bdec20ee6eec40aab2df9e543fcbd0248dd4 Mon Sep 17 00:00:00 2001
+From: VLC Angle <dev@localhost>
+Date: Mon, 14 Dec 2026 15:49:33 +0100
+Subject: [PATCH] macOS: keep recent software AVC frames and correct leading
+ MP4 edit timestamps
+
+---
+ modules/demux/mp4/mp4.c | 20 ++++++++++
+ src/input/decoder.c     | 82 ++++++++++++++++++++++++++++++++++-------
+ 2 files changed, 89 insertions(+), 13 deletions(-)
+
+diff --git a/modules/demux/mp4/mp4.c b/modules/demux/mp4/mp4.c
+index 7b530a3..ffac6e1 100644
+--- a/modules/demux/mp4/mp4.c
++++ b/modules/demux/mp4/mp4.c
+@@ -440,6 +440,26 @@ static inline bool MP4_TrackGetPTSDelta( demux_t *p_demux, const mp4_track_t *p_
+     stime_t delta;
+     if( !MP4_ChunkGetSampleCTSDelta( ck, p_track->i_sample - ck->i_sample_first, &delta ) )
+         return false;
++#ifdef __APPLE__
++    /* A leading edit can make the first decode timestamps negative.
++     * TrackGetDTS clamps them to zero. Subtract that clamp from the
++     * composition offset, otherwise distinct B-frames get the same PTS. */
++    if( p_track->fmt.i_cat == VIDEO_ES && p_track->p_elst &&
++        p_track->i_elst == 0 && p_track->i_elst_time == 0 &&
++        p_track->chunk[0].i_entries_pts && p_track->chunk[0].p_sample_offset_pts )
++    {
++        const MP4_Box_data_elst_t *edit = p_track->BOXDATA(p_elst);
++        if( edit && edit->i_entry_count == 1 && edit->i_media_time[0] > 0 &&
++            edit->i_media_rate_integer[0] == 1 && edit->i_media_rate_fraction[0] == 0 &&
++            edit->i_media_time[0] == p_track->chunk[0].p_sample_offset_pts[0] &&
++            ck->i_first_dts < (uint64_t)edit->i_media_time[0] )
++        {
++            const stime_t dts = MP4_ChunkGetSampleDTS( ck, p_track->i_sample - ck->i_sample_first );
++            if( dts >= 0 && dts < edit->i_media_time[0] )
++                delta = __MAX( 0, delta - (edit->i_media_time[0] - dts) );
++        }
++    }
++#endif
+     *pi_delta = MP4_rescale_mtime( delta, p_track->i_timescale );
+     return true;
+ }
+diff --git a/src/input/decoder.c b/src/input/decoder.c
+index 7113b89..f09fa32 100644
+--- a/src/input/decoder.c
++++ b/src/input/decoder.c
+@@ -67,6 +67,18 @@ enum reload
+ #define FRAME_STEP_CACHE_COUNT 8
+ #define FRAME_STEP_CACHE_BYTES (192 * 1024 * 1024)
+ 
++#ifdef __APPLE__
++# include <TargetConditionals.h>
++# if TARGET_OS_OSX
++#  define MAC_AVC_HISTORY
++# endif
++#endif
++#ifdef MAC_AVC_HISTORY
++# define FRAME_HISTORY_COUNT 64
++#else
++# define FRAME_HISTORY_COUNT FRAME_STEP_CACHE_COUNT
++#endif
++
+ typedef struct
+ {
+     picture_t *picture;
+@@ -129,7 +141,8 @@ struct decoder_owner_sys_t
+     unsigned step_generation;
+     bool step_canceled;
+     vlc_tick_t step_last_decoded_pts;
+-    frame_step_cache_entry_t step_cache[FRAME_STEP_CACHE_COUNT];
++    bool keep_step_history;
++    frame_step_cache_entry_t step_cache[FRAME_HISTORY_COUNT];
+     unsigned step_cache_count;
+     size_t step_cache_bytes;
+     /* Pause */
+@@ -174,6 +187,25 @@ struct decoder_owner_sys_t
+ #define DECODER_SPU_VOUT_WAIT_DURATION ((int)(0.200*CLOCK_FREQ))
+ #define BLOCK_FLAG_CORE_PRIVATE_RELOADED (1 << BLOCK_FLAG_CORE_PRIVATE_SHIFT)
+ 
++#ifdef MAC_AVC_HISTORY
++/* Retain ordinary CPU pictures for local low-resolution AVC clips. Holding
++ * VideoToolbox surfaces here would starve its reorder queue. Keep the
++ * hardware path for larger images, high rates and non-file inputs. */
++static bool MacAVCHistoryFormat( const es_format_t *fmt )
++{
++    if( fmt->i_cat != VIDEO_ES || fmt->i_codec != VLC_CODEC_H264 ||
++        (fmt->i_original_fourcc != VLC_FOURCC('a','v','c','1') &&
++         fmt->i_original_fourcc != VLC_FOURCC('a','v','c','3')) )
++        return false;
++
++    const video_format_t *video = &fmt->video;
++    return video->i_width && video->i_height &&
++           (uint64_t)video->i_width * video->i_height <= 1280u * 720u &&
++           video->i_frame_rate_base && video->i_frame_rate &&
++           video->i_frame_rate <= 60ULL * video->i_frame_rate_base;
++}
++#endif
++
+ /**
+  * Load a decoder module
+  */
+@@ -199,8 +231,18 @@ static int LoadDecoder( decoder_t *p_dec, bool b_packetizer,
+             [AUDIO_ES] = "audio decoder",
+             [SPU_ES] = "spu decoder",
+         };
++        const char *codec = "$codec";
++#ifdef MAC_AVC_HISTORY
++        if( p_dec->p_owner->keep_step_history && p_fmt->i_codec == VLC_CODEC_H264 )
++        {
++            char *choice = var_InheritString( p_dec, "codec" );
++            if( choice == NULL || !*choice || !strcmp( choice, "any" ) )
++                codec = "avcodec";
++            free( choice );
++        }
++#endif
+         p_dec->p_module = module_need( p_dec, caps[p_dec->fmt_in.i_cat],
+-                                       "$codec", false );
++                                       codec, false );
+     }
+     else
+         p_dec->p_module = module_need( p_dec, "packetizer", "$packetizer", false );
+@@ -1051,10 +1093,13 @@ static void DecoderCacheFrame( decoder_owner_sys_t *owner, const picture_t *sour
+         owner->step_cache[owner->step_cache_count - 1].picture->media_pts == previous )
+         owner->step_cache[owner->step_cache_count - 1].next_pts = pts;
+ 
+-    /* Cache only software pictures close to this paused step. Hardware
+-     * pictures pin reference surfaces, so only the decoder may retain those. */
++    /* Cache a bounded history in presentation order. Never pin hardware surfaces. */
++    const unsigned count_limit = owner->keep_step_history ? FRAME_HISTORY_COUNT
++                                                          : FRAME_STEP_CACHE_COUNT;
++    const size_t byte_limit = owner->keep_step_history ? 64u * 1024 * 1024
++                                                       : FRAME_STEP_CACHE_BYTES;
+     if( source->context != NULL || source->i_planes <= 0 ||
+-        (owner->step_boundary != VLC_TICK_INVALID &&
++        (!owner->keep_step_history && owner->step_boundary != VLC_TICK_INVALID &&
+          pts < owner->step_boundary - CLOCK_FREQ / 4) )
+         return;
+ 
+@@ -1064,7 +1109,7 @@ static void DecoderCacheFrame( decoder_owner_sys_t *owner, const picture_t *sour
+         const plane_t *input = &source->p[plane];
+         if( input->i_pitch <= 0 || input->i_lines <= 0 ||
+             (size_t)input->i_pitch >
+-                (FRAME_STEP_CACHE_BYTES - bytes) / (size_t)input->i_lines )
++                (byte_limit - bytes) / (size_t)input->i_lines )
+             return;
+         bytes += (size_t)input->i_pitch * input->i_lines;
+     }
+@@ -1074,7 +1119,7 @@ static void DecoderCacheFrame( decoder_owner_sys_t *owner, const picture_t *sour
+     {
+         /* Large frames hit the byte limit before the picture limit. Use
+          * nominal fps only to bound preroll copies, never to select a PTS. */
+-        const size_t capacity = __MIN( FRAME_STEP_CACHE_COUNT, FRAME_STEP_CACHE_BYTES / bytes );
++        const size_t capacity = __MIN( count_limit, byte_limit / bytes );
+         const vlc_tick_t window = (vlc_tick_t)(capacity + 2) * CLOCK_FREQ *
+                                   source->format.i_frame_rate_base / source->format.i_frame_rate;
+         if( pts < owner->step_boundary - window )
+@@ -1082,8 +1127,8 @@ static void DecoderCacheFrame( decoder_owner_sys_t *owner, const picture_t *sour
+     }
+ 
+     picture_t *copy = NULL;
+-    while( owner->step_cache_count == FRAME_STEP_CACHE_COUNT ||
+-           bytes > FRAME_STEP_CACHE_BYTES - owner->step_cache_bytes )
++    while( owner->step_cache_count == count_limit ||
++           bytes > byte_limit - owner->step_cache_bytes )
+     {
+         frame_step_cache_entry_t *oldest = &owner->step_cache[0];
+         owner->step_cache_bytes -= oldest->bytes;
+@@ -1187,12 +1232,13 @@ static int DecoderPlayVideo( decoder_t *p_dec, picture_t *p_picture,
+         picture_Release( p_picture );
+         return -1;
+     }
+-    else if( p_owner->step_cache_count != 0 )
++    else if( p_owner->keep_step_history || p_owner->step_cache_count != 0 )
+     {
+-        /* Keep the same history when paused forward steps consume new
+-         * decoder output without seeking. Use media PTS before DecoderFixTs. */
++        /* Populate the local AVC history before the first backwards step,
++         * using the media PTS before DecoderFixTs changes the clock domain. */
+         vlc_fifo_Lock( p_owner->p_fifo );
+-        const bool remember = p_owner->paused && !p_owner->flushing;
++        const bool remember = (p_owner->keep_step_history || p_owner->paused) &&
++                              !p_owner->flushing;
+         vlc_fifo_Unlock( p_owner->p_fifo );
+         if( remember )
+             DecoderCacheFrame( p_owner, p_picture );
+@@ -1923,6 +1969,16 @@ static decoder_t * CreateDecoder( vlc_object_t *p_parent,
+     p_owner->step_cache_bytes = 0;
+     p_owner->i_last_rate = INPUT_RATE_DEFAULT;
+     p_owner->p_input = p_input;
++    p_owner->keep_step_history = false;
++#ifdef MAC_AVC_HISTORY
++    if( p_input && !p_sout && MacAVCHistoryFormat( fmt ) )
++    {
++        const input_item_t *item = input_priv(p_input)->p_item;
++        p_owner->keep_step_history = item->i_type == ITEM_TYPE_FILE && !item->b_net;
++        if( p_owner->keep_step_history )
++            msg_Dbg( p_dec, "local AVC frame history enabled" );
++    }
++#endif
+     p_owner->p_resource = p_resource;
+     p_owner->p_aout = NULL;
+     p_owner->p_vout = NULL;
+-- 
+2.56.1
+

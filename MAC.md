@@ -10,6 +10,8 @@ Na stranici [Apple Silicon player](https://github.com/benderamazan/vlc-angle/act
 
 ## Komande u prozoru i preko celog ekrana
 
+Za komande mišem ili trackpadom drži pokazivač na videu. Za skrol na trackpadu koristi dva prsta. Za označavanje oblasti drži Shift, klikni i povuci. Za pomeranje uvećanog kadra koristi taster Control (⌃). Kad koristiš ćirilični raspored, fizički tasteri Q, E i R zadržavaju funkcije iz tabele.
+
 | Komanda | Radnja |
 | --- | --- |
 | Klik na sliku / dvoklik | Pauza ili nastavak / ceo ekran |
@@ -28,7 +30,7 @@ Na stranici [Apple Silicon player](https://github.com/benderamazan/vlc-angle/act
 
 U celom ekranu pomeri pokazivač u donja 24 pt da bi se pojavili traka i zvuk. Na DVD-u postoji i dugme za glavni meni. U samom DVD meniju miš, strelice i Enter ostaju namenjeni izboru stavki.
 
-Zum, položaj, rotacija i filteri ostaju pri ponavljanju istog snimka. Novi snimak kreće bez efekata. Plejer pamti do 2.048 nedovršenih lokalnih fajlova kada je uključena istorija. Ranije sačuvana VLC podešavanja mogu imati prednost nad novim podrazumevanim vrednostima.
+Zum, položaj, rotacija i filteri ostaju pri ponavljanju istog snimka. Novi snimak kreće bez efekata. Plejer pamti do 2.048 nedovršenih lokalnih fajlova kada je uključena istorija. Kad za klip još nema pozicije ili zapis ima neispravnu vrednost, sledeće čuvanje upisuje novu poziciju uz očuvanje ostale istorije. Ranije sačuvana VLC podešavanja mogu imati prednost nad novim podrazumevanim vrednostima.
 
 Ako pritisneš **1** blizu ivice, plejer pomeri kadar do kraja slike bez otvaranja dodatnog praznog prostora. Ako je kursor u crnoj margini ili van prozora, koristi sredinu trenutno vidljivog dela. Ponovni pritisak zadržava rotaciju, ekspoziciju i Ultra režim.
 
@@ -49,5 +51,5 @@ Vremena u testu predstavljaju dolazak dekodiranog frejma u memoriju. Za poređen
 ## Ograničenja
 
 - DVD čuva najviše 15 prethodnih frejmova. U samom meniju nema kretanja po frejmovima.
-- Test DVD-a koristi UDF sliku. Rezervno montiranje slika koje imaju samo ISO 9660 ostaje specifično za Windows.
+- Provera obuhvata DVD-Video slike sa UDF i sa ISO 9660 sistemom datoteka. Ako čitanje preko UDF-a ne uspe, plejer traži VIDEO_TS u lokalnom ISO fajlu i čita ga bez montiranja i raspakivanja. Za ovaj način čitanja delovi istog DVD naslova u više VOB fajlova moraju da budu uzastopno zapisani na disku.
 - Efekti su namenjeni standardnom ravnom videu. Za 360° i poseban XYZ12 prikaz zadržan je postojeći način iscrtavanja.

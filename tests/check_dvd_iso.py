@@ -3,6 +3,7 @@ import ctypes as c
 import gzip
 import os
 import shutil
+import subprocess
 import tempfile
 import time
 from collections import deque
@@ -141,10 +142,54 @@ def verify(library, image, require_mount=True):
         release(instance)
 
 
+def verify_mac_launch(executable, image, iso9660_only):
+    # Exercise the shipped Cocoa entry point with a bare path. Forcing dvdnav
+    # or using a dvd:// URI here would hide a regression in disc detection.
+    env = os.environ.copy()
+    for key in ("DYLD_LIBRARY_PATH", "DYLD_FRAMEWORK_PATH", "VLC_PLUGIN_PATH"):
+        env.pop(key, None)
+    env["VLC_DISABLE_BREAKPAD"] = "1"
+    command = [executable, "-I", "macosx", "--ignore-config", "--no-media-library",
+               "--no-macosx-recentitems", "--no-metadata-network-access", "--no-audio",
+               "-vv", image]
+    markers = [b'using interface module "macosx"', b"buttonUpdate 1", b"Received first picture"]
+    if iso9660_only:
+        markers.append(b"opened DVD from ISO 9660 VIDEO_TS")
+    with tempfile.NamedTemporaryFile() as log:
+        path = Path(log.name)
+        with subprocess.Popen(command, env=env, stdout=log, stderr=subprocess.STDOUT) as player:
+            try:
+                deadline = time.monotonic() + 30
+                while player.poll() is None and time.monotonic() < deadline:
+                    output = path.read_bytes()
+                    if all(marker in output for marker in markers):
+                        break
+                    time.sleep(.1)
+                else:
+                    output = path.read_bytes()
+                    missing = [marker for marker in markers if marker not in output]
+                    raise RuntimeError(f"DVD menu did not open in Cocoa, missing {missing}")
+                # The menu is an indefinite still. Quit through darwinvlc's
+                # SIGTERM handler, and require a successful shutdown.
+                player.terminate()
+                if player.wait(timeout=15) != 0:
+                    raise RuntimeError(f"Cocoa DVD exit code {player.returncode}")
+            except Exception:
+                print(path.read_bytes()[-6000:].decode(errors="replace"))
+                raise
+            finally:
+                if player.poll() is None:
+                    player.kill()
+    print("PASS: Cocoa detected the local ISO, decoded video and selected a DVD menu button",
+          flush=True)
+
+
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("vlc_directory", type=Path)
-    parser.add_argument("fixture_gzip", type=Path)
+    parser.add_argument("fixture_gzip", type=Path, nargs="+")
+    parser.add_argument("--cocoa", action="store_true",
+                        help="also launch VLC.app on a Mac with first-run prompts dismissed")
     args = parser.parse_args()
     vlc_directory = args.vlc_directory.resolve()
     windows = os.name == "nt"
@@ -159,13 +204,19 @@ def main():
         dll_directory = nullcontext()
     os.environ["VLC_PLUGIN_PATH"] = str(vlc_directory / "plugins")
     with dll_directory, tempfile.TemporaryDirectory(prefix="vlc-dvd-iso-") as scratch:
-        image = Path(scratch) / "Interactive DVD.iso"
-        with gzip.open(args.fixture_gzip, "rb") as source, image.open("wb") as target:
-            shutil.copyfileobj(source, target)
-        verify(library, image, require_mount=windows)
-    if windows:
-        print("PASS: Windows optical mount")
-    print("PASS: both DVD button states, title activation, and menu return")
+        for index, fixture in enumerate(args.fixture_gzip, 1):
+            print(f"Checking {fixture.name}", flush=True)
+            name = f"Šuma DVD #{index}.ISO" if args.cocoa else "Interactive DVD.iso"
+            image = Path(scratch) / name
+            with gzip.open(fixture, "rb") as source, image.open("wb") as target:
+                shutil.copyfileobj(source, target)
+            if args.cocoa:
+                verify_mac_launch(vlc_directory / "VLC", image,
+                                  fixture.name == "interactive-iso9660-only.iso.gz")
+            verify(library, image, require_mount=windows)
+            if windows:
+                print("PASS: Windows optical mount")
+            print("PASS: both DVD button states, title activation, and menu return", flush=True)
 
 
 if __name__ == "__main__":

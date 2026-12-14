@@ -1,0 +1,95 @@
+From bb80eea43bfbe9cca7660a35fc417a7659c9e1a3 Mon Sep 17 00:00:00 2001
+From: VLC Angle <dev@localhost>
+Date: Mon, 14 Dec 2026 09:38:27 +0100
+Subject: [PATCH] macOS: keep pointer gestures on video and protect keyboard
+ focus
+
+---
+ modules/gui/macosx/VLCApplication.m | 15 +++++++++++----
+ modules/gui/macosx/VLCVoutView.m    | 11 +++++++++++
+ modules/gui/macosx/Windows.m        | 11 ++++-------
+ 3 files changed, 26 insertions(+), 11 deletions(-)
+
+diff --git a/modules/gui/macosx/VLCApplication.m b/modules/gui/macosx/VLCApplication.m
+index d2c0f62..75eee5e 100644
+--- a/modules/gui/macosx/VLCApplication.m
++++ b/modules/gui/macosx/VLCApplication.m
+@@ -125,12 +125,19 @@
+             return NO;
+     }
+ 
+-    VLCWindow *window = (VLCWindow *)[self keyWindow];
+-    NSResponder *responder = [window firstResponder];
++    // The focused editor owns keyboard input. Pointer input belongs to
++    // the actual target window, even when the playlist still has focus.
++    // handleReviewEvent: hit-tests the video before consuming a click/scroll.
++    BOOL keyboard = event.type == NSKeyDown || event.type == NSKeyUp || event.type == NSFlagsChanged;
++    NSWindow *keyWindow = self.keyWindow;
++    VLCWindow *window = (VLCWindow *)(keyboard ? keyWindow : (event.window ?: keyWindow));
++    NSResponder *responder = window.firstResponder;
++    BOOL editing = [responder isKindOfClass:[NSText class]] ||
++                   [responder isKindOfClass:[NSTableView class]];
+     if (![self isActive] || !getIntf() || [self modalWindow] || [window attachedSheet] ||
+         ![window isKindOfClass:[VLCWindow class]] ||
+-        ([event window] && [event window] != window) ||
+-        [responder isKindOfClass:[NSText class]] || [responder isKindOfClass:[NSTableView class]]) {
++        (keyboard && ((event.window && event.window != keyWindow) ||
++                      (editing && ![(NSView *)responder isHiddenOrHasHiddenAncestor])))) {
+         _escapeTime = 0;
+         [self cancelReviewInput];
+         return NO;
+diff --git a/modules/gui/macosx/VLCVoutView.m b/modules/gui/macosx/VLCVoutView.m
+index 0a97fee..bc3a9de 100644
+--- a/modules/gui/macosx/VLCVoutView.m
++++ b/modules/gui/macosx/VLCVoutView.m
+@@ -306,6 +306,15 @@
+ {
+     NSString *characters = [[event charactersIgnoringModifiers] lowercaseString];
+     unichar key = [characters length] == 1 ? [characters characterAtIndex:0] : 0;
++    // Keep the physical review keys usable with a Cyrillic input source.
++    // Latin layouts and AppKit function keys retain their character mapping.
++    if (key >= 0x0400 && key <= 0x052f) {
++        switch (event.keyCode) {
++            case 12: key = 'q'; break;
++            case 14: key = 'e'; break;
++            case 15: key = 'r'; break;
++        }
++    }
+     if (modifiers && !(key == 'e' && modifiers == NSShiftKeyMask)) {
+         _lastKey = 0;
+         return NO;
+@@ -451,6 +460,8 @@
+             return NO;
+         if (type == NSOtherMouseDown && ([event buttonNumber] != 2 || modifiers))
+             return NO;
++        if (type == NSLeftMouseDown && !modifiers)
++            [self.window makeFirstResponder:self];
+         _mouseDown = type;
+         _mouseOrigin = [event locationInWindow];
+         _dragged = modifiers != 0;
+diff --git a/modules/gui/macosx/Windows.m b/modules/gui/macosx/Windows.m
+index 6ab50b8..b066eb7 100644
+--- a/modules/gui/macosx/Windows.m
++++ b/modules/gui/macosx/Windows.m
+@@ -149,14 +149,11 @@
+ 
+ - (VLCVoutView *)videoView
+ {
+-    NSArray *o_subViews = [[self contentView] subviews];
+-    if ([o_subViews count] > 0) {
+-        id o_vout_view = [o_subViews firstObject];
+-
+-        if ([o_vout_view class] == [VLCVoutView class])
+-            return (VLCVoutView *)o_vout_view;
++    // During a fullscreen transition the surface can follow an overlay.
++    for (NSView *subview in self.contentView.subviews) {
++        if ([subview isKindOfClass:[VLCVoutView class]])
++            return (VLCVoutView *)subview;
+     }
+-
+     return nil;
+ }
+ 
+-- 
+2.56.1
+

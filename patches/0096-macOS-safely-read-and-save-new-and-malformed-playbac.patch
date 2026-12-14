@@ -1,0 +1,83 @@
+From 478c253116af474b70b1719367bbec90f7d3f12f Mon Sep 17 00:00:00 2001
+From: VLC Angle <dev@localhost>
+Date: Mon, 14 Dec 2026 09:38:06 +0100
+Subject: [PATCH] macOS: safely read and save new and malformed playback
+ positions
+
+---
+ modules/gui/macosx/VLCInputManager.m | 36 ++++++++++++++++++++++++----
+ 1 file changed, 31 insertions(+), 5 deletions(-)
+
+diff --git a/modules/gui/macosx/VLCInputManager.m b/modules/gui/macosx/VLCInputManager.m
+index 61a1e26..355fe2e 100644
+--- a/modules/gui/macosx/VLCInputManager.m
++++ b/modules/gui/macosx/VLCInputManager.m
+@@ -23,6 +23,7 @@
+ 
+ #include <vlc_url.h>
+ #include <vlc_mtime.h>
++#include <math.h>
+ 
+ #import "VLCCoreInteraction.h"
+ #import "CompatibilityFixes.h"
+@@ -843,6 +844,21 @@ static BOOL PlayFolderPath(NSString *path)
+ 
+ #pragma mark Resume logic
+ 
++// A new URI has no entry yet. Preferences may also contain a value of
++// another property-list type. Neither is a valid NSNumber comparison target.
++static NSNumber *ResumeSeconds(id value)
++{
++    if (![value isKindOfClass:[NSNumber class]] ||
++        CFGetTypeID((__bridge CFTypeRef)value) == CFBooleanGetTypeID())
++        return nil;
++
++    double seconds = [value doubleValue];
++    if (!isfinite(seconds) || seconds <= 0 ||
++        seconds >= secf_from_vlc_tick(INT64_MAX))
++        return nil;
++    return value;
++}
++
+ - (void)continuePlaybackWhereYouLeftOff:(input_thread_t *)input
+ {
+     int state = var_GetInteger(input, "state");
+@@ -869,7 +885,9 @@ static BOOL PlayFolderPath(NSString *path)
+     if (setting == 2)
+         return;
+     NSDictionary *positions = [[NSUserDefaults standardUserDefaults] dictionaryForKey:@"recentlyPlayedMedia"];
+-    NSNumber *seconds = positions[_resumeKey];
++    NSNumber *seconds = ResumeSeconds(positions[_resumeKey]);
++    if (!seconds)
++        return;
+     vlc_tick_t time = vlc_tick_from_sec(seconds.doubleValue);
+     vlc_tick_t duration = var_GetInteger(input, "length");
+     if (time <= 0 || (duration > 0 && time >= duration))
+@@ -902,12 +920,20 @@ static BOOL PlayFolderPath(NSString *path)
+ 
+     NSUserDefaults *defaults = [NSUserDefaults standardUserDefaults];
+     NSDictionary *positions = [defaults dictionaryForKey:@"recentlyPlayedMedia"];
++    id stored = positions[_resumeKey];
+     NSNumber *seconds = completed ? nil : @(secf_from_vlc_tick(time));
+-    if (completed ? !positions[_resumeKey] : [seconds isEqualToNumber:positions[_resumeKey]])
+-        return;
++    if (completed) {
++        if (!stored)
++            return;
++    } else {
++        NSNumber *previous = ResumeSeconds(stored);
++        if (previous && previous.doubleValue == seconds.doubleValue)
++            return;
++    }
+ 
+-    NSMutableDictionary *updated = [positions mutableCopy];
+-    NSMutableArray *history = [[defaults arrayForKey:@"recentlyPlayedMediaList"] mutableCopy];
++    NSMutableDictionary *updated = [positions mutableCopy] ?: [NSMutableDictionary dictionary];
++    NSMutableArray *history = [[defaults arrayForKey:@"recentlyPlayedMediaList"] mutableCopy]
++                               ?: [NSMutableArray array];
+     [history removeObject:_resumeKey];
+     if (completed) {
+         [updated removeObjectForKey:_resumeKey];
+-- 
+2.56.1
+

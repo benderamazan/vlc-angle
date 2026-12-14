@@ -1,0 +1,92 @@
+From 5a7b300a5e04fb4c8fb9b3a2043bda26c27404e0 Mon Sep 17 00:00:00 2001
+From: VLC Angle <dev@localhost>
+Date: Mon, 14 Dec 2026 09:46:35 +0100
+Subject: [PATCH] macOS: keep zoom and pan through the final OpenGL viewport
+ update
+
+---
+ modules/video_output/mac_review.h         | 12 +++++++++---
+ modules/video_output/opengl/vout_helper.c | 16 ++++++++++++----
+ 2 files changed, 21 insertions(+), 7 deletions(-)
+
+diff --git a/modules/video_output/mac_review.h b/modules/video_output/mac_review.h
+index 4a45f92..6190124 100644
+--- a/modules/video_output/mac_review.h
++++ b/modules/video_output/mac_review.h
+@@ -222,7 +222,7 @@ static void MacReviewApply(mac_review_t *r, vout_display_t *vd, vout_display_ope
+         r->left = place->x / sw; r->top = place->y / sh;
+         r->width = place->width / sw; r->height = place->height / sh;
+     } else {
+-        const double sar = src->i_sar_num && src->i_sar_den ?
++        const double sar = v.mode != INSPECTION_NATIVE && src->i_sar_num && src->i_sar_den ?
+                            (double)src->i_sar_num / src->i_sar_den : 1;
+         double w = src->i_visible_width * sar, h = src->i_visible_height;
+         if (ORIENT_IS_SWAP(src->orientation) != (bool)(v.turns & 1)) {
+@@ -238,8 +238,14 @@ static void MacReviewApply(mac_review_t *r, vout_display_t *vd, vout_display_ope
+         place->height = fmax(1, round(fmin(h, sh)));
+         place->x = (sw - place->width) / 2;
+         place->y = (sh - place->height) / 2;
+-        const double cx = MacClamp(v.center_x, fmin(0.5, sw / (2 * w)));
+-        const double cy = MacClamp(v.center_y, fmin(0.5, sh / (2 * h)));
++        double cx = MacClamp(v.center_x, fmin(0.5, sw / (2 * w)));
++        double cy = MacClamp(v.center_y, fmin(0.5, sh / (2 * h)));
++        /* Match Windows: keep an integer source origin at 1:1. A fractional
++         * cursor on a Retina screen must not blend adjacent texels. */
++        if (v.mode == INSPECTION_NATIVE) {
++            cx = (round(cx * w - place->width * .5) + place->width * .5) / w;
++            cy = (round(cy * h - place->height * .5) + place->height * .5) / h;
++        }
+         zx = fmax(1, w / place->width); zy = fmax(1, h / place->height);
+         tx = (0.5 - cx) * 2 * zx; ty = (cy - 0.5) * 2 * zy;
+         r->width = w / sw; r->height = h / sh;
+diff --git a/modules/video_output/opengl/vout_helper.c b/modules/video_output/opengl/vout_helper.c
+index 2d8a1f6..172f8b9 100644
+--- a/modules/video_output/opengl/vout_helper.c
++++ b/modules/video_output/opengl/vout_helper.c
+@@ -148,7 +148,7 @@ struct vout_display_opengl_t {
+     struct {
+         struct prgm program; /* Shares the main converter and textures. */
+         GLint params, bounds;
+-        GLfloat texel[2], crop[4];
++        GLfloat texel[2], crop[4], transform[16];
+         float gain;
+         int ultra;
+         bool active, mirrored;
+@@ -774,6 +774,7 @@ vout_display_opengl_t *vout_display_opengl_New(video_format_t *fmt,
+     vgl->gl = gl;
+ #ifdef MACOS_OPENGL
+     vgl->review.gain = 1.f;
++    memcpy(vgl->review.transform, identity, sizeof(identity));
+ #endif
+ 
+ #if defined(USE_OPENGL_ES2) || defined(HAVE_GL_CORE_SYMBOLS)
+@@ -1627,7 +1628,10 @@ void vout_display_opengl_SetOrientation(vout_display_opengl_t *vgl,
+     const int c = cosine[turns & 3], s = cosine[(turns + 3) & 3];
+     const float x = (flips & 1) ? -zoom_x : zoom_x;
+     const float y = (flips & 2) ? -zoom_y : zoom_y;
+-    GLfloat *m = vgl->prgm->var.ZoomMatrix;
++    /* CAOpenGLLayer refreshes the aspect after setting the viewport on
++     * every draw. That rebuilds the viewpoint matrices, so keep the
++     * inspection transform independent of the 360-degree camera. */
++    GLfloat *m = vgl->review.transform;
+     m[0] = x * c;
+     m[1] = -y * s;
+     m[4] = x * s;
+@@ -1741,8 +1745,12 @@ static void DrawWithShaders(vout_display_opengl_t *vgl, struct prgm *prgm)
+                              prgm->var.YRotMatrix);
+     vgl->vt.UniformMatrix4fv(prgm->uloc.XRotMatrix, 1, GL_FALSE,
+                              prgm->var.XRotMatrix);
+-    vgl->vt.UniformMatrix4fv(prgm->uloc.ZoomMatrix, 1, GL_FALSE,
+-                             prgm->var.ZoomMatrix);
++    const GLfloat *zoom = prgm->var.ZoomMatrix;
++#ifdef MACOS_OPENGL
++    if (vgl->fmt.projection_mode == PROJECTION_MODE_RECTANGULAR)
++        zoom = vgl->review.transform;
++#endif
++    vgl->vt.UniformMatrix4fv(prgm->uloc.ZoomMatrix, 1, GL_FALSE, zoom);
+ 
+ #ifdef MACOS_OPENGL
+     /* A single mirror reverses triangle winding. */
+-- 
+2.56.1
+

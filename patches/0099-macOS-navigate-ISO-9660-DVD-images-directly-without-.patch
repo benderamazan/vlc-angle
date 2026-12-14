@@ -1,0 +1,317 @@
+From 6e187bac95216772c1868a843d4f912612528064 Mon Sep 17 00:00:00 2001
+From: VLC Angle <dev@localhost>
+Date: Mon, 14 Dec 2026 09:46:35 +0100
+Subject: [PATCH] macOS: navigate ISO 9660 DVD images directly without mounting
+
+---
+ modules/access/Makefile.am        |   3 +
+ modules/access/dvdnav.c           |  28 +++++
+ modules/access/dvdnav_macos_iso.h | 201 ++++++++++++++++++++++++++++++
+ 3 files changed, 232 insertions(+)
+ create mode 100644 modules/access/dvdnav_macos_iso.h
+
+diff --git a/modules/access/Makefile.am b/modules/access/Makefile.am
+index a4cfa0c..639b318 100644
+--- a/modules/access/Makefile.am
++++ b/modules/access/Makefile.am
+@@ -235,6 +235,9 @@ libdvdnav_plugin_la_SOURCES = access/disc_helper.h access/dvdnav.c demux/mpeg/ps
+ if HAVE_WIN32_DESKTOP
+ libdvdnav_plugin_la_SOURCES += access/dvdnav_iso.c access/dvdnav_iso.h
+ endif
++if HAVE_OSX
++libdvdnav_plugin_la_SOURCES += access/dvdnav_macos_iso.h
++endif
+ libdvdnav_plugin_la_CFLAGS = $(AM_CFLAGS) $(DVDNAV_CFLAGS)
+ libdvdnav_plugin_la_LIBADD = $(DVDNAV_LIBS)
+ libdvdnav_plugin_la_LDFLAGS = $(AM_LDFLAGS) -rpath '$(accessdir)'
+diff --git a/modules/access/dvdnav.c b/modules/access/dvdnav.c
+index 9c69982..2d35e16 100644
+--- a/modules/access/dvdnav.c
++++ b/modules/access/dvdnav.c
+@@ -99,6 +99,13 @@ static void Close( vlc_object_t * );
+ 
+ #if DVDREAD_VERSION >= 50300 && defined( HAVE_STREAM_CB_IN_DVDNAV_H )
+ #define HAVE_DVDNAV_DEMUX
++#ifdef __APPLE__
++# include <TargetConditionals.h>
++# if TARGET_OS_OSX
++#  define HAVE_MAC_DVD_ISO
++#  include "dvdnav_macos_iso.h"
++# endif
++#endif
+ static int  DemuxOpen ( vlc_object_t * );
+ #endif
+ 
+@@ -142,6 +149,8 @@ struct demux_sys_t
+     dvdnav_t    *dvdnav;
+ #if defined( _WIN32 ) && !VLC_WINSTORE_APP
+     HANDLE mounted_iso;
++#elif defined(HAVE_MAC_DVD_ISO)
++    mac_dvd_iso *iso;
+ #endif
+ 
+     /* */
+@@ -399,6 +408,8 @@ static int AccessDemuxOpen ( vlc_object_t *p_this )
+     bool forced = false;
+ #if defined( _WIN32 ) && !VLC_WINSTORE_APP
+     HANDLE mounted_iso = NULL;
++#elif defined(HAVE_MAC_DVD_ISO)
++    mac_dvd_iso *iso = NULL;
+ #endif
+ 
+     if( !strncmp(p_demux->psz_access, "dvd", 3) )
+@@ -472,6 +483,13 @@ static int AccessDemuxOpen ( vlc_object_t *p_this )
+                          (unsigned long)status );
+         }
+     }
++#elif defined(HAVE_MAC_DVD_ISO)
++    if( !p_dvdnav )
++    {
++        iso = MacIsoOpen( psz_file, &p_dvdnav );
++        if( iso )
++            msg_Dbg( p_demux, "opened DVD from ISO 9660 VIDEO_TS" );
++    }
+ #endif
+ 
+     if( !p_dvdnav )
+@@ -491,6 +509,12 @@ static int AccessDemuxOpen ( vlc_object_t *p_this )
+         p_sys->mounted_iso = mounted_iso;
+         mounted_iso = NULL;
+     }
++#elif defined(HAVE_MAC_DVD_ISO)
++    else
++    {
++        p_demux->p_sys->iso = iso;
++        iso = NULL;
++    }
+ #endif
+ 
+ bailout:
+@@ -498,6 +522,8 @@ bailout:
+ #if defined( _WIN32 ) && !VLC_WINSTORE_APP
+     if( mounted_iso )
+         CloseHandle( mounted_iso );
++#elif defined(HAVE_MAC_DVD_ISO)
++    MacIsoClose( iso );
+ #endif
+     return i_ret;
+ }
+@@ -668,6 +694,8 @@ static void Close( vlc_object_t *p_this )
+ #if defined( _WIN32 ) && !VLC_WINSTORE_APP
+     if( p_sys->mounted_iso )
+         CloseHandle( p_sys->mounted_iso );
++#elif defined(HAVE_MAC_DVD_ISO)
++    MacIsoClose( p_sys->iso );
+ #endif
+     free( p_sys );
+ }
+diff --git a/modules/access/dvdnav_macos_iso.h b/modules/access/dvdnav_macos_iso.h
+new file mode 100644
+index 0000000..ab5768c
+--- /dev/null
++++ b/modules/access/dvdnav_macos_iso.h
+@@ -0,0 +1,201 @@
++/*****************************************************************************
++ * dvdnav_macos_iso.h: read-only DVD-Video fallback for ISO 9660-only images
++ *****************************************************************************
++ * SPDX-License-Identifier: LGPL-2.1-or-later
++ *****************************************************************************/
++
++/* libdvdread 6.1 looks up files exclusively through UDF on image streams.
++ * Supply just its UDF directory view in memory, followed by the original
++ * image. No mount, helper process, disk copy or modification of the source.
++ * Like libdvdread, DVD titles spanning VOBs require contiguous video data.
++ */
++enum {
++    ISO_BLOCK = DVD_VIDEO_LB_LEN,
++    ISO_PART = 259,
++    ISO_DIR = ISO_PART + 4,
++    ISO_ENTRIES = ISO_DIR + 40,
++    ISO_DATA = 1536
++};
++
++typedef struct mac_dvd_iso {
++    int fd;
++    uint64_t length, pos;
++    size_t entries, dir_bytes;
++    uint8_t header[ISO_DATA][ISO_BLOCK];
++} mac_dvd_iso;
++
++static void MacIsoClose( mac_dvd_iso *iso )
++{
++    if( iso )
++    {
++        vlc_close( iso->fd );
++        free( iso );
++    }
++}
++
++static int MacIsoSeek( void *opaque, uint64_t offset )
++{
++    mac_dvd_iso *iso = opaque;
++    if( offset > sizeof(iso->header) + iso->length )
++        return -1;
++    iso->pos = offset;
++    return 0;
++}
++
++static int MacIsoRead( void *opaque, void *buf, int size )
++{
++    mac_dvd_iso *iso = opaque;
++    if( size < 0 || (uint64_t)size > sizeof(iso->header) + iso->length - iso->pos )
++        return -1;
++    size_t prefix = iso->pos < sizeof(iso->header)
++                  ? __MIN( (size_t)size, sizeof(iso->header) - iso->pos ) : 0;
++    if( prefix )
++        memcpy( buf, (uint8_t *)iso->header + iso->pos, prefix );
++    if( prefix < (size_t)size &&
++        pread( iso->fd, (uint8_t *)buf + prefix, size - prefix,
++               iso->pos + prefix - sizeof(iso->header) ) != (ssize_t)(size - prefix) )
++        return -1;
++    iso->pos += size;
++    return size;
++}
++
++/* ECMA-167 short allocation descriptor and compressed 8-bit filename. */
++static size_t MacIsoEntry( mac_dvd_iso *iso, unsigned block, uint8_t *fid,
++                           const char *name, uint32_t extent, uint32_t size, bool dir )
++{
++    uint8_t *fe = iso->header[block];
++    SetWLE( fe, 261 ); /* File Entry */
++    fe[27] = dir ? 4 : 5;
++    SetDWLE( fe + 56, size );
++    SetDWLE( fe + 172, 8 );
++    SetDWLE( fe + 176, size );
++    SetDWLE( fe + 180, extent - ISO_PART );
++    if( !fid )
++        return 0;
++
++    size_t len = strlen( name );
++    SetWLE( fid, 257 ); /* File Identifier Descriptor */
++    fid[18] = dir ? 2 : 0;
++    fid[19] = len + 1;
++    SetDWLE( fid + 20, ISO_BLOCK );
++    SetDWLE( fid + 24, block - ISO_PART );
++    fid[38] = 8;
++    memcpy( fid + 39, name, len );
++    return (39 + len + 3) & ~(size_t)3;
++}
++
++/* Only walk / and /VIDEO_TS, never follow a nested path or extract files.
++ * Limit each directory to 128 KiB and reject malformed/cross-sector records. */
++static bool MacIsoDirectory( mac_dvd_iso *iso, const uint8_t *record, bool root )
++{
++    uint64_t offset = (uint64_t)GetDWLE( record + 2 ) * ISO_BLOCK;
++    uint32_t length = GetDWLE( record + 10 );
++    if( record[1] || !(record[25] & 2) || length > 128 * 1024 ||
++        length % ISO_BLOCK || offset + length > iso->length )
++        return false;
++    bool vmg = false;
++    for( uint32_t i = 0; i < length; i += ISO_BLOCK )
++    {
++        uint8_t sector[ISO_BLOCK];
++        if( pread( iso->fd, sector, sizeof(sector), offset + i ) != ISO_BLOCK )
++            return false;
++        for( size_t j = 0; j < ISO_BLOCK && sector[j]; j += sector[j] )
++        {
++            const uint8_t *r = sector + j;
++            if( r[0] < 34 || j + r[0] > ISO_BLOCK || r[32] > r[0] - 33 )
++                return false;
++            if( root )
++            {
++                if( r[32] == 8 && !strncasecmp( (const char *)r + 33, "VIDEO_TS", 8 ) )
++                    return MacIsoDirectory( iso, r, false );
++                continue;
++            }
++            if( r[25] & 2 || !(r[32] == 12 ||
++                (r[32] == 14 && !memcmp( r + 45, ";1", 2 ))) )
++                continue;
++            char name[13] = { 0 };
++            memcpy( name, r + 33, 12 );
++            if( memchr( name, 0, 12 ) ||
++                (strncasecmp( name, "VIDEO_TS.", 9 ) && strncasecmp( name, "VTS_", 4 )) ||
++                (strcasecmp( name + 8, ".IFO" ) && strcasecmp( name + 8, ".BUP" ) &&
++                 strcasecmp( name + 8, ".VOB" )) )
++                continue;
++            uint32_t block = GetDWLE( r + 2 ), bytes = GetDWLE( r + 10 );
++            if( !bytes )
++                continue;
++            if( r[1] || (r[25] & 0x80) || r[26] || r[27] || bytes >= (1u << 30) ||
++                bytes % ISO_BLOCK || (uint64_t)block * ISO_BLOCK + bytes > iso->length ||
++                iso->entries >= ISO_DATA - ISO_ENTRIES )
++                return false;
++            if( !strcasecmp( name, "VIDEO_TS.IFO" ) )
++            {
++                char magic[12];
++                if( pread( iso->fd, magic, 12, (off_t)block * ISO_BLOCK ) != 12 ||
++                    memcmp( magic, "DVDVIDEO-VMG", 12 ) )
++                    return false;
++                vmg = true;
++            }
++            /* Each 12-character filename uses one 52-byte identifier. */
++            if( iso->dir_bytes + 52 > (ISO_ENTRIES - ISO_DIR) * ISO_BLOCK )
++                return false;
++            uint8_t *fid = (uint8_t *)iso->header + ISO_DIR * ISO_BLOCK + iso->dir_bytes;
++            iso->dir_bytes += MacIsoEntry( iso, ISO_ENTRIES + iso->entries++, fid,
++                                           name, ISO_DATA + block, bytes, false );
++        }
++    }
++    return vmg;
++}
++
++static mac_dvd_iso *MacIsoOpen( const char *path, dvdnav_t **dvd )
++{
++    const char *ext = strrchr( path, '.' );
++    if( !ext || strcasecmp( ext, ".iso" ) )
++        return NULL;
++    int fd = vlc_open( path, O_RDONLY | O_NONBLOCK );
++    if( fd < 0 )
++        return NULL;
++    struct stat st;
++    uint8_t pvd[ISO_BLOCK];
++    if( fstat( fd, &st ) || !S_ISREG( st.st_mode ) || st.st_size > (INT64_C(16) << 30) ||
++        pread( fd, pvd, sizeof(pvd), 16 * ISO_BLOCK ) != ISO_BLOCK ||
++        memcmp( pvd, "\1CD001\1", 7 ) || GetWLE( pvd + 128 ) != ISO_BLOCK ||
++        pvd[156] < 34 )
++    {
++        vlc_close( fd );
++        return NULL;
++    }
++    mac_dvd_iso *iso = calloc( 1, sizeof(*iso) );
++    if( !iso )
++    {
++        vlc_close( fd );
++        return NULL;
++    }
++    iso->fd = fd;
++    iso->length = st.st_size;
++    if( !MacIsoDirectory( iso, pvd + 156, true ) )
++        goto error;
++
++    memcpy( iso->header[16], pvd, ISO_BLOCK );
++    SetWLE( iso->header[256], 2 ); /* anchor */
++    SetDWLE( iso->header[256] + 16, 2 * ISO_BLOCK );
++    SetDWLE( iso->header[256] + 20, 257 );
++    SetWLE( iso->header[257], 5 ); /* partition */
++    SetDWLE( iso->header[257] + 188, ISO_PART );
++    SetDWLE( iso->header[257] + 192, ISO_DATA - ISO_PART + iso->length / ISO_BLOCK );
++    SetWLE( iso->header[258], 6 ); /* logical volume */
++    SetDWLE( iso->header[258] + 212, ISO_BLOCK );
++    SetWLE( iso->header[ISO_PART], 256 ); /* file set and root ICB */
++    SetDWLE( iso->header[ISO_PART] + 400, ISO_BLOCK );
++    SetDWLE( iso->header[ISO_PART] + 404, 1 );
++    size_t root_size = MacIsoEntry( iso, ISO_PART + 3, iso->header[ISO_PART + 2],
++                                   "VIDEO_TS", ISO_DIR, iso->dir_bytes, true );
++    MacIsoEntry( iso, ISO_PART + 1, NULL, NULL, ISO_PART + 2, root_size, true );
++
++    static dvdnav_stream_cb cb = { .pf_seek = MacIsoSeek, .pf_read = MacIsoRead };
++    if( dvdnav_open_stream( dvd, iso, &cb ) == DVDNAV_STATUS_OK )
++        return iso;
++    *dvd = NULL;
++error:
++    MacIsoClose( iso );
++    return NULL;
++}
+-- 
+2.56.1
+

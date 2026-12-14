@@ -84,6 +84,7 @@ jobs:
           cc -std=gnu11 -O2 -Ivlc/include -Ivlc/modules/video_output \
             tests/check_mac_zoom.c -lm -o "$RUNNER_TEMP/check_mac_zoom"
           "$RUNNER_TEMP/check_mac_zoom"
+          python3 tests/check_mac_transform.py vlc
 
   playback:
     name: Test the packaged app on Apple Silicon
@@ -146,13 +147,24 @@ jobs:
       - name: Test DVD menu, title and return
         run: |
           DYLD_LIBRARY_PATH="$RUNNER_TEMP/shipped/VLC Angle.app/Contents/MacOS/lib" \
-            python3 tests/check_dvd_iso.py "$RUNNER_TEMP/shipped/VLC Angle.app" tests/interactive-udf-root-menu.iso.gz
+            python3 -u tests/check_dvd_iso.py --cocoa "$RUNNER_TEMP/shipped/VLC Angle.app" \
+              tests/interactive-udf-root-menu.iso.gz tests/interactive-iso9660-only.iso.gz
       - name: Apple Silicon playback, frame accuracy and latency
         if: "!cancelled() && steps.index.outcome == 'success'"
         run: |
           base64 -D -i tests/Frame_ID_VFR.mp4.b64 -o "$RUNNER_TEMP/timing.mp4"
           DYLD_LIBRARY_PATH="$RUNNER_TEMP/shipped/VLC Angle.app/Contents/MacOS/lib" \
             python3 -u tests/check_mac_playback.py "$RUNNER_TEMP/shipped/VLC Angle.app" "$RUNNER_TEMP/timing.mp4"
+      - name: Quit mid-clip, restore position and handle stale preferences
+        if: "!cancelled() && steps.index.outcome == 'success'"
+        env:
+          RUNNER_ENVIRONMENT: ${{ runner.environment }}
+        run: |
+          python3 -u tests/check_mac_resume.py "$RUNNER_TEMP/shipped/VLC Angle.app" "$RUNNER_TEMP/timing.mp4"
+      - name: Send keys, clicks, selection and pan through the Cocoa player
+        if: "!cancelled() && steps.index.outcome == 'success'"
+        run: |
+          bash tests/check_mac_events.sh "$RUNNER_TEMP/shipped/VLC Angle.app" "$RUNNER_TEMP/timing.mp4"
       - name: Verify the bundle was unchanged by playback
         run: |
           shasum -a 256 -c "$RUNNER_TEMP/cache.sha"

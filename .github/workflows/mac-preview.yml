@@ -92,10 +92,13 @@ jobs:
     if: >-
       !cancelled() && (needs.mac.result == 'success' ||
       (needs.mac.result == 'skipped' && startsWith(github.event.head_commit.message, 'Retest Mac run ')))
-    runs-on: macos-26
+    # A second pass can exercise the same arm64 package on Sequoia.
+    # The regular build and retests default to Tahoe.
+    runs-on: ${{ startsWith(github.event.head_commit.message, 'Retest Mac run ') && contains(github.event.head_commit.message, ' on macOS 15 ') && 'macos-15' || 'macos-26' }}
     timeout-minutes: 25
     outputs:
       source_run: ${{ steps.package.outputs.run_id }}
+      host: ${{ steps.package.outputs.host }}
     steps:
       - uses: actions/checkout@v4
       # For packaging and test fixes, reuse the exact package from an earlier run on
@@ -119,6 +122,11 @@ jobs:
             git diff --exit-code --stat "$source" HEAD -- patches
           fi
           echo "run_id=$run_id" >> "$GITHUB_OUTPUT"
+          if [[ "$MESSAGE" == "Retest Mac run "*" on macOS 15 "* ]]; then
+            echo "host=macos-15" >> "$GITHUB_OUTPUT"
+          else
+            echo "host=macos-26" >> "$GITHUB_OUTPUT"
+          fi
       - uses: actions/download-artifact@v4
         with:
           name: mac-cross
@@ -180,7 +188,7 @@ jobs:
     name: Launch without media (${{ matrix.first }} first, ${{ matrix.trial }})
     needs: playback
     if: "!cancelled() && needs.playback.result == 'success'"
-    runs-on: macos-26
+    runs-on: ${{ needs.playback.outputs.host }}
     timeout-minutes: 8
     strategy:
       fail-fast: false

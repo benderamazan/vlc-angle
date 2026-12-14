@@ -1,0 +1,278 @@
+From e0244597e09a88affe5a0e8e0be234043f3ae2c4 Mon Sep 17 00:00:00 2001
+From: VLC Angle <dev@localhost>
+Date: Mon, 14 Dec 2026 11:15:29 +0100
+Subject: [PATCH] macOS: route DVD button presses at the current pointer
+ through the displayed viewport
+
+Select the source pixel under the actual Cocoa event. Keep DVD menu and in-title buttons ahead of pause and consume the matching release through a title transition.
+---
+ modules/gui/macosx/VLCApplication.m       |  4 ++
+ modules/gui/macosx/VLCVoutView.m          | 71 +++++++++++++++++++++--
+ modules/video_output/caopengllayer.m      |  1 +
+ modules/video_output/mac_review.h         | 31 ++++++++++
+ modules/video_output/mac_review_gesture.h | 23 ++++++++
+ 5 files changed, 124 insertions(+), 6 deletions(-)
+
+diff --git a/modules/gui/macosx/VLCApplication.m b/modules/gui/macosx/VLCApplication.m
+index 75eee5e..75091fb 100644
+--- a/modules/gui/macosx/VLCApplication.m
++++ b/modules/gui/macosx/VLCApplication.m
+@@ -119,6 +119,7 @@
+         case NSLeftMouseDown: case NSLeftMouseDragged: case NSLeftMouseUp:
+         case NSRightMouseDown: case NSRightMouseDragged: case NSRightMouseUp:
+         case NSOtherMouseDown: case NSOtherMouseDragged: case NSOtherMouseUp:
++        case NSMouseMoved:
+         case NSScrollWheel:
+             break;
+         default:
+@@ -148,6 +149,9 @@
+         [self cancelReviewInput];
+         return NO;
+     }
++    // Motion must not clear a half-completed modifier tap or video drag.
++    if (event.type == NSMouseMoved)
++        return [view handleReviewEvent:event];
+     if (_reviewView != view) {
+         [self cancelReviewInput];
+         _reviewView = view;
+diff --git a/modules/gui/macosx/VLCVoutView.m b/modules/gui/macosx/VLCVoutView.m
+index bc3a9de..4b41371 100644
+--- a/modules/gui/macosx/VLCVoutView.m
++++ b/modules/gui/macosx/VLCVoutView.m
+@@ -57,7 +57,7 @@
+     CGFloat _wheelDistance;
+     NSEventType _mouseDown;
+     NSPoint _mouseOrigin;
+-    BOOL _dragged, _inspection, _clickToggled;
++    BOOL _dragged, _inspection, _clickToggled, _dvdPress;
+ 
+     NSPoint _reviewStart;
+     NSUInteger _reviewGesture;
+@@ -250,6 +250,7 @@
+     _lastWheelAction = 0;
+     _wheelDistance = 0;
+     _mouseDown = 0;
++    _dvdPress = NO;
+     _clickToggled = NO;
+     [self cancelInspectionGesture];
+ }
+@@ -319,8 +320,10 @@
+         _lastKey = 0;
+         return NO;
+     }
+-    BOOL arrow = key == NSLeftArrowFunctionKey || key == NSRightArrowFunctionKey;
+-    if (menu || (arrow && var_GetBool(p_vout, "dvd-interactive"))) {
++    BOOL navigation = key == NSLeftArrowFunctionKey || key == NSRightArrowFunctionKey ||
++                      key == NSUpArrowFunctionKey || key == NSDownArrowFunctionKey ||
++                      key == '\r' || key == NSEnterCharacter;
++    if (menu || (navigation && var_GetBool(p_vout, "dvd-interactive"))) {
+         int action;
+         switch (key) {
+             case NSLeftArrowFunctionKey:  action = ACTIONID_NAV_LEFT; break;
+@@ -423,6 +426,49 @@
+     return YES;
+ }
+ 
++- (BOOL)reviewHitVideo:(NSEvent *)event
++{
++    NSView *content = self.window.contentView;
++    NSPoint point = [content.superview convertPoint:event.locationInWindow fromView:nil];
++    NSView *hit = [content hitTest:point];
++    return hit && (hit == self || [hit isDescendantOf:self]);
++}
++
++- (BOOL)sendDVDPointer:(NSEvent *)event
++{
++    if (![self reviewHitVideo:event])
++        return NO;
++    NSRect bounds = self.bounds;
++    if (NSWidth(bounds) <= 0 || NSHeight(bounds) <= 0)
++        return NO;
++    mac_dvd_layout_t layout = {0};
++    if (var_SetAddress(p_vout, "mac-dvd-layout", &layout) != VLC_SUCCESS)
++        return NO;
++    vlc_value_t clear = { .p_address = NULL };
++    var_Change(p_vout, "mac-dvd-layout", VLC_VAR_SETVALUE, &clear, NULL);
++
++    NSPoint p = [self convertPoint:event.locationInWindow fromView:nil];
++    double u = (p.x - NSMinX(bounds)) / NSWidth(bounds);
++    double v = (p.y - NSMinY(bounds)) / NSHeight(bounds);
++    if (!self.isFlipped)
++        v = 1 - v;
++
++    // dvdnav's mouse-clicked callback does its own select + activate.
++    // Use this press, even when no mouseMoved preceded a trackpad tap.
++    BOOL press = event.type == NSLeftMouseDown;
++    int x, y;
++    if (MacDVDMap(&layout, u, v, &x, &y))
++        var_SetCoords(p_vout, press ? "mouse-clicked" : "mouse-moved", x, y);
++    // Consume blank margins too, so a stale highlight cannot activate.
++    if (press) {
++        [self cancelReviewInput];
++        _dvdPress = YES;
++        [self.window makeFirstResponder:self];
++    } else
++        [self mouseMoved:event]; // preserve the fullscreen controls
++    return YES;
++}
++
+ - (BOOL)handleReviewEvent:(NSEvent *)event
+ {
+     if (!p_vout)
+@@ -439,6 +485,21 @@
+         return NO;
+     }
+     BOOL menu = var_GetBool(p_vout, "dvd-menu-domain");
++    if (type == NSLeftMouseDown)
++        _dvdPress = NO;
++    if (_dvdPress && (type == NSLeftMouseDragged || type == NSLeftMouseUp)) {
++        // A DVD command can change to title playback before mouse-up.
++        if (type == NSLeftMouseUp)
++            _dvdPress = NO;
++        return YES;
++    }
++    if (type == NSMouseMoved || (type == NSLeftMouseDown && !modifiers)) {
++        if ((menu || var_GetBool(p_vout, "dvd-interactive")) &&
++            [self sendDVDPointer:event])
++            return YES;
++        if (type == NSMouseMoved)
++            return NO;
++    }
+     if (menu)
+         [self cancelReviewInput];
+     if (type == NSKeyDown)
+@@ -448,9 +509,7 @@
+ 
+     BOOL down = type == NSLeftMouseDown || type == NSRightMouseDown || type == NSOtherMouseDown;
+     if (down || type == NSScrollWheel) {
+-        NSView *content = [[self window] contentView];
+-        NSView *hit = [content hitTest:[[content superview] convertPoint:[event locationInWindow] fromView:nil]];
+-        if (!hit || (hit != self && ![hit isDescendantOf:self]))
++        if (![self reviewHitVideo:event])
+             return NO;
+         if (type == NSScrollWheel)
+             return [self reviewScroll:event modifiers:modifiers];
+diff --git a/modules/video_output/caopengllayer.m b/modules/video_output/caopengllayer.m
+index bbae6ba..f42ed1e 100644
+--- a/modules/video_output/caopengllayer.m
++++ b/modules/video_output/caopengllayer.m
+@@ -394,6 +394,7 @@ static int Open(vlc_object_t *this)
+         vd->info.has_pictures_invalid = false;
+         vd->info.subpicture_chromas = spu_chromas;
+ 
++        sys->review.bottom_origin = true;
+         MacReviewOpen(&sys->review, vd->obj.parent);
+         vd->pool    = Pool;
+         vd->prepare = PictureRender;
+diff --git a/modules/video_output/mac_review.h b/modules/video_output/mac_review.h
+index 6190124..f9b0714 100644
+--- a/modules/video_output/mac_review.h
++++ b/modules/video_output/mac_review.h
+@@ -15,6 +15,8 @@ typedef struct {
+     input_item_t *item;
+     video_inspection_t view;
+     double left, top, width, height;
++    mac_dvd_layout_t dvd;
++    bool bottom_origin;
+ } mac_review_t;
+ 
+ static int MacReviewInput(vlc_object_t *obj, const char *name, vlc_value_t old,
+@@ -33,6 +35,7 @@ static int MacReviewInput(vlc_object_t *obj, const char *name, vlc_value_t old,
+     if (previous != item) {
+         r->item = item;
+         r->width = r->height = 0;
++        r->dvd = (mac_dvd_layout_t){0};
+         r->view = (video_inspection_t){0};
+         if (item)
+             input_item_GetVideoInspection(item, &r->view);
+@@ -176,6 +179,21 @@ static int MacReviewCommand(vlc_object_t *obj, const char *name, vlc_value_t old
+     return VLC_SUCCESS;
+ }
+ 
++/* Synchronous query, like mac-review-area. Never call the demux while
++ * holding the renderer lock or retain an AppKit pointer after the callback. */
++static int MacDVDLayout(vlc_object_t *obj, const char *name, vlc_value_t old,
++                        vlc_value_t value, void *data)
++{
++    VLC_UNUSED(obj); VLC_UNUSED(name); VLC_UNUSED(old);
++    mac_review_t *r = data;
++    if (value.p_address) {
++        vlc_mutex_lock(&r->lock);
++        *(mac_dvd_layout_t *)value.p_address = r->dvd;
++        vlc_mutex_unlock(&r->lock);
++    }
++    return VLC_SUCCESS;
++}
++
+ static void MacReviewOpen(mac_review_t *r, vlc_object_t *obj)
+ {
+     vlc_mutex_init(&r->lock);
+@@ -183,6 +201,8 @@ static void MacReviewOpen(mac_review_t *r, vlc_object_t *obj)
+     var_Create(obj, "video-inspection-input", VLC_VAR_VOID);
+     var_Create(obj, "mac-review-command", VLC_VAR_INTEGER | VLC_VAR_ISCOMMAND);
+     var_Create(obj, "mac-review-area", VLC_VAR_ADDRESS);
++    var_Create(obj, "mac-dvd-layout", VLC_VAR_ADDRESS);
++    var_AddCallback(obj, "mac-dvd-layout", MacDVDLayout, r);
+     var_AddCallback(obj, "video-inspection-input", MacReviewInput, r);
+     var_AddCallback(obj, "mac-review-command", MacReviewCommand, r);
+     var_AddCallback(obj, "mac-review-area", MacReviewCommand, r);
+@@ -192,6 +212,8 @@ static void MacReviewOpen(mac_review_t *r, vlc_object_t *obj)
+ static void MacReviewClose(mac_review_t *r, vlc_object_t *obj)
+ {
+     if (!r->active) return;
++    var_DelCallback(obj, "mac-dvd-layout", MacDVDLayout, r);
++    var_Destroy(obj, "mac-dvd-layout");
+     var_DelCallback(obj, "mac-review-area", MacReviewCommand, r);
+     var_DelCallback(obj, "mac-review-command", MacReviewCommand, r);
+     var_DelCallback(obj, "video-inspection-input", MacReviewInput, r);
+@@ -251,6 +273,15 @@ static void MacReviewApply(mac_review_t *r, vout_display_t *vd, vout_display_ope
+         r->width = w / sw; r->height = h / sh;
+         r->left = 0.5 - cx * r->width; r->top = 0.5 - cy * r->height;
+     }
++    /* DVD subpictures stay upright in the actual OpenGL viewport. The
++     * layer passes GL's lower-left y directly, NSOpenGLView flips it. */
++    r->dvd = (mac_dvd_layout_t) {
++        .drawable_w = sw, .drawable_h = sh, .left = place->x,
++        .top = r->bottom_origin ? sh - place->y - place->height : place->y,
++        .width = place->width, .height = place->height,
++        .src_x = src->i_x_offset, .src_y = src->i_y_offset,
++        .src_w = src->i_visible_width, .src_h = src->i_visible_height,
++    };
+     vlc_mutex_unlock(&r->lock);
+     vout_display_opengl_SetReview(gl, v.exposure_set ? v.exposure : 0, v.enhancement);
+     vout_display_opengl_SetOrientation(gl, v.turns, MacScreenFlips(&v), zx, zy, tx, ty);
+diff --git a/modules/video_output/mac_review_gesture.h b/modules/video_output/mac_review_gesture.h
+index 64c79d9..604c360 100644
+--- a/modules/video_output/mac_review_gesture.h
++++ b/modules/video_output/mac_review_gesture.h
+@@ -7,4 +7,27 @@ typedef struct {
+     bool pan, native_pixels;
+     double x0, y0, x1, y1;
+ } mac_review_gesture_t;
++
++/* The renderer supplies a consistent snapshot of the last drawn viewport.
++ * Its dimensions are in backing pixels, the DVD coordinates in source pixels.
++ * u,v are normalized Cocoa coordinates measured from the top left. */
++typedef struct {
++    double drawable_w, drawable_h, left, top, width, height;
++    unsigned src_x, src_y, src_w, src_h;
++} mac_dvd_layout_t;
++
++static inline bool MacDVDMap(const mac_dvd_layout_t *d, double u, double v,
++                             int *x, int *y)
++{
++    if (!d->src_w || !d->src_h || d->drawable_w <= 0 || d->drawable_h <= 0 ||
++        !(u >= 0 && u < 1 && v >= 0 && v < 1))
++        return false;
++    double dx = u * d->drawable_w - d->left;
++    double dy = v * d->drawable_h - d->top;
++    if (!(dx >= 0 && dx < d->width && dy >= 0 && dy < d->height))
++        return false;
++    *x = d->src_x + (unsigned)(dx * d->src_w / d->width);
++    *y = d->src_y + (unsigned)(dy * d->src_h / d->height);
++    return true;
++}
+ #endif
+-- 
+2.56.1
+

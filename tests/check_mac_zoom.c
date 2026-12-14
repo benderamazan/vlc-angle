@@ -75,5 +75,33 @@ int main(void)
     MacReviewApply(&r, &vd, &gl, &cfg, &place);
     assert(r.view.turns == 1 && r.view.flips == 1 && r.view.center_y == .75);
     assert(r.left <= 0 && r.top <= 0 && r.left + r.width >= 1 && r.top + r.height >= 1);
+    /* A PAL menu in a Retina drawable, with its own nonsquare pixels.
+     * Click button 2 without a preceding mouse movement. */
+    r = (mac_review_t){ .active = true, .bottom_origin = true };
+    video->i_visible_width = 720;
+    video->i_visible_height = 576;
+    cfg.display.width = 2880;
+    cfg.display.height = 1800;
+    place = (vout_display_place_t){ .x = 240, .width = 2400, .height = 1800 };
+    MacReviewApply(&r, &vd, &gl, &cfg, &place);
+    int x, y;
+    assert(MacDVDMap(&r.dvd, .4, .57, &x, &y) && x == 273 && y == 328);
+    assert(!MacDVDMap(&r.dvd, .03, .57, &x, &y));
+    assert(!MacDVDMap(&r.dvd, .97, .57, &x, &y));
+    assert(!MacDVDMap(&r.dvd, .5, 1., &x, &y));
+    assert(!MacDVDMap(&(mac_dvd_layout_t){0}, .5, .5, &x, &y));
+    /* Distinguish a lower-left GL viewport from a top-left view and
+     * preserve source offsets on a cropped NTSC frame. */
+    video->i_visible_height = 480;
+    video->i_x_offset = 8;
+    video->i_y_offset = 2;
+    place = (vout_display_place_t){ .y = 150, .width = 2880, .height = 1200 };
+    MacReviewApply(&r, &vd, &gl, &cfg, &place);
+    assert(!MacDVDMap(&r.dvd, .5, .2, &x, &y));
+    assert(MacDVDMap(&r.dvd, .5, .5, &x, &y) && x == 368 && y == 182);
+    r.bottom_origin = false;
+    MacReviewApply(&r, &vd, &gl, &cfg, &place);
+    assert(MacDVDMap(&r.dvd, .5, .5, &x, &y) && x == 368 && y == 302);
+    puts("PASS: DVD hit testing, Retina, margins, PAL/NTSC, offsets, both GL origins");
     puts("PASS: 1:1 zoom, edge clamp, fit, Shift region, pan, margins and rotated view");
 }

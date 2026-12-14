@@ -11,7 +11,7 @@
 
 /* Only public libvlc headers ship in the app. These are the VLC 3 core
  * callback ABI and the plugin selectors used by the probe. */
-typedef union { int64_t integer; void *address; } Value;
+typedef union { int64_t integer; void *address; struct { int32_t x, y; } coords; } Value;
 typedef int (*Callback)(void *, const char *, Value, Value, void *);
 extern int var_Type(void *, const char *);
 extern void var_AddCallback(void *, const char *, Callback, void *);
@@ -32,11 +32,16 @@ extern void vlc_object_release(void *);
 static const char *command = "mac-review-command", *area = "mac-review-area";
 static int commands, areas;
 static int64_t lastCommand;
-static BOOL passed, inactive;
+static BOOL passed, inactive, dvd;
+static int dvdClicks, dvdX, dvdY;
 
 static int observe(void *obj, const char *name, Value old, Value value, void *opaque)
 {
-    if (!strcmp(name, command)) {
+    if (!strcmp(name, "mouse-clicked")) {
+        ++dvdClicks;
+        dvdX = value.coords.x;
+        dvdY = value.coords.y;
+    } else if (!strcmp(name, command)) {
         ++commands;
         lastCommand = value.integer;
     } else if (value.address)
@@ -162,6 +167,30 @@ static void waitForPlayback(NSView *view, BOOL playing, int attempt)
                    dispatch_get_main_queue(), ^{ waitForPlayback(view, playing, attempt + 1); });
 }
 
+// Both ISO fixtures start in a two-button PAL menu. Do not move the
+// pointer to button 2 before pressing it: a stale hover must not win.
+static void clickDVD(NSView *view, void *vout)
+{
+    NSRect bounds = view.bounds;
+    NSPoint p = [view convertPoint:NSMakePoint(NSMinX(bounds) + .4 * NSWidth(bounds),
+                    NSMinY(bounds) + (view.isFlipped ? .57 : .43) * NSHeight(bounds)) toView:nil];
+    var_AddCallback(vout, "mouse-clicked", observe, NULL);
+    fprintf(stderr, "[event-test] DVD press without preceding mouseMoved\n");
+    for (int up = 0; up <= 1; ++up) {
+        [NSApp sendEvent:[NSEvent mouseEventWithType:up ? NSEventTypeLeftMouseUp : NSEventTypeLeftMouseDown
+                          location:p modifierFlags:0 timestamp:NSProcessInfo.processInfo.systemUptime
+                          windowNumber:view.window.windowNumber context:nil eventNumber:100 + up
+                          clickCount:1 pressure:!up]];
+    }
+    var_DelCallback(vout, "mouse-clicked", observe, NULL);
+    fprintf(stderr, "[event-test] DVD clicks=%d source=%d,%d\n", dvdClicks, dvdX, dvdY);
+    passed = dvdClicks == 1 && dvdX >= 64 && dvdX < 498 && dvdY >= 264 && dvdY < 390;
+    // Keep Cocoa running while the navigation thread handles the command
+    // and the short second title plays back. The shell checks the DVD log.
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 6 * NSEC_PER_SEC),
+                   dispatch_get_main_queue(), ^{ [NSApp terminate:nil]; });
+}
+
 static void poll(int attempt)
 {
     for (NSWindow *window in NSApp.windows) {
@@ -177,6 +206,15 @@ static void poll(int attempt)
                 vlc_object_release(vout);
                 inactive = YES;
                 [NSApp terminate:nil];
+                return;
+            }
+            if (dvd) {
+                if (attempt < 18 || !var_Type(vout, "mac-dvd-layout")) {
+                    vlc_object_release(vout);
+                    continue;
+                }
+                clickDVD(view, vout);
+                vlc_object_release(vout);
                 return;
             }
             var_AddCallback(vout, command, observe, NULL);
@@ -206,6 +244,7 @@ static void poll(int attempt)
 int main(int argc, char **argv)
 {
     if (argc != 2) return 2;
+    dvd = strstr(argv[1], ".iso") != NULL;
     signal(SIGPIPE, SIG_IGN);
     @autoreleasepool {
         // Match darwinvlc.m. Do not instantiate NSApplication before OpenIntf.

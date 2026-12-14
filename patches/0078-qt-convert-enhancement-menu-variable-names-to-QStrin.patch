@@ -1,0 +1,27 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Codex <codex@openai.com>
+Date: Sat, 12 Dec 2026 11:58:43 +0100
+Subject: [PATCH] qt: convert enhancement menu variable names to QString before
+ QVariant
+
+---
+ modules/gui/qt/menus.cpp | 3 ++-
+ 1 file changed, 2 insertions(+), 1 deletion(-)
+
+diff --git a/modules/gui/qt/menus.cpp b/modules/gui/qt/menus.cpp
+index ed87646..2fe3ac7 100644
+--- a/modules/gui/qt/menus.cpp
++++ b/modules/gui/qt/menus.cpp
+@@ -729,7 +729,8 @@ static void addVideoViewEntries( intf_thread_t *p_intf, QMenu *menu )
+                                          const QString &shortcut, vlc_action_id_t id ) {
+         QAction *action = addViewAction( p_intf, menu, label, shortcut, id );
+         action->setCheckable( true );
+-        action->setData( QStringLiteral( "video-" ) + QLatin1String( name ) );
++        const QString variable = QStringLiteral( "video-" ) + QLatin1String( name );
++        action->setData( variable );
+     };
+     const QString standard = viewKey( "view-ultra" );
+     QString plus = viewKey( "view-ultra-plus" );
+-- 
+2.56.1
+

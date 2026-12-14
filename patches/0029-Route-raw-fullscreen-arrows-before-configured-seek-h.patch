@@ -1,0 +1,212 @@
+From b741a83c5a924d05a4f066e6417b47698f24c420 Mon Sep 17 00:00:00 2001
+From: Codex <codex@openai.com>
+Date: Fri, 11 Dec 2026 16:15:11 +0100
+Subject: [PATCH 29/30] Route raw fullscreen arrows before configured seek
+ hotkeys
+
+---
+ include/vlc_actions.h             |  7 +++++
+ modules/gui/qt/main_interface.cpp | 49 ++++++++++++++++++++++++-------
+ modules/gui/qt/main_interface.hpp |  6 +++-
+ modules/gui/qt/qt.cpp             |  2 +-
+ src/misc/actions.c                | 22 ++++++++++++--
+ 5 files changed, 72 insertions(+), 14 deletions(-)
+
+diff --git a/include/vlc_actions.h b/include/vlc_actions.h
+index bdab27b..09d79a6 100644
+--- a/include/vlc_actions.h
++++ b/include/vlc_actions.h
+@@ -117,6 +117,13 @@ libvlc_InternalActionsClean(libvlc_int_t *p_libvlc);
+ VLC_API char *vlc_keycode2str(uint_fast32_t i_key, bool locale) VLC_USED;
+ VLC_API uint_fast32_t vlc_str2keycode(const char *str) VLC_USED;
+ 
++/* Passed to synchronous "key-press-filter" callbacks for local arrows. */
++typedef struct
++{
++    uint32_t key;
++    bool handled;
++} vlc_keypress_filter_t;
++
+ typedef enum vlc_action_id {
+     ACTIONID_NONE = 0,
+     ACTIONID_QUIT,
+diff --git a/modules/gui/qt/main_interface.cpp b/modules/gui/qt/main_interface.cpp
+index 36f6e95..d5da4cb 100644
+--- a/modules/gui/qt/main_interface.cpp
++++ b/modules/gui/qt/main_interface.cpp
+@@ -93,13 +93,40 @@ static int IntfRaiseMainCB( vlc_object_t *p_this, const char *psz_variable,
+                            vlc_value_t old_val, vlc_value_t new_val,
+                            void *param );
+ 
+-static int FolderNavigationCB( vlc_object_t *, const char *, vlc_value_t,
+-                               vlc_value_t action, void *opaque )
++int MainInterface::filterFullscreenArrow( vlc_object_t *, const char *, vlc_value_t,
++                                          vlc_value_t value, void *opaque )
+ {
+-    if( action.i_int == ACTIONID_NAV_LEFT || action.i_int == ACTIONID_NAV_RIGHT )
+-        QMetaObject::invokeMethod( static_cast<MainInterface *>( opaque ),
+-                                   "playAdjacentFolderFile", Qt::QueuedConnection,
+-                                   Q_ARG( int, action.i_int == ACTIONID_NAV_LEFT ? -1 : 1 ) );
++    auto *event = static_cast<vlc_keypress_filter_t *>( value.p_address );
++    auto *window = static_cast<MainInterface *>( opaque );
++    input_thread_t *input = pl_CurrentInput( window->p_intf );
++    if( !input )
++        return VLC_SUCCESS;
++
++    vout_thread_t *vout = input_GetVout( input );
++    if( vout && var_GetBool( vout, "fullscreen" ) )
++    {
++        const bool left = event->key == KEY_LEFT;
++        if( var_GetBool( vout, "dvd-interactive" ) )
++        {
++            input_Control( input, left ? INPUT_NAV_LEFT : INPUT_NAV_RIGHT, NULL );
++            event->handled = true;
++        }
++        else if( input_GetItem( input )->i_type == ITEM_TYPE_FILE &&
++                 var_Type( input, "dvd-angle-next" ) == 0 &&
++                 var_InheritInteger( window->p_intf, "qt-fullscreen-folder-order" ) != FOLDER_NAVIGATION_DISABLED )
++        {
++            char *uri = input_item_GetURI( input_GetItem( input ) );
++            const QUrl url = QUrl::fromEncoded( QByteArray( uri ) );
++            free( uri );
++            if( url.isLocalFile() )
++                event->handled = QMetaObject::invokeMethod( window, "playAdjacentFolderFile",
++                                        Qt::QueuedConnection, Q_ARG( QUrl, url ),
++                                        Q_ARG( int, left ? -1 : 1 ) );
++        }
++    }
++    if( vout )
++        vlc_object_release( vout );
++    vlc_object_release( input );
+     return VLC_SUCCESS;
+ }
+ 
+@@ -261,7 +288,8 @@ MainInterface::MainInterface( intf_thread_t *_p_intf ) : QVLCMW( _p_intf )
+ 
+     /* Register callback for the intf-popupmenu variable */
+     var_AddCallback( p_intf->obj.libvlc, "intf-popupmenu", PopupMenuCB, p_intf );
+-    var_AddCallback( p_intf->obj.libvlc, "key-action", FolderNavigationCB, this );
++    var_Create( p_intf->obj.libvlc, "key-press-filter", VLC_VAR_ADDRESS );
++    var_AddCallback( p_intf->obj.libvlc, "key-press-filter", filterFullscreenArrow, this );
+ 
+ 
+     /* Final Sizing, restoration and placement of the interface */
+@@ -287,7 +315,8 @@ MainInterface::MainInterface( intf_thread_t *_p_intf ) : QVLCMW( _p_intf )
+ 
+ MainInterface::~MainInterface()
+ {
+-    var_DelCallback( p_intf->obj.libvlc, "key-action", FolderNavigationCB, this );
++    var_DelCallback( p_intf->obj.libvlc, "key-press-filter", filterFullscreenArrow, this );
++    var_Destroy( p_intf->obj.libvlc, "key-press-filter" );
+ 
+     /* Unsure we hide the videoWidget before destroying it */
+     if( stackCentralOldWidget == videoWidget )
+@@ -1763,7 +1792,7 @@ void MainInterface::wheelEvent( QWheelEvent *e )
+     e->accept();
+ }
+ 
+-void MainInterface::playAdjacentFolderFile( int direction )
++void MainInterface::playAdjacentFolderFile( const QUrl &source, int direction )
+ {
+     const int order = var_InheritInteger( p_intf, "qt-fullscreen-folder-order" );
+     if( order == FOLDER_NAVIGATION_DISABLED )
+@@ -1785,7 +1814,7 @@ void MainInterface::playAdjacentFolderFile( int direction )
+     char *uri = input_item_GetURI( input_GetItem( input ) );
+     const QUrl currentUrl = QUrl::fromEncoded( QByteArray( uri ) );
+     free( uri );
+-    if( !currentUrl.isLocalFile() )
++    if( currentUrl != source )
+         return;
+ 
+     const QFileInfo current( currentUrl.toLocalFile() );
+diff --git a/modules/gui/qt/main_interface.hpp b/modules/gui/qt/main_interface.hpp
+index 771c5df..5311854 100644
+--- a/modules/gui/qt/main_interface.hpp
++++ b/modules/gui/qt/main_interface.hpp
+@@ -53,6 +53,7 @@ class QMenu;
+ class QSize;
+ class QScreen;
+ class QTimer;
++class QUrl;
+ class StandardPLPanel;
+ struct vout_window_t;
+ 
+@@ -205,6 +206,9 @@ protected:
+     static const Qt::Key kc[10]; /* easter eggs */
+     int i_kc_offset;
+ 
++    static int filterFullscreenArrow( vlc_object_t *, const char *,
++                                      vlc_value_t, vlc_value_t, void * );
++
+ public slots:
+     void dockPlaylist( bool b_docked = true );
+     void toggleMinimalView( bool );
+@@ -242,7 +246,7 @@ protected slots:
+     void showCryptedLabel( bool );
+ 
+     void handleKeyPress( QKeyEvent * );
+-    void playAdjacentFolderFile( int direction );
++    void playAdjacentFolderFile( const QUrl &source, int direction );
+ 
+     void resizeStack( int w, int h )
+     {
+diff --git a/modules/gui/qt/qt.cpp b/modules/gui/qt/qt.cpp
+index 73078d6..182f521 100644
+--- a/modules/gui/qt/qt.cpp
++++ b/modules/gui/qt/qt.cpp
+@@ -198,7 +198,7 @@ static void ShowDialog   ( intf_thread_t *, int, int, intf_dialog_args_t * );
+ #define CONTINUE_PLAYBACK_TEXT N_("Continue playback?")
+ #define FULLSCREEN_FOLDER_ORDER_TEXT N_("Fullscreen folder navigation")
+ #define FULLSCREEN_FOLDER_ORDER_LONGTEXT N_( \
+-    "Use the navigation keys (Left and Right by default) to play the previous or " \
++    "Use Left and Right to play the previous or " \
+     "next video in the same folder while fullscreen. Date order shows oldest files first." )
+ 
+ static const int i_notification_list[] =
+diff --git a/src/misc/actions.c b/src/misc/actions.c
+index 163cfe1..67177b8 100644
+--- a/src/misc/actions.c
++++ b/src/misc/actions.c
+@@ -427,6 +427,24 @@ static int vlc_key_to_action (vlc_object_t *obj, const char *varname,
+     return var_SetInteger (obj, "key-action", (*pent)->action);
+ }
+ 
++static int vlc_local_key_to_action (vlc_object_t *obj, const char *varname,
++                                    vlc_value_t prevkey, vlc_value_t curkey,
++                                    void *data)
++{
++    if (curkey.i_int == KEY_LEFT || curkey.i_int == KEY_RIGHT)
++    {
++        vlc_keypress_filter_t event = { .key = curkey.i_int };
++        if (var_SetAddress (obj, "key-press-filter", &event) == VLC_SUCCESS)
++        {
++            vlc_value_t clear = { .p_address = NULL };
++            var_Change (obj, "key-press-filter", VLC_VAR_SETVALUE, &clear, NULL);
++        }
++        if (event.handled)
++            return VLC_SUCCESS;
++    }
++    return vlc_key_to_action (obj, varname, prevkey, curkey, data);
++}
++
+ /**
+  * Adds a mapping from a certain key code to a certain action.
+  */
+@@ -562,7 +580,7 @@ int libvlc_InternalActionsInit (libvlc_int_t *libvlc)
+                          var_InheritInteger (obj, "hotkeys-y-wheel-mode"));
+ 
+     libvlc_priv(libvlc)->actions = as;
+-    var_AddCallback (obj, "key-pressed", vlc_key_to_action, &as->map);
++    var_AddCallback (obj, "key-pressed", vlc_local_key_to_action, &as->map);
+     var_AddCallback (obj, "global-key-pressed", vlc_key_to_action,
+                      &as->global_map);
+     return VLC_SUCCESS;
+@@ -581,7 +599,7 @@ void libvlc_InternalActionsClean (libvlc_int_t *libvlc)
+ 
+     var_DelCallback (libvlc, "global-key-pressed", vlc_key_to_action,
+                      &as->global_map);
+-    var_DelCallback (libvlc, "key-pressed", vlc_key_to_action, &as->map);
++    var_DelCallback (libvlc, "key-pressed", vlc_local_key_to_action, &as->map);
+ 
+     tdestroy (as->global_map, free);
+     tdestroy (as->map, free);

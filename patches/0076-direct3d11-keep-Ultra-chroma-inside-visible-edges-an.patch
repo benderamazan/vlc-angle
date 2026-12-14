@@ -1,0 +1,149 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Codex <codex@openai.com>
+Date: Sat, 12 Dec 2026 11:51:18 +0100
+Subject: [PATCH] direct3d11: keep Ultra+ chroma inside visible edges and
+ release diagnostics
+
+Respect subsampling for chroma reads without discarding the last luma row or column. Retire the Ultra+ capability after a device rejects its shader and keep standard Ultra as the fallback.
+---
+ modules/video_output/win32/d3d11_shaders.c | 43 ++++++++++++++++------
+ modules/video_output/win32/direct3d11.c    |  8 ++++
+ 2 files changed, 39 insertions(+), 12 deletions(-)
+
+diff --git a/modules/video_output/win32/d3d11_shaders.c b/modules/video_output/win32/d3d11_shaders.c
+index 2366f84..2cfd593 100644
+--- a/modules/video_output/win32/d3d11_shaders.c
++++ b/modules/video_output/win32/d3d11_shaders.c
+@@ -240,7 +240,8 @@ static const char* globPixelShaderDefault = "\
+   \n\
+   inline float4 sampleTexture(SamplerState samplerState, float3 coords) {\n\
+       float4 sample;\n\
+-      %s /* sampling routine in sample */\n\
++      float3 uv = coords;\n\
++      %s%s /* sampling routine in sample */\n\
+       return sample;\n\
+   }\n\
+   %s%s\n\
+@@ -340,6 +341,7 @@ HRESULT D3D11_CompilePixelShader(vlc_object_t *o, d3d11_handle_t *hd3d, bool leg
+ {
+     static const char *DEFAULT_NOOP = "return rgb";
+     const char *psz_sampler;
++    const char *uv_limits = "";
+     const char *psz_src_transform     = DEFAULT_NOOP;
+     const char *psz_display_transform = DEFAULT_NOOP;
+     const char *psz_primaries_transform = DEFAULT_NOOP;
+@@ -348,13 +350,27 @@ HRESULT D3D11_CompilePixelShader(vlc_object_t *o, d3d11_handle_t *hd3d, bool leg
+     const char *psz_adjust_range      = DEFAULT_NOOP;
+     char *psz_range = NULL;
+ 
++    /* A 4:2:0 chroma texel spans two luma rows/columns. Taps clamped
++     * to the last luma centre can still interpolate decoder padding.
++     * Limit only subsampled planes, preserving the last luma samples.
++     * Reduce the inset for a crop narrower than a chroma texel. */
++    if (effect == D3D11_EFFECT_ULTRA_PLUS &&
++        (format->formatTexture == DXGI_FORMAT_NV12 ||
++         format->formatTexture == DXGI_FORMAT_P010 ||
++         format->formatTexture == DXGI_FORMAT_UNKNOWN))
++        uv_limits = format->heightDenominator == 2
++            ? "float2 inset = 0.5 * min(Texel, Bounds.zw - Bounds.xy);\n"
++              "uv.xy = clamp(uv.xy, Bounds.xy + inset, Bounds.zw - inset);\n"
++            : "float inset = 0.5 * min(Texel.x, Bounds.z - Bounds.x);\n"
++              "uv.x = clamp(uv.x, Bounds.x + inset, Bounds.z - inset);\n";
++
+     switch (format->formatTexture)
+     {
+     case DXGI_FORMAT_NV12:
+     case DXGI_FORMAT_P010:
+         psz_sampler =
+                 "sample.x  = shaderTexture[0].Sample(samplerState, coords).x;\n"
+-                "sample.yz = shaderTexture[1].Sample(samplerState, coords).xy;\n"
++                "sample.yz = shaderTexture[1].Sample(samplerState, uv).xy;\n"
+                 "sample.a  = 1;";
+         break;
+     case DXGI_FORMAT_YUY2:
+@@ -384,14 +400,14 @@ HRESULT D3D11_CompilePixelShader(vlc_object_t *o, d3d11_handle_t *hd3d, bool leg
+         if (format->fourcc == VLC_CODEC_I420_10L || format->fourcc == VLC_CODEC_I422_10L)
+             psz_sampler =
+                    "sample.x  = shaderTexture[0].Sample(samplerState, coords).x * 64;\n"
+-                    "sample.y  = shaderTexture[1].Sample(samplerState, coords).x * 64;\n"
+-                    "sample.z  = shaderTexture[2].Sample(samplerState, coords).x * 64;\n"
++                    "sample.y  = shaderTexture[1].Sample(samplerState, uv).x * 64;\n"
++                    "sample.z  = shaderTexture[2].Sample(samplerState, uv).x * 64;\n"
+                     "sample.a  = 1;";
+         else
+             psz_sampler =
+                    "sample.x  = shaderTexture[0].Sample(samplerState, coords).x;\n"
+-                    "sample.y  = shaderTexture[1].Sample(samplerState, coords).x;\n"
+-                    "sample.z  = shaderTexture[2].Sample(samplerState, coords).x;\n"
++                    "sample.y  = shaderTexture[1].Sample(samplerState, uv).x;\n"
++                    "sample.z  = shaderTexture[2].Sample(samplerState, uv).x;\n"
+                     "sample.a  = 1;";
+         break;
+     default:
+@@ -626,7 +642,7 @@ HRESULT D3D11_CompilePixelShader(vlc_object_t *o, d3d11_handle_t *hd3d, bool leg
+         apply = plus ? "rgba.rgb = cleanVideoPlus(In.Texture);" :
+                        "rgba.rgb = cleanVideo(In.Texture, rgba.rgb);";
+     }
+-    char *shader = malloc(strlen(globPixelShaderDefault) + 32 + strlen(psz_sampler) +
++    char *shader = malloc(strlen(globPixelShaderDefault) + 32 + strlen(uv_limits) + strlen(psz_sampler) +
+                           strlen(sampling) + strlen(filter) + strlen(apply) +
+                           strlen(psz_src_transform) + strlen(psz_primaries_transform) + strlen(psz_display_transform) +
+                           strlen(psz_exposure) + strlen(psz_tone_mapping) + strlen(psz_adjust_range));
+@@ -637,7 +653,7 @@ HRESULT D3D11_CompilePixelShader(vlc_object_t *o, d3d11_handle_t *hd3d, bool leg
+         return E_OUTOFMEMORY;
+     }
+     sprintf(shader, globPixelShaderDefault, legacy_shader ? "" : "Array", psz_src_transform, psz_exposure,
+-            psz_display_transform, psz_primaries_transform, psz_tone_mapping, psz_adjust_range, psz_sampler, sampling, filter, apply);
++            psz_display_transform, psz_primaries_transform, psz_tone_mapping, psz_adjust_range, uv_limits, psz_sampler, sampling, filter, apply);
+     if (var_InheritInteger(o, "verbose") >= 4)
+         msg_Dbg(o, "shader %s", shader);
+ #ifndef NDEBUG
+@@ -669,7 +685,7 @@ HRESULT D3D11_CompilePixelShader(vlc_object_t *o, d3d11_handle_t *hd3d, bool leg
+ ID3DBlob* D3D11_CompileShader(vlc_object_t *obj, const d3d11_handle_t *hd3d, const d3d11_device_t *d3d_dev,
+                               const char *psz_shader, bool pixel)
+ {
+-    ID3DBlob* pShaderBlob = NULL, *pErrBlob;
++    ID3DBlob* pShaderBlob = NULL, *pErrBlob = NULL;
+     const char *target;
+     if (pixel)
+     {
+@@ -697,10 +713,13 @@ ID3DBlob* D3D11_CompileShader(vlc_object_t *obj, const d3d11_handle_t *hd3d, con
+     if (FAILED(hr)) {
+         char *err = pErrBlob ? ID3D10Blob_GetBufferPointer(pErrBlob) : NULL;
+         msg_Err(obj, "invalid %s Shader (hr=0x%lX): %s", pixel?"Pixel":"Vertex", hr, err );
+-        if (pErrBlob)
+-            ID3D10Blob_Release(pErrBlob);
+-        return NULL;
++        if (pShaderBlob)
++            ID3D10Blob_Release(pShaderBlob);
++        pShaderBlob = NULL;
+     }
++    /* The compiler may also produce diagnostics on success. */
++    if (pErrBlob)
++        ID3D10Blob_Release(pErrBlob);
+     return pShaderBlob;
+ }
+ 
+diff --git a/modules/video_output/win32/direct3d11.c b/modules/video_output/win32/direct3d11.c
+index bb190e1..cdaaab6 100644
+--- a/modules/video_output/win32/direct3d11.c
++++ b/modules/video_output/win32/direct3d11.c
+@@ -1155,7 +1155,15 @@ static ID3D11PixelShader *GetEnhancementShader(vout_display_t *vd, bool plus)
+     if (!sys->enhancement[slot].shader)
+     {
+         if (plus)
++        {
++            /* Do not advertise a shader that failed for this output. */
++            if (sys->ultra_plus_control)
++            {
++                var_Destroy(vd->obj.parent, "video-view-ultra-plus");
++                sys->ultra_plus_control = false;
++            }
+             EventThreadUltraPlusUnavailable(sys->sys.event);
++        }
+         else
+             EventThreadUltraUnavailable(sys->sys.event);
+     }
+-- 
+2.56.1
+

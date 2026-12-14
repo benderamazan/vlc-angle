@@ -1,0 +1,26 @@
+From 9257b64d4970fc6c1310f8c7edfed0b15a3088b5 Mon Sep 17 00:00:00 2001
+From: Codex <codex@openai.com>
+Date: Fri, 11 Dec 2026 16:14:13 +0100
+Subject: [PATCH 26/30] Use slice threading for ProRes software decoding
+
+---
+ modules/codec/avcodec/video.c | 6 ++++++
+ 1 file changed, 6 insertions(+)
+
+diff --git a/modules/codec/avcodec/video.c b/modules/codec/avcodec/video.c
+index 3b32987..e2543b6 100644
+--- a/modules/codec/avcodec/video.c
++++ b/modules/codec/avcodec/video.c
+@@ -561,6 +561,12 @@ static int InitVideoDecCommon( decoder_t *p_dec )
+ 
+     switch( p_codec->id )
+     {
++        case AV_CODEC_ID_PRORES:
++            /* ProRes frames are independent. Slice threading decodes one
++             * frame in parallel without buffering several large frames. */
++            if( p_codec->capabilities & AV_CODEC_CAP_SLICE_THREADS )
++                p_context->thread_type = FF_THREAD_SLICE;
++            break;
+         case AV_CODEC_ID_MPEG4:
+         case AV_CODEC_ID_H263:
+             p_context->thread_type = 0;

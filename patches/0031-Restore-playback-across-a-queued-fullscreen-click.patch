@@ -1,0 +1,45 @@
+From 6864c919433c9032cf1cc03e0c5f156a45b272b3 Mon Sep 17 00:00:00 2001
+From: Codex <codex@openai.com>
+Date: Fri, 11 Dec 2026 16:20:40 +0100
+Subject: [PATCH] Restore playback across a queued fullscreen click
+
+---
+ modules/video_output/win32/events.c | 10 ++++++++--
+ 1 file changed, 8 insertions(+), 2 deletions(-)
+
+diff --git a/modules/video_output/win32/events.c b/modules/video_output/win32/events.c
+index b836927..77a5c96 100644
+--- a/modules/video_output/win32/events.c
++++ b/modules/video_output/win32/events.c
+@@ -219,6 +219,11 @@ static input_state_e TogglePlaybackState( input_state_e state )
+     return state == PAUSE_S ? PLAYING_S : PAUSE_S;
+ }
+ 
++static bool IsPlaybackState( input_state_e state )
++{
++    return state == PLAYING_S || state == PAUSE_S;
++}
++
+ static void PlayClick( vout_display_t *vd, HWND hwnd, POINT position,
+                        play_click_t *click )
+ {
+@@ -235,7 +240,7 @@ static void PlayClick( vout_display_t *vd, HWND hwnd, POINT position,
+ 
+     const input_state_e previous = input_GetState( input );
+     const input_state_e state = TogglePlaybackState( previous );
+-    if( (previous != PLAYING_S && previous != PAUSE_S) ||
++    if( !IsPlaybackState( previous ) ||
+         input_Control( input, INPUT_SET_STATE, (int)state ) != VLC_SUCCESS )
+     {
+         vlc_object_release( input );
+@@ -264,8 +269,9 @@ static void UndoPlayClick( vout_display_t *vd, HWND hwnd, play_click_t *click )
+ 
+     vout_thread_t *vout = (vout_thread_t *)vd->obj.parent;
+     input_thread_t *input = vout_HoldInput( vout );
++    /* A state report can still show the original state while the toggle queues. */
+     if( input == click->input && CanPlayClick( vd ) &&
+-        input_GetState( input ) == TogglePlaybackState( click->previous ) &&
++        IsPlaybackState( input_GetState( input ) ) &&
+         var_GetInteger( vd->obj.libvlc, "fullscreen-control-click-serial" ) ==
+             click->controller_serial )
+     {

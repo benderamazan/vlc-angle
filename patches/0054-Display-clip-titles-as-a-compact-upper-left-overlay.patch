@@ -1,0 +1,154 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Codex <codex@openai.com>
+Date: Sat, 12 Dec 2026 07:02:55 +0100
+Subject: [PATCH 54/56] Display clip titles as a compact upper-left overlay
+
+---
+ src/libvlc-module.c              |  4 ++-
+ src/video_output/video_output.c  |  5 ++--
+ src/video_output/video_text.c    | 45 +++++++++++++++++++++++++++++---
+ src/video_output/vout_internal.h |  2 ++
+ 4 files changed, 48 insertions(+), 8 deletions(-)
+
+diff --git a/src/libvlc-module.c b/src/libvlc-module.c
+index 3a7bcbf..d88f70f 100644
+--- a/src/libvlc-module.c
++++ b/src/libvlc-module.c
+@@ -37,6 +37,7 @@
+ #include <vlc_plugin.h>
+ #include <vlc_cpu.h>
+ #include <vlc_playlist.h>
++#include <vlc_subpicture.h>
+ #include "libvlc.h"
+ #include "modules/modules.h"
+ 
+@@ -1598,7 +1599,8 @@ vlc_module_begin ()
+     add_integer( "video-title-timeout", 5000, VIDEO_TITLE_TIMEOUT_TEXT,
+                  VIDEO_TITLE_TIMEOUT_LONGTEXT, false )
+         change_safe()
+-    add_integer( "video-title-position", 8, VIDEO_TITLE_POSITION_TEXT,
++    add_integer( "video-title-position", SUBPICTURE_ALIGN_TOP | SUBPICTURE_ALIGN_LEFT,
++                 VIDEO_TITLE_POSITION_TEXT,
+                  VIDEO_TITLE_POSITION_LONGTEXT, false )
+         change_safe()
+         change_integer_list( pi_pos_values, ppsz_pos_descriptions )
+diff --git a/src/video_output/video_output.c b/src/video_output/video_output.c
+index f8c35f2..4d65a22 100644
+--- a/src/video_output/video_output.c
++++ b/src/video_output/video_output.c
+@@ -1545,9 +1545,8 @@ static void ThreadDisplayOsdTitle(vout_thread_t *vout, const char *string)
+     if (!vout->p->title.show)
+         return;
+ 
+-    vout_OSDText(vout, VOUT_SPU_CHANNEL_OSD,
+-                 vout->p->title.position, INT64_C(1000) * vout->p->title.timeout,
+-                 string);
++    vout_OSDTitle(vout, vout->p->title.position,
++                  VLC_TICK_FROM_MS(vout->p->title.timeout), string);
+ }
+ 
+ static void ThreadChangeSubSources(vout_thread_t *vout, const char *filters)
+diff --git a/src/video_output/video_text.c b/src/video_output/video_text.c
+index 4240161..c45e825 100644
+--- a/src/video_output/video_text.c
++++ b/src/video_output/video_text.c
+@@ -30,9 +30,11 @@
+ #include <vlc_common.h>
+ #include <vlc_vout.h>
+ #include <vlc_vout_osd.h>
++#include "vout_internal.h"
+ 
+ struct subpicture_updater_sys_t {
+-    int  position;
++    int position;
++    bool title;
+     char *text;
+ };
+ 
+@@ -75,8 +77,26 @@ static void OSDTextUpdate(subpicture_t *subpic,
+         return;
+ 
+     r->p_text = text_segment_New( sys->text );
++    if (sys->title && r->p_text)
++    {
++        text_style_t *style = text_style_Create(STYLE_NO_DEFAULTS);
++        if (style)
++        {
++            style->f_font_relsize = 3.0f;
++            style->i_font_color = 0xf5f5f5;
++            style->i_outline_color = 0x161616;
++            style->i_outline_alpha = 230;
++            style->i_style_flags = STYLE_OUTLINE;
++            style->i_features = STYLE_HAS_FONT_COLOR | STYLE_HAS_OUTLINE_COLOR |
++                                STYLE_HAS_OUTLINE_ALPHA | STYLE_HAS_FLAGS;
++#ifdef _WIN32
++            style->psz_fontname = strdup("Segoe UI");
++#endif
++            r->p_text->style = style;
++        }
++    }
+ 
+-    const float margin_ratio = 0.04;
++    const float margin_ratio = sys->title ? 0.025f : 0.04f;
+     const int   margin_h     = margin_ratio * fmt_dst->i_visible_width;
+     const int   margin_v     = margin_ratio * fmt_dst->i_visible_height;
+ 
+@@ -103,8 +123,8 @@ static void OSDTextDestroy(subpicture_t *subpic)
+     free(sys);
+ }
+ 
+-void vout_OSDText(vout_thread_t *vout, int channel,
+-                   int position, vlc_tick_t duration, const char *text)
++static void OSDText(vout_thread_t *vout, int channel, int position,
++                    vlc_tick_t duration, const char *text, bool title)
+ {
+     assert( (position & ~SUBPICTURE_ALIGN_MASK) == 0);
+     if (!var_InheritBool(vout, "osd") || duration <= 0)
+@@ -114,7 +134,12 @@ void vout_OSDText(vout_thread_t *vout, int channel,
+     if (!sys)
+         return;
+     sys->position = position;
++    sys->title    = title;
+     sys->text     = strdup(text);
++    if (!sys->text) {
++        free(sys);
++        return;
++    }
+ 
+     subpicture_updater_t updater = {
+         .pf_validate = OSDTextValidate,
+@@ -139,6 +164,18 @@ void vout_OSDText(vout_thread_t *vout, int channel,
+     vout_PutSubpicture(vout, subpic);
+ }
+ 
++void vout_OSDText(vout_thread_t *vout, int channel, int position,
++                   vlc_tick_t duration, const char *text)
++{
++    OSDText(vout, channel, position, duration, text, false);
++}
++
++void vout_OSDTitle(vout_thread_t *vout, int position, vlc_tick_t duration,
++                   const char *text)
++{
++    OSDText(vout, VOUT_SPU_CHANNEL_OSD, position, duration, text, true);
++}
++
+ void vout_OSDMessage(vout_thread_t *vout, int channel, const char *format, ...)
+ {
+     va_list args;
+diff --git a/src/video_output/vout_internal.h b/src/video_output/vout_internal.h
+index ba4f321..2e13fd0 100644
+--- a/src/video_output/vout_internal.h
++++ b/src/video_output/vout_internal.h
+@@ -173,6 +173,8 @@ void vout_ControlChangeViewpoint( vout_thread_t *, const vlc_viewpoint_t *);
+ /* */
+ void vout_IntfInit( vout_thread_t * );
+ void vout_IntfReinit( vout_thread_t * );
++void vout_OSDTitle(vout_thread_t *, int position, vlc_tick_t duration,
++                   const char *text);
+ 
+ /* */
+ int  vout_OpenWrapper (vout_thread_t *, const char *, const vout_display_state_t *);
+-- 
+2.56.1
+

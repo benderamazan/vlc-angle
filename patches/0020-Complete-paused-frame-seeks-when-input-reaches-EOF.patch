@@ -1,0 +1,56 @@
+From 0edb9cf7545c4c792b42b9c552e62403bc4807d3 Mon Sep 17 00:00:00 2001
+From: Codex <codex@openai.com>
+Date: Fri, 11 Dec 2026 15:07:49 +0100
+Subject: [PATCH 20/20] Complete paused frame seeks when input reaches EOF
+
+---
+ src/input/es_out.c | 8 ++++++++
+ 1 file changed, 8 insertions(+)
+
+diff --git a/src/input/es_out.c b/src/input/es_out.c
+index a5af946..00550c9 100644
+--- a/src/input/es_out.c
++++ b/src/input/es_out.c
+@@ -164,6 +164,7 @@ struct es_out_sys_t
+     /* */
+     bool        b_paused;
+     es_out_id_t *p_next_frame_es;
++    bool        b_frame_seek;
+     vlc_tick_t  i_pause_date;
+ 
+     /* Current preroll */
+@@ -647,6 +648,7 @@ static void EsOutChangePosition( es_out_t *out )
+     }
+ 
+     p_sys->b_buffering = true;
++    p_sys->b_frame_seek = false;
+     p_sys->i_buffering_extra_initial = 0;
+     p_sys->i_buffering_extra_stream = 0;
+     p_sys->i_buffering_extra_system = 0;
+@@ -700,6 +702,7 @@ static void EsOutDecodersStopBuffering( es_out_t *out, bool b_forced )
+     msg_Dbg( p_sys->p_input, "Stream buffering done (%d ms in %d ms)",
+               (int)(i_stream_duration/1000), (int)(i_system_duration/1000) );
+     p_sys->b_buffering = false;
++    p_sys->b_frame_seek = false;
+     p_sys->i_preroll_end = -1;
+     p_sys->i_prev_stream_level = -1;
+ 
+@@ -2852,6 +2855,7 @@ static int EsOutControlLocked( es_out_t *out, int i_query, va_list args )
+             return VLC_EGENERIC;
+ 
+         p_sys->p_next_frame_es = NULL;
++        p_sys->b_frame_seek = true;
+         p_sys->i_preroll_end = boundary;
+         input_DecoderSeekFrame( es->p_dec, boundary, backward );
+         return VLC_SUCCESS;
+@@ -2954,6 +2958,10 @@ static int EsOutControlLocked( es_out_t *out, int i_query, va_list args )
+             if (id->p_dec != NULL)
+                 input_DecoderDrain(id->p_dec);
+         }
++
++        /* A paused frame seek can reach EOF before filling the input cache. */
++        if( p_sys->b_frame_seek && p_sys->b_buffering )
++            EsOutDecodersStopBuffering( out, true );
+         return VLC_SUCCESS;
+     }
+ 

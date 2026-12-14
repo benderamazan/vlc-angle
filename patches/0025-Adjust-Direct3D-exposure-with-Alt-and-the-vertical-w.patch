@@ -1,0 +1,122 @@
+From 9593c9a216e4e3b48bb6a696ccd500af19319f1a Mon Sep 17 00:00:00 2001
+From: Codex <codex@openai.com>
+Date: Fri, 11 Dec 2026 16:13:18 +0100
+Subject: [PATCH 25/30] Adjust Direct3D exposure with Alt and the vertical
+ wheel
+
+---
+ modules/gui/qt/main_interface.cpp   | 34 +++++++++++++++++++----------
+ modules/gui/qt/main_interface.hpp   |  5 +++--
+ modules/video_output/win32/events.c |  5 ++++-
+ src/libvlc-module.c                 |  4 ++--
+ 4 files changed, 31 insertions(+), 17 deletions(-)
+
+diff --git a/modules/gui/qt/main_interface.cpp b/modules/gui/qt/main_interface.cpp
+index e835649..36f6e95 100644
+--- a/modules/gui/qt/main_interface.cpp
++++ b/modules/gui/qt/main_interface.cpp
+@@ -1722,34 +1722,44 @@ void MainInterface::handleKeyPress( QKeyEvent *e )
+ void MainInterface::wheelEvent( QWheelEvent *e )
+ {
+     const int key = qtWheelEventToVLCKey( e );
++    const int wheelKey = key & ~KEY_MODIFIER;
++    const Qt::KeyboardModifiers modifiers = e->modifiers();
+     const bool pixelOnly = e->angleDelta().isNull();
+     const QPoint delta = pixelOnly ? e->pixelDelta() : e->angleDelta();
+-    const bool vertical = key == KEY_MOUSEWHEELUP || key == KEY_MOUSEWHEELDOWN ||
++    const bool vertical = wheelKey == KEY_MOUSEWHEELUP || wheelKey == KEY_MOUSEWHEELDOWN ||
+         (pixelOnly && qAbs(delta.y()) > qAbs(delta.x()));
+     const bool frameWheel =
+         config_GetInt( p_intf, "hotkeys-y-wheel-mode" ) == 4 && vertical &&
+-        e->modifiers() == Qt::NoModifier;
++        modifiers == Qt::NoModifier;
++#ifdef _WIN32
++    const bool exposureWheel = vertical && modifiers == Qt::AltModifier;
++#else
++    const bool exposureWheel = false;
++#endif
+ 
+-    if( e->phase() == Qt::ScrollBegin || pixelOnly != frameWheelUsesPixels )
+-        frameWheelDelta = 0;
+-    frameWheelUsesPixels = pixelOnly;
++    if( e->phase() == Qt::ScrollBegin || pixelOnly != wheelUsesPixels ||
++        modifiers != wheelModifiers )
++        wheelDelta = 0;
++    wheelUsesPixels = pixelOnly;
++    wheelModifiers = modifiers;
+ 
+-    if( frameWheel )
++    if( frameWheel || exposureWheel )
+     {
+-        frameWheelDelta += delta.y();
++        wheelDelta += delta.y();
+         const int threshold = pixelOnly ? 40 : QWheelEvent::DefaultDeltasPerStep;
+-        const int steps = frameWheelDelta / threshold;
+-        frameWheelDelta %= threshold;
++        const int steps = wheelDelta / threshold;
++        wheelDelta %= threshold;
++        const int stepKey = (steps > 0 ? KEY_MOUSEWHEELUP : KEY_MOUSEWHEELDOWN) |
++                            (exposureWheel ? KEY_MODIFIER_ALT : 0);
+ 
+         for( int i = 0; i < qAbs(steps); ++i )
+-            var_SetInteger( p_intf->obj.libvlc, "key-pressed",
+-                            steps > 0 ? KEY_MOUSEWHEELUP : KEY_MOUSEWHEELDOWN );
++            var_SetInteger( p_intf->obj.libvlc, "key-pressed", stepKey );
+     }
+     else if( key != 0 )
+         var_SetInteger( p_intf->obj.libvlc, "key-pressed", key );
+ 
+     if( e->phase() == Qt::ScrollEnd )
+-        frameWheelDelta = 0;
++        wheelDelta = 0;
+     e->accept();
+ }
+ 
+diff --git a/modules/gui/qt/main_interface.hpp b/modules/gui/qt/main_interface.hpp
+index fd8ed6d..771c5df 100644
+--- a/modules/gui/qt/main_interface.hpp
++++ b/modules/gui/qt/main_interface.hpp
+@@ -178,8 +178,9 @@ protected:
+     QScreen             *lastWinScreen;
+ 
+     QMap<QWidget *, QSize> stackWidgetsSizes;
+-    int frameWheelDelta = 0;
+-    bool frameWheelUsesPixels = false;
++    int wheelDelta = 0;
++    bool wheelUsesPixels = false;
++    Qt::KeyboardModifiers wheelModifiers = Qt::NoModifier;
+ 
+     /* Flags */
+     unsigned             i_notificationSetting; /// Systray Notifications
+diff --git a/modules/video_output/win32/events.c b/modules/video_output/win32/events.c
+index ea9c441..50193e1 100644
+--- a/modules/video_output/win32/events.c
++++ b/modules/video_output/win32/events.c
+@@ -709,7 +709,10 @@ static void *EventThread( void *p_this )
+                 modifiers |= KEY_MODIFIER_CTRL;
+             if( keys & MK_SHIFT )
+                 modifiers |= KEY_MODIFIER_SHIFT;
+-            if( GetKeyState(VK_MENU) & 0x8000 )
++            /* An embedded video window may receive the wheel while the GUI
++             * thread owns keyboard focus and the Alt key messages. */
++            const SHORT alt = GetFocus() ? GetKeyState( VK_MENU ) : GetAsyncKeyState( VK_MENU );
++            if( alt & 0x8000 )
+                 modifiers |= KEY_MODIFIER_ALT;
+             if( modifiers != wheel_modifiers )
+             {
+diff --git a/src/libvlc-module.c b/src/libvlc-module.c
+index fec6082..e93c90c 100644
+--- a/src/libvlc-module.c
++++ b/src/libvlc-module.c
+@@ -2556,9 +2556,9 @@ vlc_module_begin ()
+              NAV_RIGHT_KEY_LONGTEXT, true )
+ 
+ #ifdef _WIN32
+-    add_key( "key-exposure-down", "Alt+[", N_("Decrease video exposure"),
++    add_key( "key-exposure-down", "Alt+Mouse Wheel Down", N_("Decrease video exposure"),
+              N_("Decrease Direct3D11 video exposure by one quarter stop."), false )
+-    add_key( "key-exposure-up", "Alt+]", N_("Increase video exposure"),
++    add_key( "key-exposure-up", "Alt+Mouse Wheel Up", N_("Increase video exposure"),
+              N_("Increase Direct3D11 video exposure by one quarter stop."), false )
+     add_key( "key-exposure-reset", "Alt+0", N_("Reset video exposure"),
+              N_("Reset Direct3D11 video exposure to zero stops."), false )

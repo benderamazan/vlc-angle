@@ -1,0 +1,106 @@
+From b159bfc028957c2ec553431e574817243f2328a8 Mon Sep 17 00:00:00 2001
+From: Codex <codex@openai.com>
+Date: Fri, 11 Dec 2026 16:13:44 +0100
+Subject: [PATCH 23/30] Keep a compact Windows player window at its chosen size
+
+---
+ modules/gui/qt/main_interface.cpp | 17 +++++++++++++++--
+ modules/gui/qt/menus.cpp          |  2 ++
+ modules/gui/qt/qt.cpp             |  5 +++++
+ 3 files changed, 22 insertions(+), 2 deletions(-)
+
+diff --git a/modules/gui/qt/main_interface.cpp b/modules/gui/qt/main_interface.cpp
+index 7381f73..e835649 100644
+--- a/modules/gui/qt/main_interface.cpp
++++ b/modules/gui/qt/main_interface.cpp
+@@ -268,7 +268,11 @@ MainInterface::MainInterface( intf_thread_t *_p_intf ) : QVLCMW( _p_intf )
+     if( settings->value( "MainWindow/playlist-visible", false ).toBool() )
+         togglePlaylist();
+ 
++#ifdef _WIN32
++    QVLCTools::restoreWidgetPosition( p_intf, "CompactWindow", this, QSize(440, 320) );
++#else
+     QVLCTools::restoreWidgetPosition( settings, this, QSize(600, 420) );
++#endif
+ 
+     b_interfaceFullScreen = isFullScreen();
+ 
+@@ -316,7 +320,11 @@ MainInterface::~MainInterface()
+     settings->endGroup();
+ 
+     /* Save this size */
++#ifdef _WIN32
++    QVLCTools::saveWidgetPosition( p_intf, "CompactWindow", this );
++#else
+     QVLCTools::saveWidgetPosition(settings, this);
++#endif
+ 
+     /* Unregister callbacks */
+     var_DelCallback( p_intf->obj.libvlc, "intf-boss", IntfBossCB, p_intf );
+@@ -329,11 +337,16 @@ MainInterface::~MainInterface()
+ 
+ void MainInterface::computeMinimumSize()
+ {
++#ifdef _WIN32
++    setMinimumWidth( qMax( controls->minimumSizeHint().width(),
++                           menuBar()->minimumSizeHint().width() ) );
++#else
+     int minWidth = 80;
+     if( menuBar()->isVisible() )
+         minWidth += controls->sizeHint().width();
+ 
+     setMinimumWidth( minWidth );
++#endif
+ }
+ 
+ /*****************************
+@@ -428,7 +441,7 @@ void MainInterface::showResumePanel( int64_t _time ) {
+         resumePlayback();
+     else
+     {
+-        if( !isFullScreen() && !isMaximized() && !b_isWindowTiled )
++        if( b_autoresize && !isFullScreen() && !isMaximized() && !b_isWindowTiled )
+             resizeWindow( width(), height() + resumePanel->height() );
+         resumePanel->setVisible(true);
+         resumeTimer->start();
+@@ -439,7 +452,7 @@ void MainInterface::hideResumePanel()
+ {
+     if( resumePanel->isVisible() )
+     {
+-        if( !isFullScreen() && !isMaximized() && !b_isWindowTiled )
++        if( b_autoresize && !isFullScreen() && !isMaximized() && !b_isWindowTiled )
+             resizeWindow( width(), height() - resumePanel->height() );
+         resumePanel->hide();
+         resumeTimer->stop();
+diff --git a/modules/gui/qt/menus.cpp b/modules/gui/qt/menus.cpp
+index 881c7b8..7f94c88 100644
+--- a/modules/gui/qt/menus.cpp
++++ b/modules/gui/qt/menus.cpp
+@@ -344,7 +344,9 @@ void VLCMenuBar::createMenuBar( MainInterface *mi,
+     /* View menu, a bit different */
+     BAR_DADD( ViewMenu( p_intf, NULL, mi ), qtr( "V&iew" ), 4 );
+ 
++#ifndef _WIN32
+     addMenuToMainbar( HelpMenu( bar ), qtr( "&Help" ), bar );
++#endif
+ 
+ }
+ 
+diff --git a/modules/gui/qt/qt.cpp b/modules/gui/qt/qt.cpp
+index 11c393a..73078d6 100644
+--- a/modules/gui/qt/qt.cpp
++++ b/modules/gui/qt/qt.cpp
+@@ -258,8 +258,13 @@ vlc_module_begin ()
+     add_float_with_range( "qt-fs-opacity", 0.8, 0.1, 1., OPACITY_FS_TEXT,
+                           OPACITY_FS_LONGTEXT, false )
+ 
++#ifdef _WIN32
++    add_bool( "qt-video-autoresize", false, KEEPSIZE_TEXT,
++              KEEPSIZE_LONGTEXT, false )
++#else
+     add_bool( "qt-video-autoresize", true, KEEPSIZE_TEXT,
+               KEEPSIZE_LONGTEXT, false )
++#endif
+     add_bool( "qt-name-in-title", true, TITLE_TEXT,
+               TITLE_LONGTEXT, false )
+     add_bool( "qt-fs-controller", true, QT_FULLSCREEN_TEXT,

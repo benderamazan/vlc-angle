@@ -1,0 +1,102 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Codex <codex@openai.com>
+Date: Sat, 12 Dec 2026 12:23:09 +0100
+Subject: [PATCH] win32: use 3 for flip gestures across QWERTY and QWERTZ
+ layouts
+
+Use the main row or numeric keypad alongside 2 for exposure. Release Y and keep the existing Z zoom action. Update both input paths, typematic handling, double tap reset and the Video menu.
+---
+ modules/gui/qt/main_interface.cpp   | 4 ++--
+ modules/gui/qt/menus.cpp            | 6 +++---
+ modules/video_output/win32/events.c | 4 ++--
+ src/misc/actions.c                  | 4 ++--
+ 4 files changed, 9 insertions(+), 9 deletions(-)
+
+diff --git a/modules/gui/qt/main_interface.cpp b/modules/gui/qt/main_interface.cpp
+index e5b2ffd..75e3fae 100644
+--- a/modules/gui/qt/main_interface.cpp
++++ b/modules/gui/qt/main_interface.cpp
+@@ -1799,7 +1799,7 @@ void MainInterface::handleKeyPress( QKeyEvent *e )
+ {
+     const int i_vlck = qtEventToVLCKey( e );
+ #ifdef _WIN32
+-    if( ( i_vlck == 'r' || i_vlck == 'y' || i_vlck == 'q' || i_vlck == '2' ||
++    if( ( i_vlck == 'r' || i_vlck == '3' || i_vlck == 'q' || i_vlck == '2' ||
+           i_vlck == ( KEY_MODIFIER_SHIFT | 'q' ) ) && e->isAutoRepeat() )
+     {
+         e->accept();
+@@ -1863,7 +1863,7 @@ void MainInterface::wheelEvent( QWheelEvent *e )
+     {
+         if( GetAsyncKeyState( 'R' ) & 0x8000 )
+             chord = KEY_MODIFIER_ROTATE;
+-        else if( GetAsyncKeyState( 'Y' ) & 0x8000 )
++        else if( ( GetAsyncKeyState( '3' ) | GetAsyncKeyState( VK_NUMPAD3 ) ) & 0x8000 )
+             chord = KEY_MODIFIER_FLIP;
+         else if( ( GetAsyncKeyState( '2' ) | GetAsyncKeyState( VK_NUMPAD2 ) ) & 0x8000 )
+             chord = KEY_MODIFIER_EXPOSURE;
+diff --git a/modules/gui/qt/menus.cpp b/modules/gui/qt/menus.cpp
+index 6caddf8..a1ee1f1 100644
+--- a/modules/gui/qt/menus.cpp
++++ b/modules/gui/qt/menus.cpp
+@@ -716,11 +716,11 @@ static void addVideoViewEntries( intf_thread_t *p_intf, QMenu *menu )
+     addViewAction( p_intf, orientation, qtr( "Reset rotation" ), qtr( "Double-tap Ctrl or R" ),
+                    ACTIONID_VIEW_ROTATE_RESET );
+     orientation->addSeparator();
+-    addViewAction( p_intf, orientation, qtr( "Flip vertically" ), qtr( "Y + Wheel Up" ),
++    addViewAction( p_intf, orientation, qtr( "Flip vertically" ), qtr( "3 + Wheel Up" ),
+                    ACTIONID_VIEW_FLIP_V );
+-    addViewAction( p_intf, orientation, qtr( "Flip horizontally" ), qtr( "Y + Wheel Down" ),
++    addViewAction( p_intf, orientation, qtr( "Flip horizontally" ), qtr( "3 + Wheel Down" ),
+                    ACTIONID_VIEW_FLIP_H );
+-    addViewAction( p_intf, orientation, qtr( "Reset flips" ), qtr( "Double-tap Y" ),
++    addViewAction( p_intf, orientation, qtr( "Reset flips" ), qtr( "Double-tap 3" ),
+                    ACTIONID_VIEW_FLIP_RESET );
+ 
+     QMenu *exposure = addActionWithSubmenu( menu, "video-view-exposure", qtr( "Exposure" ) );
+diff --git a/modules/video_output/win32/events.c b/modules/video_output/win32/events.c
+index 3bee673..6d2c783 100644
+--- a/modules/video_output/win32/events.c
++++ b/modules/video_output/win32/events.c
+@@ -1221,7 +1221,7 @@ static void *EventThread( void *p_this )
+                 }
+ 
+                 /* Bit 30 identifies a key that was already down. */
+-                if( (i_key == 'r' || i_key == 'y' || i_key == 'q' || i_key == '2' ||
++                if( (i_key == 'r' || i_key == '3' || i_key == 'q' || i_key == '2' ||
+                      i_key == (KEY_MODIFIER_SHIFT | 'q')) &&
+                     (msg.lParam & (1L << 30)) )
+                     break;
+@@ -1251,7 +1251,7 @@ static void *EventThread( void *p_this )
+             {
+                 if( GetAsyncKeyState('R') & 0x8000 )
+                     modifiers = KEY_MODIFIER_ROTATE;
+-                else if( GetAsyncKeyState('Y') & 0x8000 )
++                else if( (GetAsyncKeyState('3') | GetAsyncKeyState(VK_NUMPAD3)) & 0x8000 )
+                     modifiers = KEY_MODIFIER_FLIP;
+                 else if( (GetAsyncKeyState('2') | GetAsyncKeyState(VK_NUMPAD2)) & 0x8000 )
+                     modifiers = KEY_MODIFIER_EXPOSURE;
+diff --git a/src/misc/actions.c b/src/misc/actions.c
+index 40afbda..45b89eb 100644
+--- a/src/misc/actions.c
++++ b/src/misc/actions.c
+@@ -533,7 +533,7 @@ static int vlc_local_key_to_action (vlc_object_t *obj, const char *varname,
+     /* A wheel event consumes the tap. Holding a modifier while scrolling
+      * cannot accidentally become the first half of a double tap. */
+     unsigned key = curkey.i_int;
+-    if (key == 'r' || key == 'y' || key == '2')
++    if (key == 'r' || key == '3' || key == '2')
+     {
+         const vlc_tick_t now = mdate ();
+         if (as->view_key == key && now - as->last_view_tap <= CLOCK_FREQ * 2 / 5)
+@@ -541,7 +541,7 @@ static int vlc_local_key_to_action (vlc_object_t *obj, const char *varname,
+             as->view_key = 0;
+             return var_SetInteger (obj, "key-action",
+                    key == 'r' ? ACTIONID_VIEW_ROTATE_RESET :
+-                   key == 'y' ? ACTIONID_VIEW_FLIP_RESET : ACTIONID_EXPOSURE_RESET);
++                   key == '3' ? ACTIONID_VIEW_FLIP_RESET : ACTIONID_EXPOSURE_RESET);
+         }
+         as->last_view_tap = now;
+         as->view_key = key;
+-- 
+2.56.1
+

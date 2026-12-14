@@ -1,0 +1,294 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Codex <codex@openai.com>
+Date: Sat, 12 Dec 2026 13:50:41 +0100
+Subject: [PATCH 83/84] Track bare Ctrl and Shift taps on both Windows message
+ queues during playback
+
+Use the original Windows timestamps and accept a pair within 550 ms. Observe the Qt player before widget dispatch, preserve ordinary shortcuts, and invalidate taps when another key, mouse button, wheel, or dialog intervenes.
+---
+ modules/gui/qt/main_interface.cpp       | 72 +++++++++++--------------
+ modules/gui/qt/main_interface.hpp       |  3 ++
+ modules/gui/qt/main_interface_win32.cpp |  2 +
+ modules/video_output/Makefile.am        |  1 +
+ modules/video_output/win32/events.c     | 30 +++--------
+ modules/video_output/win32/view_keys.h  | 36 +++++++++++++
+ src/misc/actions.c                      | 13 ++---
+ 7 files changed, 87 insertions(+), 70 deletions(-)
+ create mode 100644 modules/video_output/win32/view_keys.h
+
+diff --git a/modules/gui/qt/main_interface.cpp b/modules/gui/qt/main_interface.cpp
+index 75e3fae..c46be5e 100644
+--- a/modules/gui/qt/main_interface.cpp
++++ b/modules/gui/qt/main_interface.cpp
+@@ -49,6 +49,7 @@
+ #include <QApplication>
+ #ifdef Q_OS_WIN
+ # include <qt_windows.h>
++# include "../../video_output/win32/view_keys.h"
+ #endif
+ #include <QAbstractSpinBox>
+ #include <QCloseEvent>
+@@ -2069,6 +2070,32 @@ void MainInterface::closeEvent( QCloseEvent *e )
+     e->accept();
+ }
+ 
++#ifdef _WIN32
++/* Watch the original Windows events, including those addressed to the
++ * embedded QWindow. Leave normal key delivery and shortcuts untouched. */
++void MainInterface::observeViewKey( const void *message )
++{
++    const MSG *msg = static_cast<const MSG *>( message );
++    int64_t phase = Win32ViewModifier( msg );
++    if( !phase )
++        return;
++    if( phase != VLC_VIEW_CANCEL )
++    {
++        const HWND root = GetAncestor( msg->hwnd, GA_ROOT );
++        const QWidget *top = QWidget::find( (WId)root );
++        const QWidget *focus = QApplication::focusWidget();
++        if( !top || ( top != this && top != fullscreenControls && top != videoWidget ) ||
++            GetForegroundWindow() != root || QApplication::activeModalWidget() ||
++            QApplication::activePopupWidget() || qobject_cast<const QLineEdit *>( focus ) ||
++            qobject_cast<const QTextEdit *>( focus ) || qobject_cast<const QPlainTextEdit *>( focus ) ||
++            qobject_cast<const QComboBox *>( focus ) || qobject_cast<const QAbstractSpinBox *>( focus ) ||
++            qobject_cast<const QMenuBar *>( focus ) )
++            phase = VLC_VIEW_CANCEL;
++    }
++    var_SetInteger( p_intf->obj.libvlc, "view-modifier", phase );
++}
++#endif
++
+ bool MainInterface::eventFilter( QObject *obj, QEvent *event )
+ {
+     if( obj == this && event->type() == MainInterface::ToolbarsNeedRebuild )
+@@ -2079,47 +2106,12 @@ bool MainInterface::eventFilter( QObject *obj, QEvent *event )
+     }
+ 
+ #ifdef _WIN32
+-    /* Observe releases without consuming Ctrl or Shift. The video surface
+-     * may receive a drag or wheel event while Qt retains keyboard focus. */
+-    int phase = 0;
+     const QEvent::Type type = event->type();
+-    if( type == QEvent::KeyPress || type == QEvent::KeyRelease || type == QEvent::ShortcutOverride )
+-    {
+-        auto *key = static_cast<QKeyEvent *>( event );
+-        const bool ctrl = key->key() == Qt::Key_Control;
+-        if( !ctrl && key->key() != Qt::Key_Shift )
+-        {
+-            if( type != QEvent::KeyRelease )
+-                phase = VLC_VIEW_CANCEL;
+-        }
+-        else if( type != QEvent::ShortcutOverride && !key->isAutoRepeat() && obj->isWidgetType() )
+-        {
+-            const QWidget *top = static_cast<QWidget *>( obj )->window();
+-            const QWidget *focus = QApplication::focusWidget();
+-            const auto other = ctrl ? Qt::ShiftModifier : Qt::ControlModifier;
+-            if( ( top == this || top == fullscreenControls ) &&
+-                !QApplication::activeModalWidget() && !QApplication::activePopupWidget() &&
+-                !( key->modifiers() & ( other | Qt::AltModifier | Qt::MetaModifier ) ) &&
+-                QApplication::mouseButtons() == Qt::NoButton &&
+-                !qobject_cast<const QLineEdit *>( focus ) && !qobject_cast<const QTextEdit *>( focus ) &&
+-                !qobject_cast<const QPlainTextEdit *>( focus ) && !qobject_cast<const QComboBox *>( focus ) &&
+-                !qobject_cast<const QAbstractSpinBox *>( focus ) )
+-            {
+-                if( type == QEvent::KeyPress )
+-                    phase = ctrl ? VLC_VIEW_CTRL_PRESS : VLC_VIEW_SHIFT_PRESS;
+-                else
+-                    phase = ctrl ? VLC_VIEW_CTRL_RELEASE : VLC_VIEW_SHIFT_RELEASE;
+-            }
+-            else
+-                phase = VLC_VIEW_CANCEL;
+-        }
+-    }
+-    else if( type == QEvent::Wheel || type == QEvent::MouseButtonPress ||
+-             type == QEvent::MouseButtonDblClick || type == QEvent::ApplicationDeactivate ||
+-             type == QEvent::WindowDeactivate || type == QEvent::Shortcut )
+-        phase = VLC_VIEW_CANCEL;
+-    if( phase )
+-        var_SetInteger( p_intf->obj.libvlc, "view-modifier", phase );
++    if( type == QEvent::Wheel || type == QEvent::MouseButtonPress ||
++        type == QEvent::MouseButtonDblClick || type == QEvent::ApplicationDeactivate ||
++        ( type == QEvent::WindowDeactivate && ( obj == this || obj == fullscreenControls ) ) ||
++        type == QEvent::Shortcut )
++        var_SetInteger( p_intf->obj.libvlc, "view-modifier", VLC_VIEW_CANCEL );
+ #endif
+ 
+     if( event->type() == QEvent::ShortcutOverride || event->type() == QEvent::KeyPress )
+diff --git a/modules/gui/qt/main_interface.hpp b/modules/gui/qt/main_interface.hpp
+index 42998e2..4159af3 100644
+--- a/modules/gui/qt/main_interface.hpp
++++ b/modules/gui/qt/main_interface.hpp
+@@ -124,6 +124,9 @@ protected:
+     void keyPressEvent( QKeyEvent *) Q_DECL_OVERRIDE;
+     void wheelEvent( QWheelEvent * ) Q_DECL_OVERRIDE;
+     bool eventFilter(QObject *, QEvent *) Q_DECL_OVERRIDE;
++#ifdef _WIN32
++    void observeViewKey( const void *message );
++#endif
+     virtual void toggleUpdateSystrayMenuWhenVisible(bool requestActivate = false);
+     void resizeWindow(int width, int height);
+ 
+diff --git a/modules/gui/qt/main_interface_win32.cpp b/modules/gui/qt/main_interface_win32.cpp
+index 5629a89..cac0fc2 100644
+--- a/modules/gui/qt/main_interface_win32.cpp
++++ b/modules/gui/qt/main_interface_win32.cpp
+@@ -96,6 +96,7 @@ MainInterfaceWin32::MainInterfaceWin32( intf_thread_t *_p_intf )
+ 
+ MainInterfaceWin32::~MainInterfaceWin32()
+ {
++    qApp->removeNativeEventFilter(this);
+     if( himl )
+         ImageList_Destroy( himl );
+     if(p_taskbl)
+@@ -223,6 +224,7 @@ bool MainInterfaceWin32::nativeEventFilter(const QByteArray &, void *message, lo
+ #endif
+ {
+     MSG * msg = static_cast<MSG*>( message );
++    observeViewKey( msg );
+ 
+     if (msg->message == taskbar_wmsg)
+     {
+diff --git a/modules/video_output/Makefile.am b/modules/video_output/Makefile.am
+index 6d75a1d..38ad6ed 100644
+--- a/modules/video_output/Makefile.am
++++ b/modules/video_output/Makefile.am
+@@ -260,6 +260,7 @@ endif
+ 
+ 
+ ### Win32 ###
++noinst_HEADERS += video_output/win32/view_keys.h
+ libdirect3d9_plugin_la_SOURCES = video_output/win32/direct3d9.c \
+ 	video_output/win32/common.c video_output/win32/common.h \
+ 	video_output/win32/events.c video_output/win32/events.h \
+diff --git a/modules/video_output/win32/events.c b/modules/video_output/win32/events.c
+index 6d2c783..dc06d9b 100644
+--- a/modules/video_output/win32/events.c
++++ b/modules/video_output/win32/events.c
+@@ -49,6 +49,7 @@
+ #define vout_display_sys_win32_t vout_display_sys_t
+ 
+ #include "common.h"
++#include "view_keys.h"
+ 
+ /*****************************************************************************
+  * Local prototypes.
+@@ -1078,30 +1079,11 @@ static void *EventThread( void *p_this )
+         }
+         /* Cancel before inspection can consume a drag, or before a
+          * fractional wheel delta has accumulated a full notch. */
+-        const bool ctrl = msg.wParam == VK_CONTROL || msg.wParam == VK_LCONTROL ||
+-                          msg.wParam == VK_RCONTROL;
+-        const bool shift = msg.wParam == VK_SHIFT || msg.wParam == VK_LSHIFT ||
+-                           msg.wParam == VK_RSHIFT;
+-        const bool down = msg.message == WM_KEYDOWN || msg.message == WM_SYSKEYDOWN;
+-        const bool up = msg.message == WM_KEYUP || msg.message == WM_SYSKEYUP;
+-        int phase = 0;
+-        if ((ctrl || shift) && (down || up))
+-        {
+-            if (!IsWindowEnabled(GetAncestor(msg.hwnd, GA_ROOT)) ||
+-                GetKeyState(ctrl ? VK_SHIFT : VK_CONTROL) < 0 || GetKeyState(VK_MENU) < 0 ||
+-                GetKeyState(VK_LWIN) < 0 || GetKeyState(VK_RWIN) < 0 ||
+-                GetKeyState(VK_LBUTTON) < 0 || GetKeyState(VK_RBUTTON) < 0 ||
+-                GetKeyState(VK_MBUTTON) < 0)
+-                phase = VLC_VIEW_CANCEL;
+-            else if (up)
+-                phase = ctrl ? VLC_VIEW_CTRL_RELEASE : VLC_VIEW_SHIFT_RELEASE;
+-            else if (!(msg.lParam & (1L << 30)))
+-                phase = ctrl ? VLC_VIEW_CTRL_PRESS : VLC_VIEW_SHIFT_PRESS;
+-        }
+-        else if (down || msg.message == WM_MOUSEWHEEL || msg.message == WM_MOUSEHWHEEL ||
+-                 msg.message == WM_LBUTTONDOWN || msg.message == WM_LBUTTONDBLCLK ||
+-                 msg.message == WM_RBUTTONDOWN || msg.message == WM_MBUTTONDOWN ||
+-                 msg.message == WM_MBUTTONDBLCLK || msg.message == WM_XBUTTONDOWN)
++        int64_t phase = Win32ViewModifier(&msg);
++        if (msg.message == WM_MOUSEWHEEL || msg.message == WM_MOUSEHWHEEL ||
++            msg.message == WM_LBUTTONDOWN || msg.message == WM_LBUTTONDBLCLK ||
++            msg.message == WM_RBUTTONDOWN || msg.message == WM_MBUTTONDOWN ||
++            msg.message == WM_MBUTTONDBLCLK || msg.message == WM_XBUTTONDOWN)
+             phase = VLC_VIEW_CANCEL;
+         if (phase)
+             var_SetInteger(vd->obj.libvlc, "view-modifier", phase);
+diff --git a/modules/video_output/win32/view_keys.h b/modules/video_output/win32/view_keys.h
+new file mode 100644
+index 0000000..9e1bbe5
+--- /dev/null
++++ b/modules/video_output/win32/view_keys.h
+@@ -0,0 +1,36 @@
++/* Observe modifier taps on both the Qt and video message queues. */
++#ifndef VLC_WIN32_VIEW_KEYS_H
++#define VLC_WIN32_VIEW_KEYS_H
++
++#include <windows.h>
++#include <vlc_actions.h>
++
++static inline int64_t Win32ViewModifier(const MSG *msg)
++{
++    const bool down = msg->message == WM_KEYDOWN || msg->message == WM_SYSKEYDOWN;
++    const bool up = msg->message == WM_KEYUP || msg->message == WM_SYSKEYUP;
++    if (!down && !up)
++        return 0;
++    const bool ctrl = msg->wParam == VK_CONTROL || msg->wParam == VK_LCONTROL ||
++                      msg->wParam == VK_RCONTROL;
++    const bool shift = msg->wParam == VK_SHIFT || msg->wParam == VK_LSHIFT ||
++                       msg->wParam == VK_RSHIFT;
++    if (!ctrl && !shift)
++        return down ? VLC_VIEW_CANCEL : 0;
++    if (!IsWindowEnabled(GetAncestor(msg->hwnd, GA_ROOT)) ||
++        GetKeyState(ctrl ? VK_SHIFT : VK_CONTROL) < 0 || GetKeyState(VK_MENU) < 0 ||
++        GetKeyState(VK_LWIN) < 0 || GetKeyState(VK_RWIN) < 0 ||
++        GetKeyState(VK_LBUTTON) < 0 || GetKeyState(VK_RBUTTON) < 0 ||
++        GetKeyState(VK_MBUTTON) < 0 || GetKeyState(VK_XBUTTON1) < 0 ||
++        GetKeyState(VK_XBUTTON2) < 0)
++        return VLC_VIEW_CANCEL;
++    if (down && (msg->lParam & (1L << 30)))
++        return 0; /* typematic repeat */
++
++    const int phase = down ? (ctrl ? VLC_VIEW_CTRL_PRESS : VLC_VIEW_SHIFT_PRESS)
++                           : (ctrl ? VLC_VIEW_CTRL_RELEASE : VLC_VIEW_SHIFT_RELEASE);
++    /* Qt may synthesize the MSG passed to its filter. Use the original
++     * queue time even then, so slow rendering cannot stretch a tap. */
++    return ((int64_t)(DWORD)GetMessageTime() << 8) | phase;
++}
++#endif
+diff --git a/src/misc/actions.c b/src/misc/actions.c
+index c53868a..917b2d1 100644
+--- a/src/misc/actions.c
++++ b/src/misc/actions.c
+@@ -423,7 +423,7 @@ struct vlc_actions_t
+     vlc_tick_t last_view_tap;
+     struct {
+         int held, last;
+-        vlc_tick_t down, released;
++        uint32_t down, released; /* Windows event time, in milliseconds */
+     } modifier;
+     unsigned view_key;
+ #endif
+@@ -473,9 +473,10 @@ static int modifier_event (vlc_object_t *obj, const char *name,
+ {
+     VLC_UNUSED(name); VLC_UNUSED(old);
+     vlc_actions_t *as = data;
+-    const int phase = value.i_int;
+-    const vlc_tick_t now = mdate();
+-    const vlc_tick_t interval = CLOCK_FREQ * 2 / 5;
++    const int phase = value.i_int & 0xff;
++    /* Unsigned subtraction also handles Windows' 32-bit clock wrap. */
++    const uint32_t now = (uint64_t)value.i_int >> 8;
++    const uint32_t max_hold = 400, double_tap = 550;
+     if (phase == VLC_VIEW_CTRL_PRESS || phase == VLC_VIEW_SHIFT_PRESS)
+     {
+         if (as->modifier.held == phase)
+@@ -492,9 +493,9 @@ static int modifier_event (vlc_object_t *obj, const char *name,
+         return VLC_SUCCESS; /* duplicate release or a consumed press */
+     if (((held == VLC_VIEW_CTRL_PRESS && phase == VLC_VIEW_CTRL_RELEASE) ||
+          (held == VLC_VIEW_SHIFT_PRESS && phase == VLC_VIEW_SHIFT_RELEASE)) &&
+-        now - as->modifier.down <= interval)
++        now - as->modifier.down <= max_hold)
+     {
+-        if (as->modifier.last == held && now - as->modifier.released <= interval)
++        if (as->modifier.last == held && now - as->modifier.released <= double_tap)
+         {
+             as->modifier.last = 0;
+             return var_SetInteger (obj, "key-action", held == VLC_VIEW_SHIFT_PRESS
+-- 
+2.56.1
+

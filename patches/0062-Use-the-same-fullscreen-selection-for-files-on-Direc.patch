@@ -1,0 +1,41 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Codex <codex@openai.com>
+Date: Sat, 12 Dec 2026 08:36:30 +0100
+Subject: [PATCH] Use the same fullscreen selection for files on Direct3D 9 and
+ WinGDI
+
+Let the existing inspection availability checks decide whether to accept a gesture. This keeps menu navigation intact and avoids disabling Shift zoom on a fallback renderer.
+---
+ modules/video_output/win32/direct3d9.c | 2 +-
+ modules/video_output/win32/wingdi.c    | 2 +-
+ 2 files changed, 2 insertions(+), 2 deletions(-)
+
+diff --git a/modules/video_output/win32/direct3d9.c b/modules/video_output/win32/direct3d9.c
+index 38cc2b6..793cae5 100644
+--- a/modules/video_output/win32/direct3d9.c
++++ b/modules/video_output/win32/direct3d9.c
+@@ -300,7 +300,7 @@ static int Open(vlc_object_t *object)
+         goto error;
+     }
+ 
+-    if (sys->sys.event && var_GetBool(vd->obj.parent, "dvd-video"))
++    if (sys->sys.event)
+         EventThreadEnableInspection(sys->sys.event);
+ 
+     /* */
+diff --git a/modules/video_output/win32/wingdi.c b/modules/video_output/win32/wingdi.c
+index 02fa0ca..0f65f86 100644
+--- a/modules/video_output/win32/wingdi.c
++++ b/modules/video_output/win32/wingdi.c
+@@ -106,7 +106,7 @@ static int Open(vlc_object_t *object)
+     if (Init(vd, &fmt, fmt.i_width, fmt.i_height))
+         goto error;
+ 
+-    if (sys->sys.event && var_GetBool(vd->obj.parent, "dvd-video"))
++    if (sys->sys.event)
+         EventThreadEnableInspection(sys->sys.event);
+ 
+     vout_display_info_t info = vd->info;
+-- 
+2.56.1
+

@@ -1,0 +1,507 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Codex <codex@openai.com>
+Date: Fri, 11 Dec 2026 21:19:04 +0100
+Subject: [PATCH 49/52] Keep seekbar scrubbing responsive without cancelling
+ buffered previews
+
+---
+ include/vlc_input.h                  |  1 +
+ modules/gui/qt/input_manager.cpp     | 32 +++++++++++---
+ modules/gui/qt/input_manager.hpp     |  4 +-
+ modules/gui/qt/util/input_slider.cpp | 64 +++++++++++++++++-----------
+ modules/gui/qt/util/input_slider.hpp |  5 ++-
+ src/input/control.c                  |  5 ++-
+ src/input/input.c                    | 55 +++++++++++++++---------
+ src/input/input_internal.h           |  1 +
+ 8 files changed, 113 insertions(+), 54 deletions(-)
+
+diff --git a/include/vlc_input.h b/include/vlc_input.h
+index 38d56ed..cb680e2 100644
+--- a/include/vlc_input.h
++++ b/include/vlc_input.h
+@@ -489,6 +489,7 @@ enum input_query_e
+     INPUT_MODIFY_PCR_SYSTEM,/* arg1=int absolute, arg2=vlc_tick_t   res=can fail */
+ 
+     INPUT_SET_POSITION_PRECISE, /* arg1=double, overrides input-fast-seek */
++    INPUT_PREVIEW_POSITION,    /* arg1=double, precise scrub preview */
+ };
+ 
+ /** @}*/
+diff --git a/modules/gui/qt/input_manager.cpp b/modules/gui/qt/input_manager.cpp
+index f2e1ef9..d93e268 100644
+--- a/modules/gui/qt/input_manager.cpp
++++ b/modules/gui/qt/input_manager.cpp
+@@ -157,6 +157,7 @@ void InputManager::delInput()
+     playbackKey.clear();
+     playbackMRL.clear();
+     playbackPositionSaved.invalidate();
++    pendingSeek.invalidate();
+ 
+     delCallbacks();
+     i_old_playing_status = END_S;
+@@ -420,6 +421,16 @@ void InputManager::UpdatePosition()
+     int64_t i_length = var_GetInteger(  p_input , "length" );
+     int64_t i_time = var_GetInteger(  p_input , "time");
+     float f_pos = var_GetFloat(  p_input , "position" );
++
++    if( pendingSeek.isValid() )
++    {
++        /* Position notifications queued before the commit may still refer to
++         * the old playhead. Wait for the seek acknowledgment or a fresh time. */
++        const double distance = qAbs( f_pos - pendingSeekPosition ) * i_length;
++        if( distance > CLOCK_FREQ / 4 && !pendingSeek.hasExpired( 1000 ) )
++            return;
++        pendingSeek.invalidate();
++    }
+     emit positionUpdated( f_pos, i_time, i_length / CLOCK_FREQ );
+ 
+     if( playbackReady && playbackPositionSaved.hasExpired( 10000 ) )
+@@ -817,12 +828,21 @@ void InputManager::UpdateProgramEvent()
+ }
+ 
+ /* User update of the slider */
+-void InputManager::sliderUpdate( float new_pos, bool precise )
++void InputManager::sliderUpdate( float new_pos, bool commit )
+ {
+-    if( hasInput() )
+-        input_Control( p_input, precise || var_GetInteger( p_input, "state" ) == PAUSE_S
+-                              ? INPUT_SET_POSITION_PRECISE : INPUT_SET_POSITION,
+-                       static_cast<double>( new_pos ) );
++    if( !hasInput() )
++        return;
++
++    if( commit )
++    {
++        pendingSeekPosition = new_pos;
++        pendingSeek.start();
++    }
++    else
++        pendingSeek.invalidate();
++
++    input_Control( p_input, commit ? INPUT_SET_POSITION_PRECISE : INPUT_PREVIEW_POSITION,
++                   static_cast<double>( new_pos ) );
+     emit seekRequested( new_pos );
+ }
+ 
+@@ -1154,7 +1174,7 @@ void MainInputManager::prevOrReset()
+     if( !p_input || var_GetInteger( p_input, "time") < INT64_C(10000) )
+         playlist_Prev( THEPL );
+     else
+-        getIM()->sliderUpdate( 0.0 );
++        getIM()->sliderUpdate( 0.f, true );
+ }
+ 
+ void MainInputManager::togglePlayPause()
+diff --git a/modules/gui/qt/input_manager.hpp b/modules/gui/qt/input_manager.hpp
+index a42f130..1be8c94 100644
+--- a/modules/gui/qt/input_manager.hpp
++++ b/modules/gui/qt/input_manager.hpp
+@@ -156,6 +156,8 @@ private:
+     QString         playbackMRL;
+     bool            playbackReady = false;
+     QElapsedTimer   playbackPositionSaved;
++    QElapsedTimer   pendingSeek;
++    float           pendingSeekPosition = 0.f;
+     QString         artUrl;
+     float           f_rate;
+     float           f_cache;
+@@ -191,7 +193,7 @@ private:
+ 
+ public slots:
+     void inputChangedHandler(); ///< Our controlled input changed
+-    void sliderUpdate( float, bool precise = false ); ///< Seek to the slider position
++    void sliderUpdate( float, bool commit ); ///< Seek to the slider position
+     /* SpeedRate Rate Management */
+     void reverse();
+     void slower();
+diff --git a/modules/gui/qt/util/input_slider.cpp b/modules/gui/qt/util/input_slider.cpp
+index 8bdbae7..209d73c 100644
+--- a/modules/gui/qt/util/input_slider.cpp
++++ b/modules/gui/qt/util/input_slider.cpp
+@@ -76,7 +76,6 @@ SeekSlider::SeekSlider( intf_thread_t *p_intf, Qt::Orientation q, QWidget *_pare
+     mHandleOpacity = 1.0;
+     mLoading = 0.0;
+     chapters = NULL;
+-    mHandleLength = -1;
+     b_seekable = true;
+     alternativeStyle = NULL;
+ 
+@@ -110,12 +109,15 @@ SeekSlider::SeekSlider( intf_thread_t *p_intf, Qt::Orientation q, QWidget *_pare
+     shadowLight = shadowBase.lighter( 180 );
+     shadowLight.setAlpha( 50 );
+ 
+-    /* Preview once the pointer settles rather than restarting the decoder
+-     * throughout a continuous drag. */
++    /* Sample the latest pointer position at a bounded rate during a drag. */
+     seekLimitTimer = new QTimer( this );
+     seekLimitTimer->setSingleShot( true );
+     seekLimitTimer->setInterval( 150 );
+ 
++    wheelSeekTimer = new QTimer( this );
++    wheelSeekTimer->setSingleShot( true );
++    wheelSeekTimer->setInterval( 50 );
++
+     /* Tooltip bubble */
+     mTimeTooltip = new TimeTooltip( NULL );
+     mTimeTooltip->setMouseTracking( true );
+@@ -172,11 +174,18 @@ SeekSlider::SeekSlider( intf_thread_t *p_intf, Qt::Orientation q, QWidget *_pare
+     connect( MainInputManager::getInstance(), &MainInputManager::inputChanged, this, &SeekSlider::inputUpdated );
+     connect( this, &SeekSlider::sliderMoved, this, &SeekSlider::startSeekTimer );
+     connect( seekLimitTimer, &QTimer::timeout, this, &SeekSlider::updatePos );
++    connect( wheelSeekTimer, &QTimer::timeout, this, [this] {
++        if( isEnabled() )
++            emit sliderDragged( value() / static_cast<float>( maximum() ), true );
++    } );
+     connect( hideHandleTimer, &QTimer::timeout, this, &SeekSlider::hideHandle );
+     connect( startAnimLoadingTimer, &QTimer::timeout, this, &SeekSlider::startAnimLoading );
+     mTimeTooltip->installEventFilter( this );
+ 
+     connect(&wheelEventConverter, &WheelToVLCConverter::vlcWheelKey, this, [this](int vlcButton){
++        if( inputLength <= 0 )
++            return;
++
+         vlc_tick_t i_size = var_InheritInteger( this->p_intf->obj.libvlc, "short-jump-size" );
+         int i_mode = var_InheritInteger( this->p_intf->obj.libvlc, "hotkeys-x-wheel-mode" );
+ 
+@@ -196,9 +205,14 @@ SeekSlider::SeekSlider( intf_thread_t *p_intf, Qt::Orientation q, QWidget *_pare
+             break;
+         }
+ 
+-        float posOffset = static_cast<float>( i_size ) / static_cast<float>( inputLength );
+-        setValue( value() + posOffset * maximum() );
+-        emit sliderDragged( value() / static_cast<float>( maximum() ) );
++        const int nextValue = qBound( minimum(), value() + qRound( i_size *
++                              (static_cast<double>( maximum() ) / inputLength) ), maximum() );
++        if( nextValue != value() )
++        {
++            setValue( nextValue );
++            if( !wheelSeekTimer->isActive() )
++                wheelSeekTimer->start();
++        }
+     });
+ }
+ 
+@@ -238,15 +252,16 @@ void SeekSlider::setPosition( float pos, int64_t time, int length )
+         mTimeTooltip->hide();
+         isSliding = false;
+         seekLimitTimer->stop();
++        wheelSeekTimer->stop();
+         setValue( 0 );
+         return;
+     }
+     else
+         setEnabled( true );
+ 
+-    if( !isSliding )
++    if( !isSliding && !wheelSeekTimer->isActive() )
+     {
+-        setValue( pos * static_cast<float>( maximum() ) );
++        setValue( qRound( pos * maximum() ) );
+         if ( animLoading != NULL && pos >= 0.0f && animLoading->state() != QAbstractAnimation::Stopped )
+         {
+             animLoading->stop();
+@@ -260,14 +275,17 @@ void SeekSlider::setPosition( float pos, int64_t time, int length )
+ 
+ void SeekSlider::startSeekTimer()
+ {
+-    if( isSliding )
++    if( isSliding && !seekLimitTimer->isActive() )
+         seekLimitTimer->start();
+ }
+ 
+ void SeekSlider::updatePos()
+ {
+-    if( isSliding && isEnabled() )
+-        emit sliderDragged( value() / static_cast<float>( maximum() ) );
++    if( isSliding && isEnabled() && value() != lastPreviewValue )
++    {
++        lastPreviewValue = value();
++        emit sliderDragged( value() / static_cast<float>( maximum() ), false );
++    }
+ }
+ 
+ void SeekSlider::updateBuffering( float f_buffering_ )
+@@ -280,18 +298,19 @@ void SeekSlider::updateBuffering( float f_buffering_ )
+         startAnimLoadingTimer->stop();
+         mLoading = 0.0;
+     }
+-    repaint();
++    update();
+ }
+ 
+ void SeekSlider::inputUpdated( bool b_has_input )
+ {
+     isSliding = false;
+     seekLimitTimer->stop();
++    wheelSeekTimer->stop();
+     if ( b_has_input == false ) {
+         animLoading->stop();
+         startAnimLoadingTimer->stop();
+         mLoading = 0.0;
+-        repaint();
++        update();
+     }
+     else if ( f_buffering == 0.0 && !isEnabled() )
+         startAnimLoadingTimer->start();
+@@ -357,9 +376,8 @@ void SeekSlider::mousePressEvent( QMouseEvent* event )
+                         i_selected = i + ( ( b_startsnonzero )? 1 : 0 );
+                     } else break;
+                 }
+-                if ( i_selected && i_min_diff < 4 ) // max 4px around mark
++                if ( i_selected >= 0 && i_min_diff < 4 && chapters->jumpTo( i_selected ) )
+                 {
+-                    chapters->jumpTo( i_selected );
+                     event->accept();
+                     return;
+                 }
+@@ -367,7 +385,9 @@ void SeekSlider::mousePressEvent( QMouseEvent* event )
+         }
+     }
+ 
+-    isSliding = true ;
++    wheelSeekTimer->stop();
++    isSliding = true;
++    lastPreviewValue = -1;
+ 
+     setValue( getValueFromXPos( event->x() ) );
+     emit sliderMoved( value() );
+@@ -574,22 +594,18 @@ void SeekSlider::setLoading(qreal loading)
+ 
+ inline int SeekSlider::handleLength()
+ {
+-    if ( mHandleLength > 0 )
+-        return mHandleLength;
+-
+-    /* Ask for the length of the handle to the underlying style */
+     QStyleOptionSlider option;
+     initStyleOption( &option );
+-    mHandleLength = style()->pixelMetric( QStyle::PM_SliderLength, &option );
+-    return mHandleLength;
++    return style()->pixelMetric( QStyle::PM_SliderLength, &option, this );
+ }
+ 
+ inline int SeekSlider::getValueFromXPos( int posX )
+ {
++    const int handle = handleLength();
+     return QStyle::sliderValueFromPosition(
+         minimum(), maximum(),
+-        posX    - handleLength() / 2,
+-        width() - handleLength(),
++        posX - handle / 2,
++        qMax( 1, width() - handle ),
+         false
+     );
+ }
+diff --git a/modules/gui/qt/util/input_slider.hpp b/modules/gui/qt/util/input_slider.hpp
+index 6026a02..94b925c 100644
+--- a/modules/gui/qt/util/input_slider.hpp
++++ b/modules/gui/qt/util/input_slider.hpp
+@@ -92,9 +92,11 @@ protected:
+ private:
+     intf_thread_t *p_intf;
+     bool isSliding;        /* Whether we are currently sliding by user action */
++    int lastPreviewValue = -1;
+     int inputLength;                           /* InputLength that can change */
+     char psz_length[MSTRTIME_MAX_SIZE];               /* Used for the ToolTip */
+     QTimer *seekLimitTimer;
++    QTimer *wheelSeekTimer;
+     TimeTooltip *mTimeTooltip;
+     float f_buffering;
+     QTime bufferingStart;
+@@ -102,7 +104,6 @@ private:
+     bool b_classic;
+     const bool compact;
+     bool b_seekable;
+-    int mHandleLength;
+ 
+     /* Colors & gradients */
+     QSize gradientsTargetSize;
+@@ -137,7 +138,7 @@ private slots:
+     void startAnimLoading();
+ 
+ signals:
+-    void sliderDragged( float, bool precise = false );
++    void sliderDragged( float, bool commit );
+ 
+ };
+ 
+diff --git a/src/input/control.c b/src/input/control.c
+index 3e67267..4eab4b3 100644
+--- a/src/input/control.c
++++ b/src/input/control.c
+@@ -89,8 +89,11 @@ int input_vaControl( input_thread_t *p_input, int i_query, va_list args )
+             return var_SetFloat( p_input, "position", f );
+ 
+         case INPUT_SET_POSITION_PRECISE:
++        case INPUT_PREVIEW_POSITION:
+             val.f_float = va_arg( args, double );
+-            input_ControlPush( p_input, INPUT_CONTROL_SET_POSITION_PRECISE, &val );
++            input_ControlPush( p_input, i_query == INPUT_PREVIEW_POSITION
++                               ? INPUT_CONTROL_PREVIEW_POSITION
++                               : INPUT_CONTROL_SET_POSITION_PRECISE, &val );
+             return VLC_SUCCESS;
+ 
+         case INPUT_GET_LENGTH:
+diff --git a/src/input/input.c b/src/input/input.c
+index 83c014d..682f69f 100644
+--- a/src/input/input.c
++++ b/src/input/input.c
+@@ -70,7 +70,7 @@ static void             End     ( input_thread_t *p_input );
+ static void             MainLoop( input_thread_t *p_input, bool b_interactive );
+ 
+ static inline int ControlPop( input_thread_t *, input_control_t *, vlc_tick_t i_deadline,
+-                              bool b_postpone_seek, bool step_pending );
++                              bool buffering, bool b_postpone_seek, bool step_pending );
+ static void       ControlRelease( int i_type, vlc_value_t val );
+ static bool       ControlIsSeekRequest( int i_type );
+ static bool       Control( input_thread_t *, int, vlc_value_t );
+@@ -824,33 +824,25 @@ static void MainLoop( input_thread_t *p_input, bool b_interactive )
+ 
+             /* Postpone seeking until ES buffering is complete or at most
+              * 125 ms. */
+-            bool b_postpone = es_out_GetBuffering( input_priv(p_input)->p_es_out )
+-                            && !input_priv(p_input)->master->b_eof;
++            const bool buffering = es_out_GetBuffering( input_priv(p_input)->p_es_out )
++                                 && !input_priv(p_input)->master->b_eof;
++            const vlc_tick_t now = mdate();
++            const bool b_postpone = buffering && now < i_last_seek_mdate + INT64_C(125000);
+             if( b_postpone )
+             {
+-                vlc_tick_t now = mdate();
+-
+                 /* Recheck ES buffer level every 20 ms when seeking */
+-                if( now < i_last_seek_mdate + INT64_C(125000)
+-                 && (i_deadline < 0 || i_deadline > now + INT64_C(20000)) )
++                if( i_deadline < 0 || i_deadline > now + INT64_C(20000) )
+                     i_deadline = now + INT64_C(20000);
+-                else
+-                    b_postpone = false;
+             }
+ 
+-            const vlc_tick_t now = mdate();
+             const bool step_pending = FrameStepPending( input_priv(p_input), now );
+             if( step_pending && (i_deadline < 0 || i_deadline > now + 20000) )
+                 i_deadline = now + 20000;
+ 
+             input_control_t command;
+-            if( ControlPop( p_input, &command, i_deadline, b_postpone,
+-                            step_pending ) )
+-            {
+-                if( b_postpone && !step_pending )
+-                    continue;
++            if( ControlPop( p_input, &command, i_deadline, buffering,
++                            b_postpone, step_pending ) )
+                 break; /* Wake-up time reached */
+-            }
+ 
+ #ifndef NDEBUG
+             msg_Dbg( p_input, "control type=%d", command.i_type );
+@@ -1696,6 +1688,12 @@ void input_ControlPush( input_thread_t *p_input,
+     if( i_type == INPUT_CONTROL_CANCEL_FRAME_STEP )
+         goto unlock;
+ 
++    /* A preview only matters while it is the latest transport request. */
++    if( sys->i_control > 0 &&
++        sys->control[sys->i_control - 1].i_type == INPUT_CONTROL_PREVIEW_POSITION &&
++        (ControlIsSeekRequest( i_type ) || i_type == INPUT_CONTROL_SET_STATE) )
++        sys->i_control--;
++
+     if( sys->is_stopped || sys->i_control >= INPUT_CONTROL_FIFO_SIZE )
+     {
+         if( sys->is_stopped )
+@@ -1766,8 +1764,8 @@ static int ControlGetReducedIndexLocked( input_thread_t *p_input )
+ 
+ static inline int ControlPop( input_thread_t *p_input,
+                               input_control_t *command,
+-                              vlc_tick_t i_deadline, bool b_postpone_seek,
+-                              bool step_pending )
++                              vlc_tick_t i_deadline, bool buffering,
++                              bool b_postpone_seek, bool step_pending )
+ {
+     input_thread_private_t *p_sys = input_priv(p_input);
+ 
+@@ -1797,6 +1795,14 @@ static inline int ControlPop( input_thread_t *p_input,
+ 
+     /* */
+     const int i_index = ControlGetReducedIndexLocked( p_input );
++    if( buffering && p_sys->control[i_index].i_type == INPUT_CONTROL_PREVIEW_POSITION &&
++        i_index + 1 == p_sys->i_control )
++    {
++        /* Let demux finish feeding the current frame before a preview can
++         * flush it. A release seek can replace the pending preview. */
++        vlc_mutex_unlock( &p_sys->lock_control );
++        return VLC_EGENERIC;
++    }
+ 
+     for( int i = 0; i < i_index; ++i )
+     {
+@@ -1813,6 +1819,9 @@ static inline int ControlPop( input_thread_t *p_input,
+                  sizeof(*p_sys->control) * p_sys->i_control );
+     vlc_mutex_unlock( &p_sys->lock_control );
+ 
++    /* A later control must not be held up by a pending preview. */
++    if( buffering && command->i_type == INPUT_CONTROL_PREVIEW_POSITION )
++        return VLC_EGENERIC;
+     return VLC_SUCCESS;
+ }
+ static bool ControlIsSeekRequest( int i_type )
+@@ -1821,6 +1830,7 @@ static bool ControlIsSeekRequest( int i_type )
+     {
+     case INPUT_CONTROL_SET_POSITION:
+     case INPUT_CONTROL_SET_POSITION_PRECISE:
++    case INPUT_CONTROL_PREVIEW_POSITION:
+     case INPUT_CONTROL_SET_TIME:
+     case INPUT_CONTROL_SET_TITLE:
+     case INPUT_CONTROL_SET_TITLE_NEXT:
+@@ -2169,6 +2179,10 @@ static bool Control( input_thread_t *p_input,
+         return b_force_update;
+ 
+     const bool seeking = ControlIsSeekRequest( i_type );
++    if( i_type == INPUT_CONTROL_SET_POSITION_PRECISE &&
++        input_priv(p_input)->paused_seek_position == val.f_float )
++        return false; /* A paused preview already sought to this exact spot. */
++
+     if( seeking || i_type == INPUT_CONTROL_SET_FRAME_NEXT )
+         input_priv(p_input)->paused_seek_position = -1.f;
+ 
+@@ -2183,6 +2197,7 @@ static bool Control( input_thread_t *p_input,
+     {
+         case INPUT_CONTROL_SET_POSITION:
+         case INPUT_CONTROL_SET_POSITION_PRECISE:
++        case INPUT_CONTROL_PREVIEW_POSITION:
+         {
+             if( input_priv(p_input)->b_recording )
+             {
+@@ -2196,7 +2211,7 @@ static bool Control( input_thread_t *p_input,
+             else if( f_pos > 1.f )
+                 f_pos = 1.f;
+             /* Reset the decoders states and clock sync (before calling the demuxer */
+-            const bool precise = i_type == INPUT_CONTROL_SET_POSITION_PRECISE ||
++            const bool precise = i_type != INPUT_CONTROL_SET_POSITION ||
+                                  !input_priv(p_input)->b_fast_seek;
+             es_out_SetTime( input_priv(p_input)->p_es_out, -1 );
+             if( demux_Control( input_priv(p_input)->master->p_demux, DEMUX_SET_POSITION,
+@@ -2212,7 +2227,7 @@ static bool Control( input_thread_t *p_input,
+                 input_priv(p_input)->master->b_eof = false;
+                 var_SetBool( p_input, "playback-completed", false );
+ 
+-                if( i_type == INPUT_CONTROL_SET_POSITION_PRECISE )
++                if( i_type != INPUT_CONTROL_SET_POSITION )
+                 {
+                     const vlc_tick_t length = var_GetInteger( p_input, "length" );
+                     if( input_priv(p_input)->i_state == PAUSE_S )
+diff --git a/src/input/input_internal.h b/src/input/input_internal.h
+index 61ab6d6..ea04fe2 100644
+--- a/src/input/input_internal.h
++++ b/src/input/input_internal.h
+@@ -206,6 +206,7 @@ enum input_control_e
+ 
+     INPUT_CONTROL_SET_POSITION,
+     INPUT_CONTROL_SET_POSITION_PRECISE,
++    INPUT_CONTROL_PREVIEW_POSITION,
+ 
+     INPUT_CONTROL_SET_TIME,
+ 
+-- 
+2.56.1
+

@@ -1,0 +1,236 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Codex <codex@openai.com>
+Date: Sat, 12 Dec 2026 10:12:41 +0100
+Subject: [PATCH] Keep the GPU overlay and DVD hit testing aligned after
+ rotation
+
+Resize the subtitle canvas independently of the decoder. Roll back the Ultra toggle if Direct3D cannot create the filter.
+---
+ modules/video_output/win32/direct3d11.c |  8 +++-
+ modules/video_output/win32/direct3d9.c  |  2 +
+ modules/video_output/win32/events.c     | 58 ++++++++++++++++++++++---
+ modules/video_output/win32/events.h     |  1 +
+ src/video_output/display.c              |  7 ++-
+ src/video_output/video_output.c         | 12 ++++-
+ 6 files changed, 77 insertions(+), 11 deletions(-)
+
+diff --git a/modules/video_output/win32/direct3d11.c b/modules/video_output/win32/direct3d11.c
+index cada3f8..d5a7ad3 100644
+--- a/modules/video_output/win32/direct3d11.c
++++ b/modules/video_output/win32/direct3d11.c
+@@ -1328,6 +1328,10 @@ static void Prepare(vout_display_t *vd, picture_t *picture, subpicture_t *subpic
+         if (FAILED(hr))
+             msg_Warn(vd, "Ultra shader unavailable (hr=0x%lX)", hr);
+     }
++#if !VLC_WINSTORE_APP
++    if (ultra && !sys->ultraShader)
++        EventThreadUltraUnavailable(sys->sys.event);
++#endif
+     if (ultra && sys->ultraShader && D3D11_UpdateQuadEffects(vd, &sys->d3d_dev,
+                  &sys->picQuad, exp2f(stops), &sys->sys.rect_src_clipped))
+         videoShader = sys->ultraShader;
+@@ -2588,7 +2592,9 @@ static int Direct3D11MapSubpicture(vout_display_t *vd, int *subpicture_region_co
+         }
+ 
+         vout_display_place_t place;
+-        vout_display_PlacePicture(&place, &vd->source, &place_cfg, false);
++        video_format_t canvas = vd->source;
++        canvas.orientation = sys->sys.view_orientation;
++        vout_display_PlacePicture(&place, &canvas, &place_cfg, false);
+ 
+         quad->cropViewport.Width =  (FLOAT) r->fmt.i_visible_width  * place.width  / subpicture->i_original_picture_width;
+         quad->cropViewport.Height = (FLOAT) r->fmt.i_visible_height * place.height / subpicture->i_original_picture_height;
+diff --git a/modules/video_output/win32/direct3d9.c b/modules/video_output/win32/direct3d9.c
+index 2d28770..badaf5b 100644
+--- a/modules/video_output/win32/direct3d9.c
++++ b/modules/video_output/win32/direct3d9.c
+@@ -1906,6 +1906,8 @@ static void Direct3D9RenderScene(vout_display_t *vd,
+                        !var_GetBool(vd->obj.parent, "dvd-menu-domain");
+     if (ultra && !sys->ultra_attempted)
+         CreateUltraShader(vd);
++    if (ultra && !sys->ultra_shader)
++        EventThreadUltraUnavailable(sys->sys.event);
+ 
+     // Begin the scene
+     hr = IDirect3DDevice9_BeginScene(d3ddev);
+diff --git a/modules/video_output/win32/events.c b/modules/video_output/win32/events.c
+index 7853b9c..9d12c77 100644
+--- a/modules/video_output/win32/events.c
++++ b/modules/video_output/win32/events.c
+@@ -74,7 +74,7 @@ struct inspection
+     video_orientation_t orientation;
+     RECT viewport;
+     vout_display_place_t place;
+-    vout_display_place_t original_place;
++    vout_display_place_t overlay_place;
+     POINT anchor;
+     RECT drag_viewport;
+     vout_display_place_t drag_place;
+@@ -379,6 +379,25 @@ static void SaveInspection(const struct inspection *inspection)
+         input_item_SetVideoInspection(inspection->item, &inspection->view);
+ }
+ 
++/* Compilation happens on the renderer thread at first use. If the device
++ * rejects the effect, roll back the requested state once, including on replay. */
++void EventThreadUltraUnavailable(event_thread_t *event)
++{
++    if (!event)
++        return;
++    vlc_object_t *vout = event->vd->obj.parent;
++    vlc_mutex_lock(&event->lock);
++    if (event->inspection.view.ultra)
++    {
++        event->inspection.view.ultra = false;
++        var_SetBool(vout, "video-view-ultra", false);
++        SaveInspection(&event->inspection);
++        vout_OSDMessage((vout_thread_t *)vout, VOUT_SPU_CHANNEL_OSD, "%s",
++                        _("Ultra unavailable on this video output"));
++    }
++    vlc_mutex_unlock(&event->lock);
++}
++
+ static int InspectionInputChanged(vlc_object_t *vout, const char *name,
+                                   vlc_value_t old_value, vlc_value_t new_value,
+                                   void *opaque)
+@@ -580,6 +599,7 @@ void EventThreadEnableInspection(event_thread_t *event)
+     }
+     if (var_Type(vout, "d3d11-exposure") == VLC_VAR_FLOAT)
+         event->inspection.default_exposure = var_GetFloat(vout, "d3d11-exposure");
++    var_Create(event->vd, "view-axes-swapped", VLC_VAR_BOOL);
+     var_AddCallback(vout, "video-view-command", ViewCommand, event);
+     var_AddCallback(vout, "video-inspection-native", InspectionCommand, event);
+     var_AddCallback(vout, "video-inspection-reset", InspectionCommand, event);
+@@ -618,6 +638,7 @@ bool EventThreadPlaceInspection(event_thread_t *event, const video_format_t *sou
+         return false;
+     }
+ 
++    const video_orientation_t original = source->orientation;
+     bool transformed = false;
+     if ((inspection->view.turns || inspection->view.flips) &&
+         !var_GetBool(event->vd->obj.parent, "dvd-menu-domain") &&
+@@ -642,7 +663,12 @@ bool EventThreadPlaceInspection(event_thread_t *event, const video_format_t *sou
+     inspection->source_x = source->i_x_offset;
+     inspection->source_y = source->i_y_offset;
+     inspection->orientation = source->orientation;
+-    inspection->original_place = *place;
++    /* Retain decoder geometry. Only the independent GPU overlay canvas
++     * needs to know when playback has changed the display aspect. */
++    if (ORIENT_IS_SWAP(original ^ source->orientation) !=
++        var_GetBool(event->vd, "view-axes-swapped"))
++        var_SetBool(event->vd, "view-axes-swapped",
++                    ORIENT_IS_SWAP(original ^ source->orientation));
+     inspection->available = InspectionAvailable(event, cfg->is_fullscreen,
+                              source->projection_mode == PROJECTION_MODE_RECTANGULAR);
+     inspection->changed = false;
+@@ -680,6 +706,22 @@ bool EventThreadPlaceInspection(event_thread_t *event, const video_format_t *sou
+          place->width != inspection->drag_place.width || place->height != inspection->drag_place.height))
+         inspection->drag = INSPECTION_IDLE;
+ 
++    /* Titles can contain clickable buttons even outside menu domains.
++     * GPU overlays stay upright in video-child coordinates. Match the
++     * renderer here, including a zoomed or rotated video behind them. */
++    inspection->overlay_place = (vout_display_place_t){ .width = place->width,
++                                                        .height = place->height };
++#ifdef MODULE_NAME_IS_direct3d11
++    if (inspection->applied && var_GetBool(event->vd->obj.parent, "dvd-video"))
++    {
++        vout_display_cfg_t local = *cfg;
++        local.display.width = place->width;
++        local.display.height = place->height;
++        video_format_t canvas = event->vd->source;
++        canvas.orientation = inspection->orientation;
++        vout_display_PlacePicture(&inspection->overlay_place, &canvas, &local, false);
++    }
++#endif
+     inspection->place = *place;
+     const bool active = inspection->applied || transformed;
+     vlc_mutex_unlock(&event->lock);
+@@ -822,17 +864,18 @@ static void SendVideoMousePosition(event_thread_t *event, const MSG *msg)
+     vlc_mutex_lock(&event->lock);
+     vout_display_place_t place = event->place;
+     video_format_t source = event->source;
+-    const video_orientation_t orientation = event->inspection.enabled
+-                                          ? source.orientation : ORIENT_NORMAL;
+-    const bool swap = ORIENT_IS_SWAP(orientation);
+-    const bool original_buttons = event->inspection.applied &&
++    video_orientation_t orientation = event->inspection.enabled
++                                    ? source.orientation : ORIENT_NORMAL;
++    const bool original_buttons = (event->inspection.applied || orientation != ORIENT_NORMAL) &&
+         event->vd->info.subpicture_chromas != NULL &&
+         var_GetBool(event->vd->obj.parent, "dvd-interactive");
+     if (original_buttons)
+     {
+         /* GPU overlays are blended separately, at their original size and
+          * placement. Use those coordinates to hit-test buttons over a title. */
+-        place = event->inspection.original_place;
++        place = event->inspection.overlay_place;
++        const bool swap = ORIENT_IS_SWAP(orientation);
++        orientation = ORIENT_NORMAL;
+         const RECT bounds = event->inspection.bounds;
+         source.i_visible_width = swap ? bounds.bottom : bounds.right;
+         source.i_visible_height = swap ? bounds.right : bounds.bottom;
+@@ -850,6 +893,7 @@ static void SendVideoMousePosition(event_thread_t *event, const MSG *msg)
+     else if (!original_buttons && msg->hwnd == event->hvideownd)
+         place.x = place.y = 0; /* The video child begins at the picture. */
+ 
++    const bool swap = ORIENT_IS_SWAP(orientation);
+     const LONG width = swap ? source.i_visible_height : source.i_visible_width;
+     const LONG height = swap ? source.i_visible_width : source.i_visible_height;
+     POINT point = {
+diff --git a/modules/video_output/win32/events.h b/modules/video_output/win32/events.h
+index 8ab491d..bdd5534 100644
+--- a/modules/video_output/win32/events.h
++++ b/modules/video_output/win32/events.h
+@@ -61,6 +61,7 @@ void            EventThreadUpdateSourceAndPlace( event_thread_t *p_event,
+ void            EventThreadUseOverlay( event_thread_t *, bool b_used );
+ bool            EventThreadGetAndResetHasMoved( event_thread_t * );
+ void            EventThreadEnableInspection( event_thread_t * );
++void            EventThreadUltraUnavailable( event_thread_t * );
+ bool            EventThreadInspectionChanged( event_thread_t *, bool fullscreen, bool rectangular );
+ bool            EventThreadPlaceInspection( event_thread_t *, const video_format_t *,
+                                             const vout_display_cfg_t *,
+diff --git a/src/video_output/display.c b/src/video_output/display.c
+index c524986..e468e9e 100644
+--- a/src/video_output/display.c
++++ b/src/video_output/display.c
+@@ -413,7 +413,12 @@ unsigned vout_GetDisplayPictureHeight(const vout_display_t *vd)
+     vlc_mutex_unlock(&osys->lock);
+ 
+     vout_display_place_t place;
+-    vout_display_PlacePicture(&place, &vd->source, &cfg, false);
++    video_format_t canvas = vd->source;
++#ifdef _WIN32
++    if (vd->info.subpicture_chromas && var_GetBool(vd, "view-axes-swapped"))
++        canvas.orientation ^= ORIENT_TRANSPOSED;
++#endif
++    vout_display_PlacePicture(&place, &canvas, &cfg, false);
+     return place.height;
+ }
+ 
+diff --git a/src/video_output/video_output.c b/src/video_output/video_output.c
+index 4d65a22..c081f93 100644
+--- a/src/video_output/video_output.c
++++ b/src/video_output/video_output.c
+@@ -1128,9 +1128,17 @@ static int ThreadDisplayRenderPicture(vout_thread_t *vout, picture_t *source,
+     video_format_t fmt_spu;
+     if (do_dr_spu) {
+         vout_display_place_t place;
+-        vout_display_PlacePicture(&place, &vd->source, vd->cfg, false);
+-
+         fmt_spu = vd->source;
++#ifdef _WIN32
++        /* Text stays upright when the local display turns by 90 or 270
++         * degrees. Rotate the canvas dimensions before scaling the SPU. */
++        if (var_GetBool(vd, "view-axes-swapped"))
++        {
++            fmt_spu.orientation ^= ORIENT_TRANSPOSED;
++            video_format_TransformTo(&fmt_spu, ORIENT_NORMAL);
++        }
++#endif
++        vout_display_PlacePicture(&place, &fmt_spu, vd->cfg, false);
+         if (fmt_spu.i_width * fmt_spu.i_height < place.width * place.height) {
+             fmt_spu.i_sar_num = vd->cfg->display.sar.num;
+             fmt_spu.i_sar_den = vd->cfg->display.sar.den;
+-- 
+2.56.1
+

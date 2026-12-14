@@ -1,0 +1,262 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: VLC Angle <dev@localhost>
+Date: Mon, 14 Dec 2026 06:43:16 +0100
+Subject: [PATCH] win32: reuse bundled plug-in metadata and repair stale
+ portable indexes
+
+Keep size and timestamp checks and explicit opt-outs. Update only the bundled cache, with exclusive temporary creation and a replace after a successful close. Avoid resolving a redirected Documents folder when Qt already knows its file dialog path.
+---
+ modules/gui/qt/qt.cpp |  8 ++++--
+ src/modules/bank.c    | 66 +++++++++++++++++++++++++++++++------------
+ src/modules/cache.c   | 38 +++++++++++++++++++++++--
+ 3 files changed, 89 insertions(+), 23 deletions(-)
+
+diff --git a/modules/gui/qt/qt.cpp b/modules/gui/qt/qt.cpp
+index b36a5ae..81edae5 100644
+--- a/modules/gui/qt/qt.cpp
++++ b/modules/gui/qt/qt.cpp
+@@ -707,9 +707,11 @@ static void *ThreadPlatform( void *obj, char *platform_name )
+     app.setQuitOnLastWindowClosed( false );
+ 
+     /* Retrieve last known path used in file browsing */
+-    const QUrl homeUrl = QUrl::fromLocalFile(QVLCUserDir( VLC_HOME_DIR ));
+-    p_sys->filepath =
+-         getSettings()->value( "filedialog-path", homeUrl ).toUrl();
++    /* Resolving Documents can involve a redirected drive. Only ask the
++     * shell if the file dialog has no saved location yet. */
++    const QVariant savedPath = getSettings()->value( "filedialog-path" );
++    p_sys->filepath = savedPath.isValid() ? savedPath.toUrl()
++                         : QUrl::fromLocalFile(QVLCUserDir( VLC_HOME_DIR ));
+ 
+     /* Launch */
+     app.exec();
+diff --git a/src/modules/bank.c b/src/modules/bank.c
+index 52037d5..1867045 100644
+--- a/src/modules/bank.c
++++ b/src/modules/bank.c
+@@ -252,6 +252,7 @@ typedef enum
+     CACHE_READ_FILE  = 0x1,
+     CACHE_SCAN_DIR   = 0x2,
+     CACHE_WRITE_FILE = 0x4,
++    CACHE_REFRESH_FILE = 0x8, /* repair only the bundled Windows index */
+ } cache_mode_t;
+ 
+ typedef struct module_bank
+@@ -261,7 +262,8 @@ typedef struct module_bank
+     cache_mode_t  mode;
+ 
+     size_t        size;
+-    vlc_plugin_t **plugins;
++    size_t        discovered;
++    bool          incomplete;
+     vlc_plugin_t *cache;
+ } module_bank_t;
+ 
+@@ -295,6 +297,7 @@ static int AllocatePluginFile (module_bank_t *bank, const char *abspath,
+ 
+         if (plugin != NULL)
+         {
++            bank->discovered++;
+             plugin->path = xstrdup(relpath);
+             plugin->mtime = st->st_mtime;
+             plugin->size = st->st_size;
+@@ -306,16 +309,8 @@ static int AllocatePluginFile (module_bank_t *bank, const char *abspath,
+ 
+     vlc_plugin_store(plugin);
+ 
+-    if (bank->mode & CACHE_WRITE_FILE) /* Add entry to to-be-saved cache */
+-    {
+-        bank->plugins = xrealloc(bank->plugins,
+-                                 (bank->size + 1) * sizeof (vlc_plugin_t *));
+-        bank->plugins[bank->size] = plugin;
+-        bank->size++;
+-    }
+-
+-    /* TODO: deal with errors */
+-    return  0;
++    bank->size++;
++    return 0;
+ }
+ 
+ #ifdef __APPLE__
+@@ -379,8 +374,10 @@ static void AllocatePluginDir (module_bank_t *bank, unsigned maxdepth,
+     maxdepth--;
+ 
+     DIR *dh = vlc_opendir (absdir);
+-    if (dh == NULL)
++    if (dh == NULL) {
++        bank->incomplete = true;
+         return;
++    }
+ 
+     /* Parse the directory and try to load all files it contains. */
+     for (;;)
+@@ -402,19 +399,24 @@ static void AllocatePluginDir (module_bank_t *bank, unsigned maxdepth,
+         }
+         else
+             relpath = strdup (file);
+-        if (unlikely(relpath == NULL))
++        if (unlikely(relpath == NULL)) {
++            bank->incomplete = true;
+             continue;
++        }
+ 
+         /* Compute absolute path */
+         if (asprintf (&abspath, "%s"DIR_SEP"%s", bank->base, relpath) == -1)
+         {
+             abspath = NULL;
++            bank->incomplete = true;
+             goto skip;
+         }
+ 
+         struct stat st;
+-        if (vlc_stat (abspath, &st) == -1)
++        if (vlc_stat (abspath, &st) == -1) {
++            bank->incomplete = true;
+             goto skip;
++        }
+ 
+         if (S_ISREG (st.st_mode))
+         {
+@@ -468,6 +470,7 @@ static void AllocatePluginDir (module_bank_t *bank, unsigned maxdepth,
+ static void AllocatePluginPath(vlc_object_t *obj, const char *path,
+                                cache_mode_t mode)
+ {
++    const vlc_tick_t started = mdate();
+     module_bank_t bank =
+     {
+         .obj = obj,
+@@ -488,6 +491,10 @@ static void AllocatePluginPath(vlc_object_t *obj, const char *path,
+         AllocatePluginDir(&bank, 5, path, NULL);
+     }
+ 
++    /* Entries left after the scan belonged to removed plug-ins. */
++    const bool refresh = (mode & CACHE_REFRESH_FILE) && !bank.incomplete
++                      && bank.size && (bank.discovered || bank.cache != NULL);
++
+     /* Deal with unmatched cache entries from cache file */
+     while (bank.cache != NULL)
+     {
+@@ -500,10 +507,25 @@ static void AllocatePluginPath(vlc_object_t *obj, const char *path,
+             vlc_plugin_store(plugin);
+     }
+ 
+-    if (mode & CACHE_WRITE_FILE)
+-        CacheSave(obj, path, bank.plugins, bank.size);
++    if (mode & CACHE_REFRESH_FILE)
++        msg_Dbg(obj, "bundled plug-ins: %zu cached, %zu discovered in %"PRId64" ms",
++                bank.size - bank.discovered, bank.discovered,
++                (int64_t)((mdate() - started) / 1000));
+ 
+-    free(bank.plugins);
++    if ((mode & CACHE_WRITE_FILE) || refresh)
++    {
++        /* vlc_plugin_store prepends under the bank lock. Collect this
++         * directory in discovery order, only when a save is necessary. */
++        vlc_plugin_t **entries = vlc_alloc(bank.size, sizeof(*entries));
++        if (entries != NULL || bank.size == 0)
++        {
++            vlc_plugin_t *p = vlc_plugins;
++            for (size_t i = bank.size; i > 0; p = p->next)
++                entries[--i] = p;
++            CacheSave(obj, path, entries, bank.size);
++            free(entries);
++        }
++    }
+ }
+ 
+ /**
+@@ -541,7 +563,15 @@ static void AllocateAllPlugins (vlc_object_t *p_this)
+     if (likely(vlcpath != NULL)
+      && likely(asprintf (&paths, "%s" DIR_SEP "plugins", vlcpath) != -1))
+     {
+-        AllocatePluginPath (p_this, paths, mode);
++        cache_mode_t bundled = mode;
++#if defined(_WIN32) && !VLC_WINSTORE_APP
++        /* Portable ZIP extractors can change file times. Keep exact
++         * size/mtime validation and repair the index after a normal scan.
++         * Never auto-write a directory supplied via VLC_PLUGIN_PATH. */
++        if (mode == (CACHE_READ_FILE | CACHE_SCAN_DIR))
++            bundled |= CACHE_REFRESH_FILE;
++#endif
++        AllocatePluginPath (p_this, paths, bundled);
+         free( paths );
+     }
+     free (vlcpath);
+diff --git a/src/modules/cache.c b/src/modules/cache.c
+index a9ce8ef..afe7cfb 100644
+--- a/src/modules/cache.c
++++ b/src/modules/cache.c
+@@ -47,6 +47,9 @@
+ #include "config/configuration.h"
+ 
+ #include <vlc_fs.h>
++#if defined(_WIN32) && !VLC_WINSTORE_APP
++# include <vlc_charset.h>
++#endif
+ 
+ #include "modules/modules.h"
+ 
+@@ -465,7 +468,12 @@ vlc_plugin_t *vlc_cache_load(vlc_object_t *p_this, const char *dir,
+ error:
+     msg_Warn( p_this, "plugins cache not loaded (corrupted)" );
+ 
+-    /* TODO: cleanup */
++    /* Complete entries still reference strings in the backing block. */
++    while (cache != NULL) {
++        vlc_plugin_t *next = cache->next;
++        vlc_plugin_destroy(cache);
++        cache = next;
++    }
+     block_Release(file);
+     return NULL;
+ }
+@@ -661,6 +669,22 @@ void CacheSave(vlc_object_t *p_this, const char *dir,
+     if (asprintf (&filename, "%s"DIR_SEP CACHE_NAME, dir ) == -1)
+         goto out;
+ 
++#if defined(_WIN32) && !VLC_WINSTORE_APP
++    /* A normal portable launch may now refresh this file. Never truncate
++     * an existing file, including during simultaneous player starts. */
++    if (asprintf(&tmpname, "%s.XXXXXX", filename) == -1)
++        goto out;
++    int fd = vlc_mkstemp(tmpname);
++    if (fd == -1)
++        goto out; /* e.g. a read-only installation */
++    FILE *file = fdopen(fd, "wb");
++    if (!file) {
++        vlc_close(fd);
++        vlc_unlink(tmpname);
++        goto out;
++    }
++    msg_Dbg(p_this, "saving plugins cache %s", filename);
++#else
+     if (asprintf (&tmpname, "%s.%"PRIu32, filename, (uint32_t)getpid ()) == -1)
+         goto out;
+     msg_Dbg (p_this, "saving plugins cache %s", filename);
+@@ -673,6 +697,7 @@ void CacheSave(vlc_object_t *p_this, const char *dir,
+                       vlc_strerror_c(errno));
+         goto out;
+     }
++#endif
+ 
+     if (CacheSaveBank(file, entries, n))
+     {
+@@ -684,7 +709,16 @@ void CacheSave(vlc_object_t *p_this, const char *dir,
+         goto out;
+     }
+ 
+-#if !defined( _WIN32 ) && !defined( __OS2__ )
++#if defined(_WIN32) && !VLC_WINSTORE_APP
++    /* Commit only a complete index. Leave the old one intact on failure. */
++    wchar_t *src = ToWide(tmpname);
++    wchar_t *dst = ToWide(filename);
++    if (fclose(file) != 0 || src == NULL || dst == NULL ||
++        !MoveFileExW(src, dst, MOVEFILE_REPLACE_EXISTING))
++        vlc_unlink(tmpname);
++    free(src);
++    free(dst);
++#elif !defined( _WIN32 ) && !defined( __OS2__ )
+     vlc_rename (tmpname, filename); /* atomically replace old cache */
+     fclose (file);
+ #else

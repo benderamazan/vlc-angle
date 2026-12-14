@@ -1,0 +1,67 @@
+From b5aa6e3a8edf3f7b0f56e5d374ef366c3e720607 Mon Sep 17 00:00:00 2001
+From: Codex <codex@openai.com>
+Date: Fri, 11 Dec 2026 18:27:21 +0100
+Subject: [PATCH] Start indexed MP4 frame scans at the nearest safe sync sample
+
+---
+ modules/demux/mp4/mp4.c | 33 ++++++++++++++++++++++++++-------
+ 1 file changed, 26 insertions(+), 7 deletions(-)
+
+diff --git a/modules/demux/mp4/mp4.c b/modules/demux/mp4/mp4.c
+index 9be3b00..fcd6a72 100644
+--- a/modules/demux/mp4/mp4.c
++++ b/modules/demux/mp4/mp4.c
+@@ -2091,8 +2091,7 @@ static int Control( demux_t *p_demux, int i_query, va_list args )
+                     return VLC_EGENERIC;
+                 video = track;
+             }
+-            if( video == NULL || video->fmt.i_codec != VLC_CODEC_PRORES ||
+-                MP4_BoxGet( video->p_stbl, "ctts" ) != NULL )
++            if( video == NULL || MP4_BoxGet( video->p_stbl, "ctts" ) != NULL )
+                 return VLC_EGENERIC;
+             if( video->p_elst != NULL )
+             {
+@@ -2102,10 +2101,29 @@ static int Control( demux_t *p_demux, int i_query, va_list args )
+                     return VLC_EGENERIC;
+             }
+ 
+-            /* Independent ProRes samples without composition offsets have
+-             * the same decode and presentation order. Index lookup just
+-             * before the current PTS starts at its immediate predecessor. */
+-            *pi64 = __MAX( 0, i64 - 1 );
++            const vlc_fourcc_t codec = vlc_fourcc_GetCodec( VIDEO_ES, video->fmt.i_codec );
++            if( codec != VLC_CODEC_PRORES )
++            {
++                if( codec != VLC_CODEC_H264 && codec != VLC_CODEC_HEVC )
++                    return VLC_EGENERIC;
++
++                /* Use the fast path only for tracks with ordinary sync samples.
++                 * Sample groups and partial sync can describe extra preroll. */
++                const MP4_Box_t *p_stss = MP4_BoxGet( video->p_stbl, "stss" );
++                if( p_stss == NULL || BOXDATA(p_stss) == NULL ||
++                    BOXDATA(p_stss)->i_entry_count == 0 ||
++                    BOXDATA(p_stss)->i_sample_number[0] != 1 ||
++                    MP4_BoxGet( video->p_stbl, "sbgp" ) != NULL ||
++                    MP4_BoxGet( video->p_stbl, "sgpd" ) != NULL ||
++                    MP4_BoxGet( video->p_stbl, "stps" ) != NULL ||
++                    MP4_BoxGet( video->p_stbl, "stsh" ) != NULL )
++                    return VLC_EGENERIC;
++            }
++
++            /* DTS equals PTS. Seek just before the visible sample so the
++             * existing index finds a sync sample at or before its predecessor,
++             * including when the visible sample itself starts a new GOP. */
++            *pi64 = i64 > 0 ? i64 - 1 : 0;
+             return VLC_SUCCESS;
+         }
+ 
+@@ -3235,7 +3253,8 @@ static int TrackTimeToSampleChunk( demux_t *p_demux, mp4_track_t *p_track,
+     i_sample = p_track->chunk[i_chunk].i_sample_first;
+     i_dts    = p_track->chunk[i_chunk].i_first_dts;
+     for( i_index = 0;  i_index < p_track->chunk[i_chunk].i_entries_dts &&
+-                       i_sample < p_track->chunk[i_chunk].i_sample_count; )
++                       i_sample - p_track->chunk[i_chunk].i_sample_first <
++                           p_track->chunk[i_chunk].i_sample_count; )
+     {
+         if( i_dts +
+             p_track->chunk[i_chunk].p_sample_count_dts[i_index] *

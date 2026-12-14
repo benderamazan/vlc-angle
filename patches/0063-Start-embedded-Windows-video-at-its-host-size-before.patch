@@ -1,0 +1,69 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Codex <codex@openai.com>
+Date: Sat, 12 Dec 2026 08:51:33 +0100
+Subject: [PATCH] Start embedded Windows video at its host size before
+ presenting
+
+Use the parent client area for both child windows so a source-sized initial presentation cannot flash an undersized title before the first display management pass.
+---
+ modules/video_output/win32/events.c | 21 ++++++++++++++++-----
+ 1 file changed, 16 insertions(+), 5 deletions(-)
+
+diff --git a/modules/video_output/win32/events.c b/modules/video_output/win32/events.c
+index a7ea41f..a236911 100644
+--- a/modules/video_output/win32/events.c
++++ b/modules/video_output/win32/events.c
+@@ -1408,10 +1408,22 @@ static int Win32VoutCreateWindow( event_thread_t *p_event )
+     AdjustWindowRect( &rect_window, i_style, 0 );
+     i_style |= WS_VISIBLE|WS_CLIPCHILDREN;
+ 
++    bool parent_size = false;
+     if( p_event->hparent )
+     {
+         i_style = WS_VISIBLE|WS_CLIPCHILDREN|WS_CHILD;
+ 
++        /* Embedded windows have no frame. Match the actual host before
++         * creating the swap chain, without waiting for CommonManage after
++         * the first presentation to replace the source-sized window. */
++        RECT host;
++        if( !p_event->use_desktop && GetClientRect( p_event->hparent, &host ) &&
++            host.right > 0 && host.bottom > 0 )
++        {
++            rect_window = host;
++            parent_size = true;
++        }
++
+         /* allow user to regain control over input events if requested */
+         bool b_mouse_support = var_InheritBool( vd, "mouse-events" );
+         bool b_key_support = var_InheritBool( vd, "keyboard-events" );
+@@ -1427,9 +1439,9 @@ static int Win32VoutCreateWindow( event_thread_t *p_event )
+                     p_event->class_main,             /* name of window class */
+                     _T(VOUT_TITLE) _T(" (VLC Video Output)"),/* window title */
+                     i_style,                                 /* window style */
+-                    (!p_event->x) ? (UINT)CW_USEDEFAULT :
++                    parent_size ? 0 : (!p_event->x) ? (UINT)CW_USEDEFAULT :
+                         (UINT)p_event->x,            /* default X coordinate */
+-                    (!p_event->y) ? (UINT)CW_USEDEFAULT :
++                    parent_size ? 0 : (!p_event->y) ? (UINT)CW_USEDEFAULT :
+                         (UINT)p_event->y,            /* default Y coordinate */
+                     rect_window.right - rect_window.left,    /* window width */
+                     rect_window.bottom - rect_window.top,   /* window height */
+@@ -1477,13 +1489,12 @@ static int Win32VoutCreateWindow( event_thread_t *p_event )
+     /* Create video sub-window. This sub window will always exactly match
+      * the size of the video, which allows us to use crazy overlay colorkeys
+      * without having them shown outside of the video area. */
+-    /* FIXME vd->source.i_width/i_height seems wrong */
+     p_event->hvideownd =
+     CreateWindow( p_event->class_video, _T(""),   /* window class */
+         WS_CHILD,                   /* window style, not visible initially */
+         0, 0,
+-        vd->source.i_width,          /* default width */
+-        vd->source.i_height,        /* default height */
++        parent_size ? (unsigned)rect_window.right : vd->source.i_width,
++        parent_size ? (unsigned)rect_window.bottom : vd->source.i_height,
+         p_event->hwnd,               /* parent window */
+         NULL, hInstance,
+         (LPVOID)p_event );    /* send vd to WM_CREATE */
+-- 
+2.56.1
+

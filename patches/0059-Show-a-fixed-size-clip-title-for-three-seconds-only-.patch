@@ -1,0 +1,279 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Codex <codex@openai.com>
+Date: Sat, 12 Dec 2026 08:12:21 +0100
+Subject: [PATCH] Show a fixed-size clip title for three seconds only on
+ opening
+
+Compensate for video scaling when rendering the title, including live window changes. Carry title suppression across automatic repeats of the same playlist entry while keeping a new title for manual playback or a different item.
+---
+ src/input/input.c             |  1 +
+ src/input/input_internal.h    |  1 +
+ src/input/resource.c          | 12 ++++++---
+ src/libvlc-module.c           |  6 ++---
+ src/playlist/thread.c         | 12 +++++++--
+ src/video_output/video_text.c | 51 +++++++++++++++++++++++++++--------
+ 6 files changed, 64 insertions(+), 19 deletions(-)
+
+diff --git a/src/input/input.c b/src/input/input.c
+index 40cf6f1..4d1ac12 100644
+--- a/src/input/input.c
++++ b/src/input/input.c
+@@ -310,6 +310,7 @@ static input_thread_t *Create( vlc_object_t *p_parent, input_item_t *p_item,
+ 
+     /* Init Common fields */
+     priv->b_preparsing = b_preparsing;
++    priv->opening_title_sent = false;
+     priv->b_can_pace_control = true;
+     priv->i_start = 0;
+     priv->i_time  = 0;
+diff --git a/src/input/input_internal.h b/src/input/input_internal.h
+index ea04fe2..e5c22d9 100644
+--- a/src/input/input_internal.h
++++ b/src/input/input_internal.h
+@@ -90,6 +90,7 @@ typedef struct input_thread_private_t
+ 
+     /* Global properties */
+     bool        b_preparsing;
++    bool        opening_title_sent; /* Set before start or under the resource lock */
+     bool        b_can_pause;
+     bool        b_can_rate_control;
+     bool        b_can_pace_control;
+diff --git a/src/input/resource.c b/src/input/resource.c
+index ac808f6..9589f48 100644
+--- a/src/input/resource.c
++++ b/src/input/resource.c
+@@ -40,7 +40,7 @@
+ #include "../stream_output/stream_output.h"
+ #include "../audio_output/aout_internal.h"
+ #include "../video_output/vout_control.h"
+-#include "input_interface.h"
++#include "input_internal.h"
+ #include "resource.h"
+ 
+ struct input_resource_t
+@@ -156,7 +156,10 @@ static void DisplayVoutTitle( input_resource_t *p_resource,
+     if( p_resource->p_input == NULL )
+         return;
+ 
+-    /* TODO display the title only one time for the same input ? */
++    /* A decoder may request a new video output within the same input. */
++    input_thread_private_t *priv = input_priv( p_resource->p_input );
++    if( priv->opening_title_sent )
++        return;
+ 
+     input_item_t *p_item = input_GetItem( p_resource->p_input );
+ 
+@@ -164,6 +167,7 @@ static void DisplayVoutTitle( input_resource_t *p_resource,
+     if( psz_nowplaying && *psz_nowplaying )
+     {
+         vout_DisplayTitle( p_vout, psz_nowplaying );
++        priv->opening_title_sent = true;
+     }
+     else
+     {
+@@ -175,18 +179,20 @@ static void DisplayVoutTitle( input_resource_t *p_resource,
+             free( psz_name );
+             psz_name = input_item_GetName( p_item );
+         }
+-        if( psz_artist && *psz_artist )
++        if( psz_name && psz_artist && *psz_artist )
+         {
+             char *psz_string;
+             if( asprintf( &psz_string, "%s - %s", psz_name, psz_artist ) != -1 )
+             {
+                 vout_DisplayTitle( p_vout, psz_string );
++                priv->opening_title_sent = true;
+                 free( psz_string );
+             }
+         }
+         else if( psz_name )
+         {
+             vout_DisplayTitle( p_vout, psz_name );
++            priv->opening_title_sent = true;
+         }
+         free( psz_name );
+         free( psz_artist );
+diff --git a/src/libvlc-module.c b/src/libvlc-module.c
+index d88f70f..91981b0 100644
+--- a/src/libvlc-module.c
++++ b/src/libvlc-module.c
+@@ -328,11 +328,11 @@ static const char *const ppsz_align_descriptions[] =
+ 
+ #define VIDEO_TITLE_TIMEOUT_TEXT N_("Show video title for x milliseconds")
+ #define VIDEO_TITLE_TIMEOUT_LONGTEXT N_( \
+-    "Show the video title for n milliseconds, default is 5000 ms (5 sec.)")
++    "Show the video title for n milliseconds, default is 3000 ms (3 sec.)")
+ 
+ #define VIDEO_TITLE_POSITION_TEXT N_("Position of video title")
+ #define VIDEO_TITLE_POSITION_LONGTEXT N_( \
+-    "Place on video where to display the title (default bottom center).")
++    "Place on video where to display the title (default top left).")
+ 
+ #define MOUSE_HIDE_TIMEOUT_TEXT N_("Hide cursor and fullscreen " \
+                                    "controller after x milliseconds")
+@@ -1596,7 +1596,7 @@ vlc_module_begin ()
+     add_bool( "video-title-show", 1, VIDEO_TITLE_SHOW_TEXT,
+               VIDEO_TITLE_SHOW_LONGTEXT, false )
+         change_safe()
+-    add_integer( "video-title-timeout", 5000, VIDEO_TITLE_TIMEOUT_TEXT,
++    add_integer( "video-title-timeout", 3000, VIDEO_TITLE_TIMEOUT_TEXT,
+                  VIDEO_TITLE_TIMEOUT_LONGTEXT, false )
+         change_safe()
+     add_integer( "video-title-position", SUBPICTURE_ALIGN_TOP | SUBPICTURE_ALIGN_LEFT,
+diff --git a/src/playlist/thread.c b/src/playlist/thread.c
+index 0ac65bd..7cefab9 100644
+--- a/src/playlist/thread.c
++++ b/src/playlist/thread.c
+@@ -35,6 +35,7 @@
+ #include <vlc_rand.h>
+ #include <vlc_renderer_discovery.h>
+ #include "playlist_internal.h"
++#include "input/input_internal.h"
+ 
+ /*****************************************************************************
+  * Local prototypes
+@@ -190,8 +191,10 @@ void ResetCurrentlyPlaying( playlist_t *p_playlist,
+  *
+  * \param p_playlist the playlist object
+  * \param p_item the item to play
++ * \param automatic_repeat continuing the same item at end of playback
+  */
+-static bool PlayItem( playlist_t *p_playlist, playlist_item_t *p_item )
++static bool PlayItem( playlist_t *p_playlist, playlist_item_t *p_item,
++                      bool automatic_repeat )
+ {
+     playlist_private_t *p_sys = pl_priv(p_playlist);
+     input_item_t *p_input = p_item->p_input;
+@@ -221,6 +224,7 @@ static bool PlayItem( playlist_t *p_playlist, playlist_item_t *p_item )
+         vlc_renderer_item_release( p_renderer );
+     if( likely(p_input_thread != NULL) )
+     {
++        input_priv( p_input_thread )->opening_title_sent = automatic_repeat;
+         var_AddCallback( p_input_thread, "intf-event",
+                          InputEvent, p_playlist );
+ 
+@@ -467,13 +471,17 @@ static bool LoopInput( playlist_t *p_playlist )
+ 
+ static bool Next( playlist_t *p_playlist )
+ {
++    /* NextItem consumes the request. Only an automatic repeat of this
++     * exact entry continues the previous title's lifetime. */
++    const bool automatic = !pl_priv( p_playlist )->request.b_request;
+     playlist_item_t *p_item = NextItem( p_playlist );
+     if( p_item == NULL )
+         return false;
+ 
+     msg_Dbg( p_playlist, "starting playback of new item" );
+     ResyncCurrentIndex( p_playlist, p_item );
+-    return PlayItem( p_playlist, p_item );
++    return PlayItem( p_playlist, p_item,
++                     automatic && p_item == get_current_status_item( p_playlist ) );
+ }
+ 
+ /**
+diff --git a/src/video_output/video_text.c b/src/video_output/video_text.c
+index 8006260..4bd5c44 100644
+--- a/src/video_output/video_text.c
++++ b/src/video_output/video_text.c
+@@ -34,18 +34,49 @@
+ 
+ struct subpicture_updater_sys_t {
+     int position;
+-    bool title;
++    vout_thread_t *title_vout; /* Non-owning, updated on this vout's thread */
++    int title_font_size;
+     char *text;
+ };
+ 
++/* Renderers may blend OSD before scaling the video to its display size.
++ * Convert the desired screen pixels to pixels on the current OSD canvas. */
++static int TitleFontSize(const vout_thread_t *vout, const video_format_t *dst)
++{
++    const int pixels = 20;
++    const vout_display_t *vd = vout->p->display.vd;
++    if (!vd || !vd->cfg)
++        return pixels;
++
++    vout_display_place_t place;
++    vout_display_PlacePicture(&place, &vd->source, vd->cfg, false);
++    if (!place.height)
++        return pixels;
++
++    /* Bound glyph allocations while a window is being minimized. */
++    const int64_t size = ((int64_t)pixels * dst->i_visible_height
++                          + place.height / 2) / place.height;
++    return VLC_CLIP(size, 1, 1024);
++}
++
+ static int OSDTextValidate(subpicture_t *subpic,
+                            bool has_src_changed, const video_format_t *fmt_src,
+                            bool has_dst_changed, const video_format_t *fmt_dst,
+                            vlc_tick_t ts)
+ {
+-    VLC_UNUSED(subpic); VLC_UNUSED(ts);
++    VLC_UNUSED(ts);
+     VLC_UNUSED(fmt_src); VLC_UNUSED(has_src_changed);
+-    VLC_UNUSED(fmt_dst);
++
++    subpicture_updater_sys_t *sys = subpic->updater.p_sys;
++    if (sys->title_vout)
++    {
++        const int size = TitleFontSize(sys->title_vout, fmt_dst);
++        if (size != sys->title_font_size)
++        {
++            sys->title_font_size = size;
++            return VLC_EGENERIC;
++        }
++    }
+ 
+     if( !has_dst_changed )
+         return VLC_SUCCESS;
+@@ -77,15 +108,12 @@ static void OSDTextUpdate(subpicture_t *subpic,
+         return;
+ 
+     r->p_text = text_segment_New( sys->text );
+-    if (sys->title && r->p_text)
++    if (sys->title_vout && r->p_text)
+     {
+         text_style_t *style = text_style_Create(STYLE_NO_DEFAULTS);
+         if (style)
+         {
+-            /* Keep the compact 3% title legible in a small player window. */
+-            const int64_t side = __MIN(subpic->i_original_picture_width,
+-                                       subpic->i_original_picture_height);
+-            style->i_font_size = __MAX(14, side * 3 / 100);
++            style->i_font_size = sys->title_font_size;
+             style->i_font_color = 0xffffff;
+             style->i_font_alpha = STYLE_ALPHA_OPAQUE;
+             style->i_outline_color = 0x000000;
+@@ -101,7 +129,7 @@ static void OSDTextUpdate(subpicture_t *subpic,
+         }
+     }
+ 
+-    const float margin_ratio = sys->title ? 0.025f : 0.04f;
++    const float margin_ratio = sys->title_vout ? 0.025f : 0.04f;
+     const int   margin_h     = margin_ratio * fmt_dst->i_visible_width;
+     const int   margin_v     = margin_ratio * fmt_dst->i_visible_height;
+ 
+@@ -139,7 +167,8 @@ static void OSDText(vout_thread_t *vout, int channel, int position,
+     if (!sys)
+         return;
+     sys->position = position;
+-    sys->title    = title;
++    sys->title_vout = title ? vout : NULL;
++    sys->title_font_size = 0;
+     sys->text     = strdup(text);
+     if (!sys->text) {
+         free(sys);
+@@ -164,7 +193,7 @@ static void OSDText(vout_thread_t *vout, int channel, int position,
+     subpic->i_stop     = subpic->i_start + duration;
+     subpic->b_ephemer  = true;
+     subpic->b_absolute = false;
+-    subpic->b_fade     = true;
++    subpic->b_fade     = !title;
+ 
+     vout_PutSubpicture(vout, subpic);
+ }
+-- 
+2.56.1
+

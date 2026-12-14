@@ -1,0 +1,143 @@
+From d4d4abef9b3215ba73646fb21f30df0b7d41fd79 Mon Sep 17 00:00:00 2001
+From: Codex <codex@openai.com>
+Date: Fri, 11 Dec 2026 19:32:56 +0100
+Subject: [PATCH 43/46] Quit Windows VLC on a second consecutive Escape press
+
+---
+ modules/gui/qt/main_interface.cpp   | 18 ++++++++++++++-
+ modules/video_output/win32/events.c |  5 +++++
+ src/misc/actions.c                  | 34 +++++++++++++++++++++++++++--
+ 3 files changed, 54 insertions(+), 3 deletions(-)
+
+diff --git a/modules/gui/qt/main_interface.cpp b/modules/gui/qt/main_interface.cpp
+index 8831075..13b32d7 100644
+--- a/modules/gui/qt/main_interface.cpp
++++ b/modules/gui/qt/main_interface.cpp
+@@ -46,6 +46,7 @@
+ #include "menus.hpp"                            // Menu creation
+ #include "recents.hpp"                          // RecentItems when DnD
+ 
++#include <QApplication>
+ #include <QCloseEvent>
+ #include <QCollator>
+ #include <QFileInfo>
+@@ -1725,6 +1726,22 @@ void MainInterface::keyPressEvent( QKeyEvent *e )
+ 
+ void MainInterface::handleKeyPress( QKeyEvent *e )
+ {
++    const int i_vlck = qtEventToVLCKey( e );
++#ifdef _WIN32
++    if( i_vlck == KEY_ESC )
++    {
++        if( QApplication::activeModalWidget() || QApplication::activePopupWidget() )
++        {
++            e->ignore();
++            return;
++        }
++        if( e->isAutoRepeat() )
++        {
++            e->accept();
++            return;
++        }
++    }
++#endif
+     if( ( ( e->modifiers() & Qt::ControlModifier ) && ( e->key() == Qt::Key_H ) ) ||
+         ( b_minimalView && !b_videoFullScreen && e->key() == Qt::Key_Escape ) )
+     {
+@@ -1738,7 +1755,6 @@ void MainInterface::handleKeyPress( QKeyEvent *e )
+         e->accept();
+     }
+ 
+-    int i_vlck = qtEventToVLCKey( e );
+     if( i_vlck > 0 )
+     {
+         var_SetInteger( p_intf->obj.libvlc, "key-pressed", i_vlck );
+diff --git a/modules/video_output/win32/events.c b/modules/video_output/win32/events.c
+index 2b72e39..45d0229 100644
+--- a/modules/video_output/win32/events.c
++++ b/modules/video_output/win32/events.c
+@@ -836,6 +836,11 @@ static void *EventThread( void *p_this )
+                     i_key |= KEY_MODIFIER_ALT;
+                 }
+ 
++                /* Bit 30 identifies a key that was already down. */
++                if( i_key == KEY_ESC && ((msg.lParam & (1L << 30)) ||
++                    !IsWindowEnabled( GetAncestor( msg.hwnd, GA_ROOT ) )) )
++                    break;
++
+                 vout_display_SendEventKey(vd, i_key);
+             }
+             break;
+diff --git a/src/misc/actions.c b/src/misc/actions.c
+index b86808f..62f742c 100644
+--- a/src/misc/actions.c
++++ b/src/misc/actions.c
+@@ -408,6 +408,9 @@ struct vlc_actions_t
+ {
+     void *map; /* Key map */
+     void *global_map; /* Grabbed/global key map */
++#ifdef _WIN32
++    vlc_tick_t last_escape;
++#endif
+     const char *ppsz_keys[];
+ };
+ 
+@@ -445,6 +448,30 @@ static int vlc_filtered_key_to_action (vlc_object_t *obj, const char *varname,
+     return vlc_key_to_action (obj, varname, prevkey, curkey, data);
+ }
+ 
++static int vlc_local_key_to_action (vlc_object_t *obj, const char *varname,
++                                    vlc_value_t prevkey, vlc_value_t curkey,
++                                    void *data)
++{
++    vlc_actions_t *as = data;
++#ifdef _WIN32
++    /* The local key callback is serialized across Qt and the video window. */
++    if (curkey.i_int == KEY_ESC)
++    {
++        const vlc_tick_t now = mdate ();
++        if (as->last_escape != VLC_TICK_INVALID &&
++            now - as->last_escape <= CLOCK_FREQ / 2)
++        {
++            as->last_escape = VLC_TICK_INVALID;
++            return var_SetInteger (obj, "key-action", ACTIONID_QUIT);
++        }
++        as->last_escape = now;
++    }
++    else
++        as->last_escape = VLC_TICK_INVALID;
++#endif
++    return vlc_filtered_key_to_action (obj, varname, prevkey, curkey, &as->map);
++}
++
+ /**
+  * Adds a mapping from a certain key code to a certain action.
+  */
+@@ -544,6 +571,9 @@ int libvlc_InternalActionsInit (libvlc_int_t *libvlc)
+         return VLC_ENOMEM;
+     as->map = NULL;
+     as->global_map = NULL;
++#ifdef _WIN32
++    as->last_escape = VLC_TICK_INVALID;
++#endif
+ 
+     var_Create (obj, "key-pressed", VLC_VAR_INTEGER);
+     var_Create (obj, "global-key-pressed", VLC_VAR_INTEGER);
+@@ -581,7 +611,7 @@ int libvlc_InternalActionsInit (libvlc_int_t *libvlc)
+                          var_InheritInteger (obj, "hotkeys-y-wheel-mode"));
+ 
+     libvlc_priv(libvlc)->actions = as;
+-    var_AddCallback (obj, "key-pressed", vlc_filtered_key_to_action, &as->map);
++    var_AddCallback (obj, "key-pressed", vlc_local_key_to_action, as);
+     var_AddCallback (obj, "global-key-pressed", vlc_key_to_action,
+                      &as->global_map);
+     var_AddCallback (obj, "foreground-global-key-pressed",
+@@ -602,7 +632,7 @@ void libvlc_InternalActionsClean (libvlc_int_t *libvlc)
+ 
+     var_DelCallback (libvlc, "global-key-pressed", vlc_key_to_action,
+                      &as->global_map);
+-    var_DelCallback (libvlc, "key-pressed", vlc_filtered_key_to_action, &as->map);
++    var_DelCallback (libvlc, "key-pressed", vlc_local_key_to_action, as);
+     var_DelCallback (libvlc, "foreground-global-key-pressed",
+                      vlc_filtered_key_to_action, &as->global_map);
+ 

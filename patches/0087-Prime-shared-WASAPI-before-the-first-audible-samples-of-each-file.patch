@@ -1,0 +1,191 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Codex <codex@openai.com>
+Date: Sat, 12 Dec 2026 14:09:40 +0100
+Subject: [PATCH] Prime shared WASAPI playback before the first audible samples
+ of each file
+
+Use the existing synchronized silence insertion with a 60 ms first-start lead. Ignore pre-start clock noise and use queued frames for invalid timestamps. Avoid empty submissions and redundant Start calls. Keep the selected gain and do not extend the lead on seeks, DVDs or encoded passthrough.
+---
+ modules/audio_output/wasapi.c | 58 +++++++++++++++++++++++++++++++++--
+ src/input/es_out.c            | 26 +++++++++++++++-
+ 2 files changed, 81 insertions(+), 3 deletions(-)
+
+diff --git a/modules/audio_output/wasapi.c b/modules/audio_output/wasapi.c
+index 9cd0ae9..8fac667 100644
+--- a/modules/audio_output/wasapi.c
++++ b/modules/audio_output/wasapi.c
+@@ -95,6 +95,7 @@ static UINT64 GetQPC(void)
+ typedef struct aout_stream_sys
+ {
+     IAudioClient *client;
++    bool shared_pcm;
+ 
+     uint8_t chans_table[AOUT_CHAN_MAX];
+     uint8_t chans_to_reorder;
+@@ -115,6 +116,14 @@ static HRESULT TimeGet(aout_stream_t *s, vlc_tick_t *restrict delay)
+     UINT64 pos, qpcpos, freq;
+     HRESULT hr;
+ 
++    /* Before the first submission (and after Reset), a stopped device
++     * clock cannot be extrapolated into the presentation timeline. */
++    if (sys->shared_pcm && sys->written == 0)
++    {
++        *delay = 0;
++        return S_OK;
++    }
++
+     hr = IAudioClient_GetService(sys->client, &IID_IAudioClock, &pv);
+     if (FAILED(hr))
+     {
+@@ -134,6 +143,17 @@ static HRESULT TimeGet(aout_stream_t *s, vlc_tick_t *restrict delay)
+         return hr;
+     }
+ 
++    const UINT64 now = GetQPC();
++    if (freq == 0 || qpcpos == 0 || qpcpos > now)
++    {
++        /* Some endpoints need one device period to publish a valid stamp. */
++        UINT32 queued;
++        hr = IAudioClient_GetCurrentPadding(sys->client, &queued);
++        if (SUCCEEDED(hr))
++            *delay = (vlc_tick_t)queued * CLOCK_FREQ / sys->rate;
++        return hr;
++    }
++
+     lldiv_t w = lldiv(sys->written, sys->rate);
+     lldiv_t r = lldiv(pos, freq);
+ 
+@@ -142,7 +162,7 @@ static HRESULT TimeGet(aout_stream_t *s, vlc_tick_t *restrict delay)
+     *delay = ((w.quot - r.quot) * CLOCK_FREQ)
+            + ((w.rem * CLOCK_FREQ) / sys->rate)
+            - ((r.rem * CLOCK_FREQ) / freq)
+-           - ((GetQPC() - qpcpos) / (10000000 / CLOCK_FREQ));
++           - (vlc_tick_t)((now - qpcpos) / (10000000 / CLOCK_FREQ));
+ 
+     return hr;
+ }
+@@ -153,6 +173,12 @@ static HRESULT Play(aout_stream_t *s, block_t *block)
+     void *pv;
+     HRESULT hr;
+ 
++    if (block->i_nb_samples == 0)
++    {
++        block_Release(block);
++        return S_OK;
++    }
++
+     if (sys->chans_to_reorder)
+         aout_ChannelReorder(block->p_buffer, block->i_buffer,
+                           sys->chans_to_reorder, sys->chans_table, sys->format);
+@@ -180,6 +206,14 @@ static HRESULT Play(aout_stream_t *s, block_t *block)
+         if (frames > block->i_nb_samples)
+             frames = block->i_nb_samples;
+ 
++        if (frames == 0)
++        {
++            /* Reuse the existing out-of-space wait, without submitting
++             * an empty packet or starting an empty endpoint. */
++            msleep(sys->frames * (CLOCK_FREQ / 2) / sys->rate);
++            continue;
++        }
++
+         BYTE *dst;
+         hr = IAudioRenderClient_GetBuffer(render, frames, &dst);
+         if (FAILED(hr))
+@@ -197,7 +231,19 @@ static HRESULT Play(aout_stream_t *s, block_t *block)
+             msg_Err(s, "cannot release buffer (error 0x%lX)", hr);
+             break;
+         }
+-        IAudioClient_Start(sys->client);
++        if (!sys->shared_pcm)
++            IAudioClient_Start(sys->client);
++        else if (sys->written == 0)
++        {
++            hr = IAudioClient_Start(sys->client);
++            if (FAILED(hr) && hr != AUDCLNT_E_NOT_STOPPED)
++            {
++                msg_Err(s, "cannot start audio stream (error 0x%lX)", hr);
++                IAudioClient_Reset(sys->client);
++                break;
++            }
++            hr = S_OK;
++        }
+ 
+         block->p_buffer += copy;
+         block->i_buffer -= copy;
+@@ -221,6 +267,8 @@ static HRESULT Pause(aout_stream_t *s, bool paused)
+     aout_stream_sys_t *sys = s->sys;
+     HRESULT hr;
+ 
++    if (sys->shared_pcm && sys->written == 0)
++        return S_OK; /* Play starts the client with a non-empty buffer. */
+     if (paused)
+         hr = IAudioClient_Stop(sys->client);
+     else
+@@ -656,6 +704,10 @@ static HRESULT Start(aout_stream_t *s, audio_sample_format_t *restrict pfmt,
+ 
+     CoTaskMemFree(pwf_mix);
+     *pfmt = fmt;
++    sys->shared_pcm = shared_mode == AUDCLNT_SHAREMODE_SHARED && AOUT_FMT_LINEAR(&fmt)
++        && var_Create(s->obj.parent, "wasapi-shared-pcm", VLC_VAR_BOOL) == VLC_SUCCESS;
++    if (sys->shared_pcm)
++        var_SetBool(s->obj.parent, "wasapi-shared-pcm", true);
+     sys->written = 0;
+     s->sys = sys;
+     s->time_get = TimeGet;
+@@ -675,6 +727,8 @@ static HRESULT Stop(aout_stream_t *s)
+ {
+     aout_stream_sys_t *sys = s->sys;
+ 
++    if (sys->shared_pcm)
++        var_Destroy(s->obj.parent, "wasapi-shared-pcm");
+     IAudioClient_Stop(sys->client); /* should not be needed */
+     IAudioClient_Release(sys->client);
+ 
+diff --git a/src/input/es_out.c b/src/input/es_out.c
+index 40d839d..fe7c1a8 100644
+--- a/src/input/es_out.c
++++ b/src/input/es_out.c
+@@ -173,6 +173,9 @@ struct es_out_sys_t
+ 
+     /* Used for buffering */
+     bool        b_buffering;
++#ifdef _WIN32
++    bool        b_started;
++#endif
+     vlc_tick_t  i_buffering_extra_initial;
+     vlc_tick_t  i_buffering_extra_stream;
+     vlc_tick_t  i_buffering_extra_system;
+@@ -734,7 +737,28 @@ static void EsOutDecodersStopBuffering( es_out_t *out, bool b_forced )
+     input_resource_TerminateVout( input_priv(p_sys->p_input)->p_resource );
+ 
+     /* */
+-    const vlc_tick_t i_wakeup_delay = 10*1000; /* FIXME CLEANUP thread wake up time*/
++    vlc_tick_t i_wakeup_delay = 10*1000;
++#ifdef _WIN32
++    /* Give the shared Windows audio device a short run-in before the first
++     * audible sample. DecSynchronize fills this interval with silence, with
++     * audio and video on the same clock. Never delay later seeks or steps. */
++    if( !p_sys->b_started && !p_sys->b_paused && p_sys->audio.p_main_es &&
++        p_sys->audio.p_main_es->p_dec && input_priv(p_sys->p_input)->b_can_pace_control &&
++        !var_GetBool( p_sys->p_input, "dvd-video" ) )
++    {
++        audio_output_t *aout = input_resource_HoldAout( input_priv(p_sys->p_input)->p_resource );
++        if( aout )
++        {
++            if( var_GetBool( aout, "wasapi-shared-pcm" ) )
++            {
++                i_wakeup_delay = 60 * CLOCK_FREQ / 1000;
++                msg_Dbg( p_sys->p_input, "priming shared Windows audio before playback" );
++            }
++            vlc_object_release( aout );
++        }
++    }
++    p_sys->b_started = true;
++#endif
+     const vlc_tick_t i_current_date = p_sys->b_paused ? p_sys->i_pause_date : mdate();
+ 
+     input_clock_ChangeSystemOrigin( p_sys->p_pgrm->p_clock, true,
+-- 
+2.56.1
+

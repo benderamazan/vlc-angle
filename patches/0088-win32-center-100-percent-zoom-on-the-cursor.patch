@@ -1,0 +1,122 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: VLC Angle <dev@localhost>
+Date: Sun, 13 Dec 2026 08:16:34 +0100
+Subject: [PATCH] win32: center 100 percent zoom on the cursor with bounded
+ edge crops
+
+---
+ modules/gui/qt/main_interface.cpp   |  2 +-
+ modules/video_output/win32/events.c | 46 ++++++++++++++++++++++++-----
+ src/libvlc-module.c                 |  2 +-
+ 3 files changed, 41 insertions(+), 9 deletions(-)
+
+diff --git a/modules/gui/qt/main_interface.cpp b/modules/gui/qt/main_interface.cpp
+index ec98a4c..7cd748c 100644
+--- a/modules/gui/qt/main_interface.cpp
++++ b/modules/gui/qt/main_interface.cpp
+@@ -1818,7 +1818,7 @@ void MainInterface::handleKeyPress( QKeyEvent *e )
+ {
+     const int i_vlck = qtEventToVLCKey( e );
+ #ifdef _WIN32
+-    if( ( i_vlck == 'r' || i_vlck == '3' || i_vlck == 'q' || i_vlck == '2' ||
++    if( ( i_vlck == '1' || i_vlck == 'r' || i_vlck == '3' || i_vlck == 'q' || i_vlck == '2' ||
+           i_vlck == ( KEY_MODIFIER_SHIFT | 'q' ) ) && e->isAutoRepeat() )
+     {
+         e->accept();
+diff --git a/modules/video_output/win32/events.c b/modules/video_output/win32/events.c
+index 8c244ac..40698cf 100644
+--- a/modules/video_output/win32/events.c
++++ b/modules/video_output/win32/events.c
+@@ -621,6 +621,25 @@ static int ViewCommand(vlc_object_t *vout, const char *name, vlc_value_t old,
+     return VLC_SUCCESS;
+ }
+ 
++/* The displayed rectangle and viewport are both in display orientation.
++ * Map the visible portion only, including after a selection, pan or turn.
++ * Placement clamps the entire native crop to the source at the edges. */
++static bool InspectionCenterAtCursor(struct inspection *inspection, POINT point)
++{
++    const vout_display_place_t place = inspection->place;
++    const RECT viewport = inspection->viewport;
++    const LONG x = point.x - place.x, y = point.y - place.y;
++    if (x < 0 || y < 0 || (unsigned)x >= place.width || (unsigned)y >= place.height ||
++        viewport.right <= viewport.left || viewport.bottom <= viewport.top)
++        return false;
++
++    const double scale_x = (double)(viewport.right - viewport.left) / place.width;
++    const double scale_y = (double)(viewport.bottom - viewport.top) / place.height;
++    inspection->view.center_x = (viewport.left + x * scale_x) / inspection->bounds.right;
++    inspection->view.center_y = (viewport.top + y * scale_y) / inspection->bounds.bottom;
++    return true;
++}
++
+ static int InspectionCommand(vlc_object_t *object, const char *name,
+                              vlc_value_t old_value, vlc_value_t new_value,
+                              void *opaque)
+@@ -628,22 +647,35 @@ static int InspectionCommand(vlc_object_t *object, const char *name,
+     VLC_UNUSED(object); VLC_UNUSED(old_value); VLC_UNUSED(new_value);
+     event_thread_t *event = opaque;
+     struct inspection *inspection = &event->inspection;
++    const bool reset = strcmp(name, "video-inspection-reset") == 0;
++    POINT cursor;
++    const bool have_cursor = !reset && GetCursorPos(&cursor);
+ 
+     vlc_mutex_lock(&event->lock);
+-    if (strcmp(name, "video-inspection-reset") == 0)
++    if (reset)
+     {
+         ResetInspection(inspection);
+-        SaveInspection(inspection);
+     }
+-    else if (inspection->view.mode != INSPECTION_NATIVE &&
+-             CanStartInspection(event))
++    else if (CanStartInspection(event) && inspection->bounds.right > 0 &&
++             inspection->bounds.bottom > 0)
+     {
+-        SetInspectionCenter(inspection, inspection->viewport);
++        /* The window origin is cached in screen coordinates with the placement.
++         * A cursor on another monitor or in a margin has no video target. */
++        if (!have_cursor || !InspectionCenterAtCursor(inspection,
++                (POINT){ cursor.x - event->x, cursor.y - event->y }))
++        {
++            if (inspection->view.mode == INSPECTION_NATIVE)
++                goto done;
++            SetInspectionCenter(inspection, inspection->viewport);
++        }
+         inspection->view.mode = INSPECTION_NATIVE;
+         inspection->drag = INSPECTION_IDLE;
+-        SaveInspection(inspection);
+     }
++    else
++        goto done;
++    SaveInspection(inspection);
+     inspection->changed = true;
++done:
+     vlc_mutex_unlock(&event->lock);
+     return VLC_SUCCESS;
+ }
+@@ -1204,7 +1236,7 @@ static void *EventThread( void *p_this )
+                 }
+ 
+                 /* Bit 30 identifies a key that was already down. */
+-                if( (i_key == 'r' || i_key == '3' || i_key == 'q' || i_key == '2' ||
++                if( (i_key == '1' || i_key == 'r' || i_key == '3' || i_key == 'q' || i_key == '2' ||
+                      i_key == (KEY_MODIFIER_SHIFT | 'q')) &&
+                     (msg.lParam & (1L << 30)) )
+                     break;
+diff --git a/src/libvlc-module.c b/src/libvlc-module.c
+index 907995b..b5df1f0 100644
+--- a/src/libvlc-module.c
++++ b/src/libvlc-module.c
+@@ -2707,7 +2707,7 @@ vlc_module_begin ()
+     add_key( "key-zoom-fit-screen", "0", N_("Fit video to screen"),
+              N_("Clear fullscreen inspection zoom"), false )
+     add_key( "key-zoom-native-pixels", "1", N_("Show video at 100% pixel size"),
+-             N_("Use one screen pixel per video pixel in fullscreen"), false )
++             N_("Center the 100% view on the mouse pointer, keeping the crop inside the video."), false )
+     add_key( "key-view-rotate-cw", "Ctrl+Mouse Wheel Up", N_("Rotate video clockwise by 90 degrees"), NULL, false )
+     add_key( "key-view-rotate-ccw", "Ctrl+Mouse Wheel Down", N_("Rotate video counterclockwise by 90 degrees"), NULL, false )
+     add_key( "key-view-rotate-reset", NULL, N_("Reset video rotation"),
+-- 
+2.56.1
+

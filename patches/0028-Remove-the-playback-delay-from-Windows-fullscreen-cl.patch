@@ -1,0 +1,344 @@
+From 95b59f6390ae29f17ec51332acbe66133f693a37 Mon Sep 17 00:00:00 2001
+From: Codex <codex@openai.com>
+Date: Fri, 11 Dec 2026 16:15:07 +0100
+Subject: [PATCH 28/30] Remove the playback delay from Windows fullscreen
+ clicks
+
+---
+ include/vlc_vout.h                  |   3 +
+ modules/video_output/win32/events.c | 144 ++++++++++++++++++++--------
+ src/libvlccore.sym                  |   1 +
+ src/video_output/video_output.c     |  44 +++++++--
+ 4 files changed, 143 insertions(+), 49 deletions(-)
+
+diff --git a/include/vlc_vout.h b/include/vlc_vout.h
+index a73080b..3d08d1b 100644
+--- a/include/vlc_vout.h
++++ b/include/vlc_vout.h
+@@ -150,6 +150,9 @@ VLC_API void vout_ChangeAspectRatio( vout_thread_t *p_vout,
+ 
+ /* */
+ VLC_API picture_t * vout_GetPicture( vout_thread_t * );
++
++/** Returns a held reference to the input currently attached to this output. */
++VLC_API input_thread_t *vout_HoldInput(vout_thread_t *);
+ VLC_API void vout_PutPicture( vout_thread_t *, picture_t * );
+ 
+ /* Subpictures channels ID */
+diff --git a/modules/video_output/win32/events.c b/modules/video_output/win32/events.c
+index 50193e1..7764505 100644
+--- a/modules/video_output/win32/events.c
++++ b/modules/video_output/win32/events.c
+@@ -35,7 +35,9 @@
+ 
+ #include <vlc_common.h>
+ #include <vlc_actions.h>
++#include <vlc_input.h>
+ #include <vlc_vout_display.h>
++#include <vlc_vout_osd.h>
+ #include <vlc_atomic.h>
+ 
+ #include <windows.h>
+@@ -191,6 +193,88 @@ static bool IsPlayClickDrag( POINT start, POINT current )
+            labs( start.y - current.y ) >= GetSystemMetrics( SM_CYDRAG );
+ }
+ 
++typedef struct
++{
++    input_thread_t *input;
++    input_state_e previous;
++    ULONGLONG expires;
++    int64_t controller_serial;
++    POINT pressed_at;
++} play_click_t;
++
++static void ForgetPlayClick( HWND hwnd, play_click_t *click )
++{
++    if( click->input == NULL )
++        return;
++
++    KillTimer( hwnd, VOUT_PLAY_CLICK_TIMER );
++    vlc_object_release( click->input );
++    click->input = NULL;
++}
++
++static input_state_e TogglePlaybackState( input_state_e state )
++{
++    return state == PAUSE_S ? PLAYING_S : PAUSE_S;
++}
++
++static void PlayClick( vout_display_t *vd, HWND hwnd, POINT position,
++                       play_click_t *click )
++{
++    const HWND target = WindowFromPoint( position );
++    if( (target != hwnd && !IsChild( hwnd, target )) || !CanPlayClick( vd ) ||
++        var_GetInteger( vd->obj.libvlc, "fullscreen-control-click-serial" ) !=
++            click->controller_serial )
++        return;
++
++    vout_thread_t *vout = (vout_thread_t *)vd->obj.parent;
++    input_thread_t *input = vout_HoldInput( vout );
++    if( input == NULL )
++        return;
++
++    const input_state_e previous = input_GetState( input );
++    const input_state_e state = TogglePlaybackState( previous );
++    if( (previous != PLAYING_S && previous != PAUSE_S) ||
++        input_Control( input, INPUT_SET_STATE, (int)state ) != VLC_SUCCESS )
++    {
++        vlc_object_release( input );
++        return;
++    }
++
++    vout_OSDIcon( vout, VOUT_SPU_CHANNEL_OSD,
++                  state == PAUSE_S ? OSD_PAUSE_ICON : OSD_PLAY_ICON );
++
++    /* The system interval bounds the undo, not the first click's response. */
++    const UINT delay = GetDoubleClickTime();
++    click->expires = GetTickCount64() + delay;
++    if( SetTimer( hwnd, VOUT_PLAY_CLICK_TIMER, delay, NULL ) )
++    {
++        click->input = input;
++        click->previous = previous;
++    }
++    else
++        vlc_object_release( input );
++}
++
++static void UndoPlayClick( vout_display_t *vd, HWND hwnd, play_click_t *click )
++{
++    if( click->input == NULL )
++        return;
++
++    vout_thread_t *vout = (vout_thread_t *)vd->obj.parent;
++    input_thread_t *input = vout_HoldInput( vout );
++    if( input == click->input && CanPlayClick( vd ) &&
++        input_GetState( input ) == TogglePlaybackState( click->previous ) &&
++        var_GetInteger( vd->obj.libvlc, "fullscreen-control-click-serial" ) ==
++            click->controller_serial )
++    {
++        input_Control( input, INPUT_SET_STATE, (int)click->previous );
++        vout_FlushSubpictureChannel( vout, VOUT_SPU_CHANNEL_OSD );
++    }
++    if( input != NULL )
++        vlc_object_release( input );
++    ForgetPlayClick( hwnd, click );
++}
++
+ static LONG ClampCoordinate(LONG value, LONG min, LONG max)
+ {
+     return __MAX(min, __MIN(value, max));
+@@ -493,9 +577,7 @@ static void *EventThread( void *p_this )
+     vout_display_t *vd = p_event->vd;
+     MSG msg;
+     POINT old_mouse_pos = {0,0}, mouse_pos;
+-    POINT play_click_start = {0, 0};
+-    ULONGLONG play_click_deadline = 0;
+-    int64_t controller_click_serial = 0;
++    play_click_t play_click = {0};
+     int canc = vlc_savecancel ();
+ 
+     bool b_mouse_support = var_InheritBool( p_event->vd, "mouse-events" );
+@@ -571,27 +653,27 @@ static void *EventThread( void *p_this )
+             UpdateCursorMoved( p_event );
+         }
+ 
+-        /* Any new gesture invalidates a pending click before other handlers run. */
+-        if( msg.message == WM_LBUTTONDOWN || msg.message == WM_LBUTTONDBLCLK ||
++        /* A separate gesture supersedes the first click before other handlers run. */
++        if( msg.message == WM_LBUTTONDOWN ||
+             msg.message == WM_RBUTTONDOWN || msg.message == WM_MBUTTONDOWN ||
+             msg.message == WM_MOUSEWHEEL || msg.message == WM_MOUSEHWHEEL ||
+             msg.message == WM_KEYDOWN || msg.message == WM_SYSKEYDOWN )
+         {
+-            if( play_click_deadline )
+-            {
+-                KillTimer( p_event->hwnd, VOUT_PLAY_CLICK_TIMER );
+-                play_click_deadline = 0;
+-            }
++            ForgetPlayClick( p_event->hwnd, &play_click );
+             p_event->play_click_pressed = false;
+         }
+         if (HandleInspectionGesture(p_event, &msg))
++        {
++            if( msg.message == WM_LBUTTONDBLCLK )
++                ForgetPlayClick( p_event->hwnd, &play_click );
+             continue;
++        }
+ 
+         /* */
+         switch( msg.message )
+         {
+         case WM_MOUSEMOVE:
+-            if( p_event->play_click_pressed && IsPlayClickDrag( play_click_start, msg.pt ) )
++            if( p_event->play_click_pressed && IsPlayClickDrag( play_click.pressed_at, msg.pt ) )
+                 p_event->play_click_pressed = false;
+ 
+             vlc_mutex_lock( &p_event->lock );
+@@ -621,30 +703,25 @@ static void *EventThread( void *p_this )
+             if( !(msg.wParam & (MK_CONTROL | MK_SHIFT | MK_MBUTTON | MK_RBUTTON)) &&
+                 !(GetKeyState( VK_MENU ) & 0x8000) && CanPlayClick( vd ) )
+             {
+-                controller_click_serial = var_GetInteger( vd->obj.libvlc,
+-                                                           "fullscreen-control-click-serial" );
+-                play_click_start = msg.pt;
++                play_click.controller_serial = var_GetInteger( vd->obj.libvlc,
++                                                               "fullscreen-control-click-serial" );
++                play_click.pressed_at = msg.pt;
+                 p_event->play_click_pressed = true;
+             }
+             MousePressed( p_event, msg.hwnd, MOUSE_BUTTON_LEFT );
+             break;
+         case WM_LBUTTONUP:
+         {
+-            const bool play_click = p_event->play_click_pressed &&
+-                                    !IsPlayClickDrag( play_click_start, msg.pt ) &&
+-                                    CanPlayClick( vd );
++            const bool clicked = p_event->play_click_pressed &&
++                                 !IsPlayClickDrag( play_click.pressed_at, msg.pt );
+             p_event->play_click_pressed = false;
+             MouseReleased( p_event, MOUSE_BUTTON_LEFT );
+-            if( play_click )
+-            {
+-                const UINT delay = GetDoubleClickTime();
+-                const ULONGLONG deadline = GetTickCount64() + delay;
+-                if( SetTimer( p_event->hwnd, VOUT_PLAY_CLICK_TIMER, delay, NULL ) )
+-                    play_click_deadline = deadline;
+-            }
++            if( clicked )
++                PlayClick( vd, p_event->hwnd, msg.pt, &play_click );
+             break;
+         }
+         case WM_LBUTTONDBLCLK:
++            UndoPlayClick( vd, p_event->hwnd, &play_click );
+             vout_display_SendEventMouseDoubleClick(vd);
+             break;
+ 
+@@ -758,21 +835,8 @@ static void *EventThread( void *p_this )
+         case WM_TIMER:
+             if( msg.hwnd == p_event->hwnd && msg.wParam == VOUT_PLAY_CLICK_TIMER )
+             {
+-                if( !play_click_deadline || GetTickCount64() < play_click_deadline )
+-                    break;
+-
+-                KillTimer( msg.hwnd, VOUT_PLAY_CLICK_TIMER );
+-                play_click_deadline = 0;
+-
+-                POINT cursor;
+-                if( !GetCursorPos( &cursor ) )
+-                    break;
+-                const HWND target = WindowFromPoint( cursor );
+-                if( (target == msg.hwnd || IsChild( msg.hwnd, target )) &&
+-                    CanPlayClick( vd ) &&
+-                    var_GetInteger( vd->obj.libvlc, "fullscreen-control-click-serial" ) ==
+-                        controller_click_serial )
+-                    var_SetInteger( vd->obj.libvlc, "key-action", ACTIONID_PLAY_PAUSE );
++                if( GetTickCount64() >= play_click.expires )
++                    ForgetPlayClick( msg.hwnd, &play_click );
+                 break;
+             }
+             /* fall through: dispatch other window timers to their callbacks */
+@@ -788,6 +852,8 @@ static void *EventThread( void *p_this )
+ 
+     } /* End Main loop */
+ 
++    ForgetPlayClick( p_event->hwnd, &play_click );
++
+     /* Check for WM_QUIT if we created the window */
+     if( !p_event->hparent && msg.message == WM_QUIT )
+     {
+diff --git a/src/libvlccore.sym b/src/libvlccore.sym
+index a15ba0d..5b4a95a 100644
+--- a/src/libvlccore.sym
++++ b/src/libvlccore.sym
+@@ -712,6 +712,7 @@ vout_PutSubpicture
+ vout_RegisterSubpictureChannel
+ vout_FlushSubpictureChannel
+ vout_GetSnapshot
++vout_HoldInput
+ vout_OSDIcon
+ vout_OSDMessage
+ vout_OSDEpg
+diff --git a/src/video_output/video_output.c b/src/video_output/video_output.c
+index f132153..ed641b5 100644
+--- a/src/video_output/video_output.c
++++ b/src/video_output/video_output.c
+@@ -113,6 +113,36 @@ static bool VideoFormatIsCropArEqual(video_format_t *dst,
+            dst->i_visible_height == src->i_visible_height;
+ }
+ 
++static void VoutChangeInput(vout_thread_t *vout, vlc_object_t *input)
++{
++    vlc_object_t *previous = vout->p->input;
++    if (previous == input)
++        return;
++
++    if (previous != NULL) {
++        vlc_mutex_lock(&vout->p->spu_lock);
++        vout->p->input = NULL;
++        vlc_mutex_unlock(&vout->p->spu_lock);
++        spu_Attach(vout->p->spu, previous, false);
++    }
++    if (input != NULL) {
++        spu_Attach(vout->p->spu, input, true);
++        vlc_mutex_lock(&vout->p->spu_lock);
++        vout->p->input = input;
++        vlc_mutex_unlock(&vout->p->spu_lock);
++    }
++}
++
++input_thread_t *vout_HoldInput(vout_thread_t *vout)
++{
++    vlc_mutex_lock(&vout->p->spu_lock);
++    vlc_object_t *input = vout->p->input;
++    if (input != NULL)
++        vlc_object_hold(input);
++    vlc_mutex_unlock(&vout->p->spu_lock);
++    return (input_thread_t *)input;
++}
++
+ static vout_thread_t *VoutCreate(vlc_object_t *object,
+                                  const vout_configuration_t *cfg)
+ {
+@@ -134,6 +164,7 @@ static vout_thread_t *VoutCreate(vlc_object_t *object,
+ 
+     vout->p->original = original;
+     vout->p->dpb_size = cfg->dpb_size;
++    vout->p->input = NULL;
+ 
+     vout_control_Init(&vout->p->control);
+     vout_control_PushVoid(&vout->p->control, VOUT_CONTROL_INIT);
+@@ -210,9 +241,7 @@ static vout_thread_t *VoutCreate(vlc_object_t *object,
+         return NULL;
+     }
+ 
+-    vout->p->input = cfg->input;
+-    if (vout->p->input)
+-        spu_Attach(vout->p->spu, vout->p->input, true);
++    VoutChangeInput(vout, cfg->input);
+ 
+     return vout;
+ }
+@@ -234,11 +263,7 @@ vout_thread_t *vout_Request(vlc_object_t *object,
+ #ifdef _WIN32
+             var_TriggerCallback(vout, "video-inspection-reset");
+ #endif
+-            if (vout->p->input)
+-                spu_Attach(vout->p->spu, vout->p->input, false);
+-            vout->p->input = cfg->input;
+-            if (vout->p->input)
+-                spu_Attach(vout->p->spu, vout->p->input, true);
++            VoutChangeInput(vout, cfg->input);
+         }
+ 
+         if (cfg->change_fmt) {
+@@ -266,8 +291,7 @@ void vout_Close(vout_thread_t *vout)
+ {
+     assert(vout);
+ 
+-    if (vout->p->input)
+-        spu_Attach(vout->p->spu, vout->p->input, false);
++    VoutChangeInput(vout, NULL);
+ 
+     vout_snapshot_End(&vout->p->snapshot);
+ 

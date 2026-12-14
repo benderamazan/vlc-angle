@@ -1,0 +1,192 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Codex <codex@openai.com>
+Date: Sat, 12 Dec 2026 12:19:00 +0100
+Subject: [PATCH] win32: toggle Ultra and Ultra+ with middle clicks on the
+ video
+
+Use completed middle clicks for enhancement without toggling fullscreen controls. Preserve raw gesture callbacks, cancel on drags and capture loss, and distinguish mouse clicks from Q taps. Leave DVD menus and playback controls alone.
+---
+ include/vlc_actions.h               |  1 +
+ modules/gui/qt/menus.cpp            |  9 ++++--
+ modules/video_output/win32/events.c | 44 ++++++++++++++++++++++++-----
+ src/video_output/event.h            |  6 ++++
+ 4 files changed, 51 insertions(+), 9 deletions(-)
+
+diff --git a/include/vlc_actions.h b/include/vlc_actions.h
+index 37b5a22..af8657c 100644
+--- a/include/vlc_actions.h
++++ b/include/vlc_actions.h
+@@ -281,6 +281,7 @@ typedef enum vlc_action_id {
+     ACTIONID_VIEW_ULTRA,
+     ACTIONID_VIEW_ULTRA_PLUS,
+     ACTIONID_VIEW_ULTRA_STANDARD, /* explicit menu selection, not a key tap */
++    ACTIONID_VIEW_ULTRA_CLICK, /* completed middle click on a video */
+ 
+ } vlc_action_id_t;
+ 
+diff --git a/modules/gui/qt/menus.cpp b/modules/gui/qt/menus.cpp
+index ac06163..6caddf8 100644
+--- a/modules/gui/qt/menus.cpp
++++ b/modules/gui/qt/menus.cpp
+@@ -742,8 +742,13 @@ static void addVideoViewEntries( intf_thread_t *p_intf, QMenu *menu )
+     QString plus = viewKey( "view-ultra-plus" );
+     if( plus.isEmpty() && !standard.isEmpty() )
+         plus = qtr( "Double-tap %1" ).arg( standard );
+-    addEnhancement( "view-ultra", qtr( "Ultra video enhancement" ), standard, ACTIONID_VIEW_ULTRA_STANDARD );
+-    addEnhancement( "view-ultra-plus", qtr( "Ultra+ video enhancement" ), plus, ACTIONID_VIEW_ULTRA_PLUS );
++    auto mouseHint = []( const QString &key, const QString &click ) -> QString {
++        return key.isEmpty() ? click : qtr( "%1 or %2" ).arg( key, click );
++    };
++    addEnhancement( "view-ultra", qtr( "Ultra video enhancement" ),
++                    mouseHint( standard, qtr( "Middle click" ) ), ACTIONID_VIEW_ULTRA_STANDARD );
++    addEnhancement( "view-ultra-plus", qtr( "Ultra+ video enhancement" ),
++                    mouseHint( plus, qtr( "Double middle click" ) ), ACTIONID_VIEW_ULTRA_PLUS );
+ }
+ #endif
+ 
+diff --git a/modules/video_output/win32/events.c b/modules/video_output/win32/events.c
+index 2b83c83..3bee673 100644
+--- a/modules/video_output/win32/events.c
++++ b/modules/video_output/win32/events.c
+@@ -67,6 +67,7 @@ struct inspection
+     input_item_t *item;
+     video_inspection_t view;
+     vlc_tick_t ultra_tap; /* per-output gesture, never saved with a clip */
++    bool ultra_mouse;
+     float default_exposure;
+     enum inspection_drag drag;
+     bool captured; /* only accessed by the window thread */
+@@ -104,6 +105,8 @@ struct event_thread_t
+     HCURSOR cursor_empty;
+     unsigned button_pressed;
+     bool play_click_pressed;
++    bool middle_pressed;
++    POINT middle_origin;
+     vlc_tick_t hide_timeout;
+     vlc_tick_t last_moved;
+     struct inspection inspection;
+@@ -561,21 +564,27 @@ static int ViewCommand(vlc_object_t *vout, const char *name, vlc_value_t old,
+             }
+             break;
+         case ACTIONID_VIEW_ULTRA:
++        case ACTIONID_VIEW_ULTRA_CLICK:
+         case ACTIONID_VIEW_ULTRA_STANDARD:
+         case ACTIONID_VIEW_ULTRA_PLUS:
+         {
+             const bool supported = var_Type(vout, "video-view-ultra-plus") == VLC_VAR_BOOL;
+             bool plus = value.i_int == ACTIONID_VIEW_ULTRA_PLUS;
+-            if (value.i_int == ACTIONID_VIEW_ULTRA && supported)
++            const bool mouse = value.i_int == ACTIONID_VIEW_ULTRA_CLICK;
++            if ((value.i_int == ACTIONID_VIEW_ULTRA || mouse) && supported)
+             {
+                 /* React to the first tap immediately. A pair is consumed once.
+                  * A third tap must turn Ultra+ off, even inside the interval. */
+                 const vlc_tick_t now = mdate();
+                 if (view->enhancement == INSPECTION_ULTRA_PLUS ||
+-                    (last_tap != VLC_TICK_INVALID && now - last_tap <= CLOCK_FREQ * 2 / 5))
++                    (last_tap != VLC_TICK_INVALID && inspection->ultra_mouse == mouse &&
++                     now - last_tap <= CLOCK_FREQ * 2 / 5))
+                     plus = true;
+                 else
++                {
++                    inspection->ultra_mouse = mouse;
+                     inspection->ultra_tap = now;
++                }
+             }
+             if (plus && !supported)
+             {
+@@ -1060,11 +1069,12 @@ static void *EventThread( void *p_this )
+         /* A separate gesture supersedes the first click before other handlers run. */
+         if( msg.message == WM_LBUTTONDOWN ||
+             msg.message == WM_RBUTTONDOWN || msg.message == WM_MBUTTONDOWN ||
+-            msg.message == WM_MOUSEWHEEL || msg.message == WM_MOUSEHWHEEL ||
++            msg.message == WM_MBUTTONDBLCLK || msg.message == WM_MOUSEWHEEL || msg.message == WM_MOUSEHWHEEL ||
+             msg.message == WM_KEYDOWN || msg.message == WM_SYSKEYDOWN )
+         {
+             ForgetPlayClick( p_event->hwnd, &play_click );
+             p_event->play_click_pressed = false;
++            p_event->middle_pressed = false;
+         }
+         /* Cancel before inspection can consume a drag, or before a
+          * fractional wheel delta has accumulated a full notch. */
+@@ -1091,7 +1101,7 @@ static void *EventThread( void *p_this )
+         else if (down || msg.message == WM_MOUSEWHEEL || msg.message == WM_MOUSEHWHEEL ||
+                  msg.message == WM_LBUTTONDOWN || msg.message == WM_LBUTTONDBLCLK ||
+                  msg.message == WM_RBUTTONDOWN || msg.message == WM_MBUTTONDOWN ||
+-                 msg.message == WM_XBUTTONDOWN)
++                 msg.message == WM_MBUTTONDBLCLK || msg.message == WM_XBUTTONDOWN)
+             phase = VLC_VIEW_CANCEL;
+         if (phase)
+             var_SetInteger(vd->obj.libvlc, "view-modifier", phase);
+@@ -1106,6 +1116,8 @@ static void *EventThread( void *p_this )
+         switch( msg.message )
+         {
+         case WM_MOUSEMOVE:
++            if( p_event->middle_pressed && IsPlayClickDrag( p_event->middle_origin, msg.pt ) )
++                p_event->middle_pressed = false;
+             if( p_event->play_click_pressed && IsPlayClickDrag( play_click.pressed_at, msg.pt ) )
+                 p_event->play_click_pressed = false;
+             SendVideoMousePosition( p_event, &msg );
+@@ -1144,14 +1156,31 @@ static void *EventThread( void *p_this )
+             break;
+ 
+         case WM_MBUTTONDOWN:
++        case WM_MBUTTONDBLCLK: /* Windows replaces the second down with this. */
++            p_event->middle_origin = msg.pt;
++            p_event->middle_pressed = !p_event->use_desktop &&
++                !(msg.wParam & (MK_CONTROL | MK_SHIFT | MK_LBUTTON | MK_RBUTTON)) &&
++                !(GetKeyState(VK_MENU) & 0x8000) &&
++                !var_GetBool(vd->obj.parent, "dvd-menu-domain") &&
++                var_Type(vd->obj.parent, "video-view-command");
+             MousePressed( p_event, msg.hwnd, MOUSE_BUTTON_CENTER );
+             break;
+         case WM_MBUTTONUP:
++        {
++            const bool clicked = p_event->middle_pressed &&
++                !(msg.wParam & (MK_CONTROL | MK_SHIFT | MK_LBUTTON | MK_RBUTTON)) &&
++                !(GetKeyState(VK_MENU) & 0x8000) &&
++                !IsPlayClickDrag(p_event->middle_origin, msg.pt);
++            p_event->middle_pressed = false;
+             MouseReleased( p_event, MOUSE_BUTTON_CENTER );
++            if (clicked)
++            {
++                const HWND target = WindowFromPoint(msg.pt);
++                if (target == p_event->hwnd || IsChild(p_event->hwnd, target))
++                    var_SetInteger(vd->obj.parent, "video-view-command", ACTIONID_VIEW_ULTRA_CLICK);
++            }
+             break;
+-        case WM_MBUTTONDBLCLK:
+-            MousePressed( p_event, msg.hwnd, MOUSE_BUTTON_CENTER );
+-            break;
++        }
+ 
+         case WM_RBUTTONDOWN:
+             MousePressed( p_event, msg.hwnd, MOUSE_BUTTON_RIGHT );
+@@ -1872,6 +1901,7 @@ static long FAR PASCAL WinVoutEventProc( HWND hwnd, UINT message,
+     if( message == WM_CAPTURECHANGED )
+     {
+         p_event->play_click_pressed = false;
++        p_event->middle_pressed = false;
+         CancelInspectionDrag(p_event);
+         for( int button = 0; p_event->button_pressed; button++ )
+         {
+diff --git a/src/video_output/event.h b/src/video_output/event.h
+index ac40ef3..01a86d2 100644
+--- a/src/video_output/event.h
++++ b/src/video_output/event.h
+@@ -77,6 +77,12 @@ static inline void vout_SendEventMousePressed(vout_thread_t *vout, int button)
+         return;
+     }
+     case MOUSE_BUTTON_CENTER:
++#ifdef _WIN32
++        /* The Windows video surface distinguishes a click from a drag
++         * on release. Keep publishing raw button state for gesture users. */
++        if (var_Type(vout, "video-view-command") && !var_GetBool(vout, "dvd-menu-domain"))
++            return;
++#endif
+         var_ToggleBool(vout->obj.libvlc, "intf-toggle-fscontrol");
+         return;
+     case MOUSE_BUTTON_RIGHT:
+-- 
+2.56.1
+

@@ -1,0 +1,306 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Codex <codex@openai.com>
+Date: Sat, 12 Dec 2026 11:48:49 +0100
+Subject: [PATCH 75/75] direct3d11: add single-pass Ultra+ with separate colour
+ noise and luma detail control
+
+Keep the original Ultra shader available. Cache a second optional shader that smooths flat areas over a wider neighbourhood, protects fine ridges, and limits luma sharpening to the local signal range. No temporal history or intermediate textures are required.
+---
+ modules/video_output/win32/d3d11_shaders.c | 98 ++++++++++++++++++++--
+ modules/video_output/win32/d3d11_shaders.h |  2 +-
+ modules/video_output/win32/direct3d11.c    | 83 ++++++++++++------
+ 3 files changed, 148 insertions(+), 35 deletions(-)
+
+diff --git a/modules/video_output/win32/d3d11_shaders.c b/modules/video_output/win32/d3d11_shaders.c
+index 818ef7d..2366f84 100644
+--- a/modules/video_output/win32/d3d11_shaders.c
++++ b/modules/video_output/win32/d3d11_shaders.c
+@@ -54,12 +54,14 @@ const float ST2084_c3 = (2392.0 / 4096.0) * 32.0;\n"
+ /* The optional filter works in the input's RGB space, before tone mapping
+  * and exposure. Use source-pixel steps so a magnified DVD is denoised at
+  * its true resolution. Never sample padding or pixels outside the crop. */
+-static const char ultraFilter[] =
++static const char ultraSampling[] =
+     "float3 readRGB(float3 pos, float2 offset) {\n"
+     "    pos.xy = clamp(pos.xy + offset, Bounds.xy, Bounds.zw);\n"
+     "    float4 tex = sampleTexture(SamplerStates[0], pos);\n"
+     "    return max(mul(mul(tex, WhitePoint), Colorspace).rgb, 0);\n"
+-    "}\n"
++    "}\n";
++
++static const char ultraFilter[] =
+     "float4 weighted(float3 centre, float3 tap) {\n"
+     "    float3 delta = tap - centre;\n"
+     "    float w = saturate(1.0 - 22.0 * dot(delta, delta));\n"
+@@ -92,6 +94,81 @@ static const char ultraFilter[] =
+     "    return clamp(result + edge * clamp(0.15 * detail, -0.02, 0.02), lo, hi);\n"
+     "}\n";
+ 
++/* Single-pass enhancement of the current picture only. No history or
++ * extra render target to invalidate on a seek, a cut or a DVD transition. */
++static const char ultraPlusFilter[] =
++    "float luma(float3 rgb) {\n"
++    "    return dot(rgb, float3(0.25, 0.50, 0.25));\n"
++    "}\n"
++    "float4 accumulateTap(float3 c, float3 p) {\n"
++    "    float3 delta = p - c;\n"
++    "    float y = luma(delta);\n"
++    "    float3 chroma = delta - y;\n"
++    "    float w = saturate(1.0 - 43.0*y*y - 23.0*dot(chroma,chroma));\n"
++    "    return float4(p,1.0) * w;\n"
++    "}\n"
++    /* Require the curvature to have the same sign in three parallel
++     * slices. This keeps thin features that a gradient alone would miss. */
++    "float repeatedLine(float3 d) {\n"
++    "    return max(0.0, max(min(d.x,min(d.y,d.z)), -max(d.x,max(d.y,d.z))));\n"
++    "}\n"
++    "float3 cleanVideoPlus(float3 pos) {\n"
++    "    float2 footprint = fwidth(pos.xy) / Texel;\n"
++    "    pos.xy = clamp(pos.xy, Bounds.xy, Bounds.zw);\n"
++    "    float2 stepUV = Texel * clamp(0.45 * footprint, 1.0, 2.0);\n"
++    "    float2 dx = float2(stepUV.x,0), dy = float2(0,stepUV.y);\n"
++    "    float3 c = readRGB(pos,float2(0,0));\n"
++    "    float3 l = readRGB(pos,-dx), r = readRGB(pos,dx);\n"
++    "    float3 t = readRGB(pos,-dy), b = readRGB(pos,dy);\n"
++    "    float3 tl = readRGB(pos,-dx-dy), tr = readRGB(pos,dx-dy);\n"
++    "    float3 bl = readRGB(pos,-dx+dy), br = readRGB(pos,dx+dy);\n"
++    /* A wider spatial kernel with separate colour and luma distances.
++     * Range rejection keeps strong edges out of the local estimate. */
++    "    float4 support = float4(c,1.0) + accumulateTap(c,l) + accumulateTap(c,r)\n"
++    "                   + accumulateTap(c,t) + accumulateTap(c,b);\n"
++    "    support += 0.90 * (accumulateTap(c,tl) + accumulateTap(c,tr)\n"
++    "                     + accumulateTap(c,bl) + accumulateTap(c,br));\n"
++    "    support += 0.88 * (accumulateTap(c,readRGB(pos, 1.85*dx))\n"
++    "                     + accumulateTap(c,readRGB(pos,-1.85*dx))\n"
++    "                     + accumulateTap(c,readRGB(pos, 1.85*dy))\n"
++    "                     + accumulateTap(c,readRGB(pos,-1.85*dy)));\n"
++    "    float3 filtered = support.rgb / support.a;\n"
++    "    float3 row0 = float3(luma(tl),luma(t),luma(tr));\n"
++    "    float3 row1 = float3(luma(l), luma(c),luma(r));\n"
++    "    float3 row2 = float3(luma(bl),luma(b),luma(br));\n"
++    "    float3 avg = 0.25 * (row0 + 2.0*row1 + row2);\n"
++    "    float2 grad = float2(avg.z - avg.x, luma(row2-row0));\n"
++    "    float g2 = dot(grad,grad);\n"
++    "    float3 second = float3(1.0,-2.0,1.0);\n"
++    "    float ridge = max(repeatedLine(row0 - 2.0*row1 + row2),\n"
++    "                      repeatedLine(float3(dot(row0,second),dot(row1,second),dot(row2,second))));\n"
++    "    float textureMask = smoothstep(0.00185,0.0063,max(g2,ridge*ridge));\n"
++    /* Smooth parallel to contours, especially on enlarged diagonals. */
++    "    float2 tangent = float2(-grad.y,grad.x)*rsqrt(max(g2,0.00001));\n"
++    "    float2 offset = 0.68 * stepUV * tangent;\n"
++    "    float3 along = 0.5 * (readRGB(pos,-offset) + readRGB(pos,offset));\n"
++    "    float diagonal = 2.0*abs(tangent.x*tangent.y);\n"
++    "    float contrast = luma(along-c);\n"
++    "    float smoothEdge = smoothstep(0.0009,0.0075,g2) * (0.46 + 0.14*diagonal)\n"
++    "                     / (1.0 + 163.0*contrast*contrast);\n"
++    "    float3 guided = lerp(c,along,smoothEdge);\n"
++    /* Preserve more luma texture than chroma noise. Keep sharpening
++     * small and luminance-only, with a final bound from real samples. */
++    "    float3 residual = guided - filtered;\n"
++    "    float dySignal = luma(residual);\n"
++    "    float3 dc = residual - dySignal;\n"
++    "    float colorMask = smoothstep(0.0026,0.018,dot(dc,dc));\n"
++    "    float3 result = filtered + dySignal * (0.01 + 0.90*textureMask)\n"
++    "                  + dc * max(0.48*textureMask,colorMask);\n"
++    "    float upscale = saturate(1.0 - max(footprint.x,footprint.y));\n"
++    "    float detail = luma(guided - 0.25*(l+r+t+b));\n"
++    "    float sharpening = textureMask * (0.225 + 0.18*upscale) * (1.0-smoothEdge);\n"
++    "    result += clamp(sharpening * detail,-0.018,0.018);\n"
++    "    float3 lo = min(c,min(min(l,r),min(t,b)));\n"
++    "    float3 hi = max(c,max(max(l,r),max(t,b)));\n"
++    "    return clamp(result,lo,hi);\n"
++    "}\n";
++
+ static const char* globPixelShaderDefault = "\
+   cbuffer PS_CONSTANT_BUFFER : register(b0)\n\
+   {\n\
+@@ -166,7 +243,7 @@ static const char* globPixelShaderDefault = "\
+       %s /* sampling routine in sample */\n\
+       return sample;\n\
+   }\n\
+-  %s\n\
++  %s%s\n\
+   \n\
+   float4 main( PS_INPUT In ) : SV_TARGET\n\
+   {\n\
+@@ -540,10 +617,17 @@ HRESULT D3D11_CompilePixelShader(vlc_object_t *o, d3d11_handle_t *hd3d, bool leg
+         }
+     }
+ 
+-    const char *filter = effect == D3D11_EFFECT_ULTRA ? ultraFilter : "";
+-    const char *apply = effect == D3D11_EFFECT_ULTRA ? "rgba.rgb = cleanVideo(In.Texture, rgba.rgb);" : "";
++    const char *sampling = "", *filter = "", *apply = "";
++    if (effect == D3D11_EFFECT_ULTRA || effect == D3D11_EFFECT_ULTRA_PLUS)
++    {
++        const bool plus = effect == D3D11_EFFECT_ULTRA_PLUS;
++        sampling = ultraSampling;
++        filter = plus ? ultraPlusFilter : ultraFilter;
++        apply = plus ? "rgba.rgb = cleanVideoPlus(In.Texture);" :
++                       "rgba.rgb = cleanVideo(In.Texture, rgba.rgb);";
++    }
+     char *shader = malloc(strlen(globPixelShaderDefault) + 32 + strlen(psz_sampler) +
+-                          strlen(filter) + strlen(apply) +
++                          strlen(sampling) + strlen(filter) + strlen(apply) +
+                           strlen(psz_src_transform) + strlen(psz_primaries_transform) + strlen(psz_display_transform) +
+                           strlen(psz_exposure) + strlen(psz_tone_mapping) + strlen(psz_adjust_range));
+     if (!shader)
+@@ -553,7 +637,7 @@ HRESULT D3D11_CompilePixelShader(vlc_object_t *o, d3d11_handle_t *hd3d, bool leg
+         return E_OUTOFMEMORY;
+     }
+     sprintf(shader, globPixelShaderDefault, legacy_shader ? "" : "Array", psz_src_transform, psz_exposure,
+-            psz_display_transform, psz_primaries_transform, psz_tone_mapping, psz_adjust_range, psz_sampler, filter, apply);
++            psz_display_transform, psz_primaries_transform, psz_tone_mapping, psz_adjust_range, psz_sampler, sampling, filter, apply);
+     if (var_InheritInteger(o, "verbose") >= 4)
+         msg_Dbg(o, "shader %s", shader);
+ #ifndef NDEBUG
+diff --git a/modules/video_output/win32/d3d11_shaders.h b/modules/video_output/win32/d3d11_shaders.h
+index 4644c4b..c9f8e4e 100644
+--- a/modules/video_output/win32/d3d11_shaders.h
++++ b/modules/video_output/win32/d3d11_shaders.h
+@@ -87,7 +87,7 @@ ID3DBlob* D3D11_CompileShader(vlc_object_t *, const d3d11_handle_t *, const d3d1
+ bool IsRGBShader(const d3d_format_t *);
+ 
+ enum d3d11_effect {
+-    D3D11_EFFECT_NONE, D3D11_EFFECT_EXPOSURE, D3D11_EFFECT_ULTRA
++    D3D11_EFFECT_NONE, D3D11_EFFECT_EXPOSURE, D3D11_EFFECT_ULTRA, D3D11_EFFECT_ULTRA_PLUS
+ };
+ 
+ HRESULT D3D11_CompilePixelShader(vlc_object_t *, d3d11_handle_t *, bool legacy_shader,
+diff --git a/modules/video_output/win32/direct3d11.c b/modules/video_output/win32/direct3d11.c
+index d5a7ad3..bb190e1 100644
+--- a/modules/video_output/win32/direct3d11.c
++++ b/modules/video_output/win32/direct3d11.c
+@@ -175,8 +175,11 @@ struct vout_display_sys_t
+     bool                     pixel_shader_legacy;
+     ID3D11PixelShader        *exposureShader;
+     bool                     exposure_control;
+-    ID3D11PixelShader        *ultraShader;
+-    bool                     ultra_attempted;
++    struct {
++        ID3D11PixelShader *shader;
++        bool attempted;
++    } enhancement[2]; /* Ultra, Ultra+ */
++    bool                     ultra_plus_control;
+ 
+     // SPU
+     vlc_fourcc_t             pSubpictureChromas[2];
+@@ -389,7 +392,13 @@ static int Open(vlc_object_t *object)
+     }
+ #if !VLC_WINSTORE_APP
+     if (!external_device && !sys->scaleProc && !sys->tonemapProc)
++    {
++        if (sys->d3d_dev.feature_level >= D3D_FEATURE_LEVEL_10_0 &&
++            vd->source.projection_mode == PROJECTION_MODE_RECTANGULAR &&
++            var_Create(vd->obj.parent, "video-view-ultra-plus", VLC_VAR_BOOL) == VLC_SUCCESS)
++            sys->ultra_plus_control = true;
+         EventThreadEnableInspection(sys->sys.event);
++    }
+ #endif
+     vd->pool    = Pool;
+     vd->prepare = Prepare;
+@@ -414,6 +423,8 @@ static void Close(vlc_object_t *object)
+         var_Destroy(vd->obj.parent, "d3d11-exposure");
+     Direct3D11Close(vd);
+     CommonClean(vd);
++    if (vd->sys->ultra_plus_control)
++        var_Destroy(vd->obj.parent, "video-view-ultra-plus");
+     Direct3D11Destroy(vd);
+     free(vd->sys);
+ }
+@@ -1122,6 +1133,36 @@ static void DrawInspectionSelection(vout_display_sys_t *sys)
+ }
+ #endif
+ 
++/* Compile on first use and keep the two programs separate. The plain
++ * display and subtitle programs are never replaced or recompiled. */
++static ID3D11PixelShader *GetEnhancementShader(vout_display_t *vd, bool plus)
++{
++    vout_display_sys_t *sys = vd->sys;
++    const unsigned slot = plus ? 1 : 0;
++    if (!sys->enhancement[slot].attempted)
++    {
++        const video_format_t *fmt = &sys->quad_fmt;
++        sys->enhancement[slot].attempted = true;
++        HRESULT hr = D3D11_CompilePixelShader(vd, &sys->hd3d, sys->pixel_shader_legacy, &sys->d3d_dev,
++                                              sys->picQuad.formatInfo, &sys->display, fmt->transfer,
++                                              fmt->primaries, fmt->b_color_range_full,
++                                              plus ? D3D11_EFFECT_ULTRA_PLUS : D3D11_EFFECT_ULTRA,
++                                              &sys->enhancement[slot].shader);
++        if (FAILED(hr))
++            msg_Warn(vd, "Ultra%s shader unavailable (hr=0x%lX)", plus ? "+" : "", hr);
++    }
++#if !VLC_WINSTORE_APP
++    if (!sys->enhancement[slot].shader)
++    {
++        if (plus)
++            EventThreadUltraPlusUnavailable(sys->sys.event);
++        else
++            EventThreadUltraUnavailable(sys->sys.event);
++    }
++#endif
++    return sys->enhancement[slot].shader;
++}
++
+ static void Prepare(vout_display_t *vd, picture_t *picture, subpicture_t *subpicture)
+ {
+     vout_display_sys_t *sys = vd->sys;
+@@ -1311,30 +1352,17 @@ static void Prepare(vout_display_t *vd, picture_t *picture, subpicture_t *subpic
+ 
+     ID3D11PixelShader *videoShader = sys->picQuad.d3dpixelShader;
+     const bool menu = var_GetBool(vd->obj.parent, "dvd-menu-domain");
+-    const bool ultra = !menu && var_GetBool(vd->obj.parent, "video-view-ultra");
++    ID3D11PixelShader *enhancement = NULL;
++    if (!menu && sys->ultra_plus_control && var_GetBool(vd->obj.parent, "video-view-ultra-plus"))
++        enhancement = GetEnhancementShader(vd, true);
++    if (!menu && !enhancement && var_GetBool(vd->obj.parent, "video-view-ultra"))
++        enhancement = GetEnhancementShader(vd, false);
+     float stops = sys->exposure_control && !menu ? var_GetFloat(vd->obj.parent, "d3d11-exposure") : 0.f;
+     if (!isfinite(stops))
+         stops = 0.f;
+-    if (ultra && !sys->ultra_attempted)
+-    {
+-        /* Compile lazily, once per device. Keep the normal path and SPU
+-         * shaders unchanged even if the adapter cannot run this filter. */
+-        const video_format_t *fmt = &sys->quad_fmt;
+-        sys->ultra_attempted = true;
+-        HRESULT hr = D3D11_CompilePixelShader(vd, &sys->hd3d, sys->pixel_shader_legacy, &sys->d3d_dev,
+-                                              sys->picQuad.formatInfo, &sys->display, fmt->transfer,
+-                                              fmt->primaries, fmt->b_color_range_full,
+-                                              D3D11_EFFECT_ULTRA, &sys->ultraShader);
+-        if (FAILED(hr))
+-            msg_Warn(vd, "Ultra shader unavailable (hr=0x%lX)", hr);
+-    }
+-#if !VLC_WINSTORE_APP
+-    if (ultra && !sys->ultraShader)
+-        EventThreadUltraUnavailable(sys->sys.event);
+-#endif
+-    if (ultra && sys->ultraShader && D3D11_UpdateQuadEffects(vd, &sys->d3d_dev,
+-                 &sys->picQuad, exp2f(stops), &sys->sys.rect_src_clipped))
+-        videoShader = sys->ultraShader;
++    if (enhancement && D3D11_UpdateQuadEffects(vd, &sys->d3d_dev, &sys->picQuad,
++                                               exp2f(stops), &sys->sys.rect_src_clipped))
++        videoShader = enhancement;
+     else if (stops != 0.f)
+     {
+         if (sys->exposureShader == NULL)
+@@ -2360,12 +2388,13 @@ static void Direct3D11DestroyResources(vout_display_t *vd)
+     Direct3D11DestroyPool(vd);
+ 
+     D3D11_ReleaseQuad(&sys->picQuad);
+-    if (sys->ultraShader)
++    for (unsigned i = 0; i < ARRAY_SIZE(sys->enhancement); ++i)
+     {
+-        ID3D11PixelShader_Release(sys->ultraShader);
+-        sys->ultraShader = NULL;
++        if (sys->enhancement[i].shader)
++            ID3D11PixelShader_Release(sys->enhancement[i].shader);
++        sys->enhancement[i].shader = NULL;
++        sys->enhancement[i].attempted = false;
+     }
+-    sys->ultra_attempted = false;
+     if (sys->exposureShader != NULL)
+     {
+         ID3D11PixelShader_Release(sys->exposureShader);
+-- 
+2.56.1
+

@@ -1,0 +1,622 @@
+From 096fa273ac6e2531d83a4eb795d139d055b93523 Mon Sep 17 00:00:00 2001
+From: Codex <codex@openai.com>
+Date: Fri, 11 Dec 2026 14:54:22 +0100
+Subject: [PATCH 05/12] qt: navigate fullscreen folders and resume individual
+ files
+
+---
+ .../gui/qt/components/simple_preferences.cpp  |  1 +
+ modules/gui/qt/input_manager.cpp              | 91 +++++++++++------
+ modules/gui/qt/input_manager.hpp              |  8 +-
+ modules/gui/qt/main_interface.cpp             | 99 ++++++++++++++++++-
+ modules/gui/qt/main_interface.hpp             |  7 ++
+ modules/gui/qt/qt.cpp                         | 22 ++++-
+ modules/gui/qt/recents.cpp                    | 45 ++++++---
+ modules/gui/qt/recents.hpp                    |  5 +-
+ modules/gui/qt/ui/sprefs_interface.ui         | 14 +++
+ src/input/input.c                             |  6 ++
+ src/input/var.c                               |  1 +
+ 11 files changed, 246 insertions(+), 53 deletions(-)
+
+diff --git a/modules/gui/qt/components/simple_preferences.cpp b/modules/gui/qt/components/simple_preferences.cpp
+index fe5b6ed..411d630 100644
+--- a/modules/gui/qt/components/simple_preferences.cpp
++++ b/modules/gui/qt/components/simple_preferences.cpp
+@@ -891,6 +891,7 @@ SPrefsPanel::SPrefsPanel( intf_thread_t *_p_intf, QWidget *_parent,
+             ui.recentlyPlayedFilters->setEnabled( false );
+             CONFIG_BOOL( "qt-recentplay", saveRecentlyPlayed );
+             CONFIG_GENERIC( "qt-continue", IntegerList, ui.continuePlaybackLabel, continuePlaybackComboBox );
++            CONFIG_GENERIC( "qt-fullscreen-folder-order", IntegerList, ui.fullscreenFolderOrderLabel, fullscreenFolderOrder );
+             CONFIG_GENERIC( "qt-recentplay-filter", String, ui.filterLabel,
+                     recentlyPlayedFilters );
+             CONFIG_GENERIC( "qt-auto-raise", IntegerList, ui.autoRaiseLabel, autoRaiseComboBox );
+diff --git a/modules/gui/qt/input_manager.cpp b/modules/gui/qt/input_manager.cpp
+index f3f5e09..6ab2f70 100644
+--- a/modules/gui/qt/input_manager.cpp
++++ b/modules/gui/qt/input_manager.cpp
+@@ -114,37 +114,30 @@ void InputManager::setInput( input_thread_t *_p_input )
+         p_item = input_GetItem( p_input );
+         emit rateChanged( var_GetFloat( p_input, "rate" ) );
+ 
+-        /* Get Saved Time */
+         if( p_item->i_type == ITEM_TYPE_FILE )
+         {
+             char *uri = input_item_GetURI( p_item );
++            playbackMRL = qfu( uri );
++            free( uri );
++            RecentsMRL *recents = RecentsMRL::getInstance( p_intf );
++            if( !var_GetFloat( p_input, "run-time" ) &&
++                !var_GetFloat( p_input, "start-time" ) &&
++                !var_GetFloat( p_input, "stop-time" ) )
++                playbackKey = recents->playbackKey( playbackMRL );
++
++            restorePlaybackPosition();
+ 
+-            int i_time = RecentsMRL::getInstance( p_intf )->time( qfu(uri) );
+-            if( i_time > 0 && qfu( uri ) != lastURI &&
+-                    !var_GetFloat( p_input, "run-time" ) &&
+-                    !var_GetFloat( p_input, "start-time" ) &&
+-                    !var_GetFloat( p_input, "stop-time" ) )
+-            {
+-                emit resumePlayback( (int64_t)i_time * 1000 );
+-            }
+             playlist_Lock( THEPL );
+             // Add root items only
+             playlist_item_t* p_node = playlist_CurrentPlayingItem( THEPL );
+             if ( p_node != NULL && p_node->p_parent != NULL && p_node->p_parent->i_id == THEPL->p_playing->i_id )
+-            {
+-                // Save the latest URI to avoid asking to restore the
+-                // position on the same input file.
+-                lastURI = qfu( uri );
+-                RecentsMRL::getInstance( p_intf )->addRecent( lastURI );
+-            }
++                recents->addRecent( playbackMRL );
+             playlist_Unlock( THEPL );
+-            free( uri );
+         }
+     }
+     else
+     {
+         p_item = NULL;
+-        lastURI.clear();
+         assert( !p_input_vbi );
+         emit rateChanged( var_InheritFloat( p_intf, "rate" ) );
+     }
+@@ -158,19 +151,12 @@ void InputManager::delInput()
+     if( !p_input ) return;
+     msg_Dbg( p_intf, "IM: Deleting the input" );
+ 
+-    /* Save time / position */
+-    char *uri = input_item_GetURI( p_item );
+-    if( uri != NULL ) {
+-        float f_pos = var_GetFloat( p_input , "position" );
+-        int64_t i_time = -1;
+-
+-        if( f_pos >= 0.05f && f_pos <= 0.95f
+-         && var_GetInteger( p_input, "length" ) >= 60 * CLOCK_FREQ )
+-            i_time = var_GetInteger( p_input, "time");
+-
+-        RecentsMRL::getInstance( p_intf )->setTime( qfu(uri), i_time );
+-        free(uri);
+-    }
++    savePlaybackPosition( var_GetInteger( p_input, "time" ),
++                          var_GetInteger( p_input, "length" ) );
++    playbackReady = false;
++    playbackKey.clear();
++    playbackMRL.clear();
++    playbackPositionSaved.invalidate();
+ 
+     delCallbacks();
+     i_old_playing_status = END_S;
+@@ -428,11 +414,55 @@ static int VbiEvent( vlc_object_t *, const char *,
+ 
+ void InputManager::UpdatePosition()
+ {
++    restorePlaybackPosition();
++
+     /* Update position */
+     int64_t i_length = var_GetInteger(  p_input , "length" );
+     int64_t i_time = var_GetInteger(  p_input , "time");
+     float f_pos = var_GetFloat(  p_input , "position" );
+     emit positionUpdated( f_pos, i_time, i_length / CLOCK_FREQ );
++
++    if( playbackReady && playbackPositionSaved.hasExpired( 10000 ) )
++        savePlaybackPosition( i_time, i_length );
++}
++
++void InputManager::restorePlaybackPosition()
++{
++    if( playbackReady || playbackKey.isEmpty() )
++        return;
++
++    /* File URIs, including ISOs, can be opened by DVDnav. */
++    if( var_Type( p_input, "dvd-angle-next" ) != 0 )
++    {
++        playbackKey.clear();
++        return;
++    }
++
++    const int state = var_GetInteger( p_input, "state" );
++    const int64_t length = var_GetInteger( p_input, "length" );
++    if( ( state != PLAYING_S && state != PAUSE_S ) || length <= 0 ||
++        !var_GetBool( p_input, "can-seek" ) )
++        return;
++
++    playbackReady = true;
++    playbackPositionSaved.start();
++    const int64_t position = RecentsMRL::getInstance( p_intf )->playbackPosition( playbackKey, playbackMRL );
++    if( position > 0 && position < length )
++        emit resumePlayback( position );
++}
++
++void InputManager::savePlaybackPosition( int64_t time, int64_t duration )
++{
++    if( !playbackReady || duration <= 0 )
++        return;
++
++    if( var_GetBool( p_input, "playback-completed" ) )
++        time = 0;
++    else if( time <= 0 || time >= duration )
++        return;
++
++    RecentsMRL::getInstance( p_intf )->setPlaybackPosition( playbackKey, time, duration );
++    playbackPositionSaved.restart();
+ }
+ 
+ void InputManager::UpdateNavigation()
+@@ -486,6 +516,7 @@ void InputManager::UpdateStatus()
+         i_old_playing_status = state;
+         emit playingStatusChanged( state );
+     }
++    restorePlaybackPosition();
+ }
+ 
+ void InputManager::UpdateRate()
+diff --git a/modules/gui/qt/input_manager.hpp b/modules/gui/qt/input_manager.hpp
+index 6170e71..2d53b14 100644
+--- a/modules/gui/qt/input_manager.hpp
++++ b/modules/gui/qt/input_manager.hpp
+@@ -37,6 +37,7 @@
+ 
+ #include <QObject>
+ #include <QEvent>
++#include <QElapsedTimer>
+ class QSignalMapper;
+ 
+ enum { NORMAL,    /* loop: 0, repeat: 0 */
+@@ -151,7 +152,10 @@ private:
+     input_item_t   *p_item;
+     int             i_old_playing_status;
+     QString         oldName;
+-    QString         lastURI;
++    QString         playbackKey;
++    QString         playbackMRL;
++    bool            playbackReady = false;
++    QElapsedTimer   playbackPositionSaved;
+     QString         artUrl;
+     float           f_rate;
+     float           f_cache;
+@@ -182,6 +186,8 @@ private:
+     void UpdateEPG();
+ 
+     void setInput( input_thread_t * );
++    void restorePlaybackPosition();
++    void savePlaybackPosition( int64_t time, int64_t duration );
+ 
+ public slots:
+     void inputChangedHandler(); ///< Our controlled input changed
+diff --git a/modules/gui/qt/main_interface.cpp b/modules/gui/qt/main_interface.cpp
+index 8c725f5..5fe747a 100644
+--- a/modules/gui/qt/main_interface.cpp
++++ b/modules/gui/qt/main_interface.cpp
+@@ -47,6 +47,8 @@
+ #include "recents.hpp"                          // RecentItems when DnD
+ 
+ #include <QCloseEvent>
++#include <QCollator>
++#include <QFileInfo>
+ #include <QKeyEvent>
+ 
+ #include <QUrl>
+@@ -60,9 +62,8 @@
+ #include <QLabel>
+ #include <QStackedWidget>
+ #include <QScreen>
+-#ifdef _WIN32
+-#include <QFileInfo>
+-#endif
++
++#include <algorithm>
+ 
+ #ifndef QT_NO_STATUSBAR
+ # include <QStatusBar>
+@@ -91,6 +92,16 @@ static int IntfRaiseMainCB( vlc_object_t *p_this, const char *psz_variable,
+                            vlc_value_t old_val, vlc_value_t new_val,
+                            void *param );
+ 
++static int FolderNavigationCB( vlc_object_t *, const char *, vlc_value_t,
++                               vlc_value_t action, void *opaque )
++{
++    if( action.i_int == ACTIONID_NAV_LEFT || action.i_int == ACTIONID_NAV_RIGHT )
++        QMetaObject::invokeMethod( static_cast<MainInterface *>( opaque ),
++                                   "playAdjacentFolderFile", Qt::QueuedConnection,
++                                   Q_ARG( int, action.i_int == ACTIONID_NAV_LEFT ? -1 : 1 ) );
++    return VLC_SUCCESS;
++}
++
+ const QEvent::Type MainInterface::ToolbarsNeedRebuild =
+         (QEvent::Type)QEvent::registerEventType();
+ 
+@@ -249,6 +260,7 @@ MainInterface::MainInterface( intf_thread_t *_p_intf ) : QVLCMW( _p_intf )
+ 
+     /* Register callback for the intf-popupmenu variable */
+     var_AddCallback( p_intf->obj.libvlc, "intf-popupmenu", PopupMenuCB, p_intf );
++    var_AddCallback( p_intf->obj.libvlc, "key-action", FolderNavigationCB, this );
+ 
+ 
+     /* Final Sizing, restoration and placement of the interface */
+@@ -270,6 +282,8 @@ MainInterface::MainInterface( intf_thread_t *_p_intf ) : QVLCMW( _p_intf )
+ 
+ MainInterface::~MainInterface()
+ {
++    var_DelCallback( p_intf->obj.libvlc, "key-action", FolderNavigationCB, this );
++
+     /* Unsure we hide the videoWidget before destroying it */
+     if( stackCentralOldWidget == videoWidget )
+         showTab( bgWidget );
+@@ -392,6 +406,10 @@ void MainInterface::createResumePanel( QWidget *w )
+     connect( resumeTimer, &QTimer::timeout, this, &MainInterface::hideResumePanel );
+     connect( cancel, &QToolButton::clicked, this, &MainInterface::hideResumePanel );
+     connect( THEMIM->getIM(), &InputManager::resumePlayback, this, &MainInterface::showResumePanel );
++    connect( THEMIM->getIM(), &InputManager::playingStatusChanged, this, [this]( int state ) {
++        if( state == END_S )
++            hideResumePanel();
++    } );
+     BUTTONACT( ok, resumePlayback );
+ 
+     w->layout()->addWidget( resumePanel );
+@@ -1694,6 +1712,81 @@ void MainInterface::wheelEvent( QWheelEvent *e )
+     e->accept();
+ }
+ 
++void MainInterface::playAdjacentFolderFile( int direction )
++{
++    const int order = var_InheritInteger( p_intf, "qt-fullscreen-folder-order" );
++    if( order == FOLDER_NAVIGATION_DISABLED )
++        return;
++
++    input_thread_t *input = THEMIM->getInput();
++    if( !input || input_GetItem( input )->i_type != ITEM_TYPE_FILE ||
++        var_Type( input, "dvd-angle-next" ) != 0 )
++        return;
++
++    vout_thread_t *vout = input_GetVout( input );
++    if( !vout )
++        return;
++    const bool fullscreen = var_GetBool( vout, "fullscreen" );
++    vlc_object_release( vout );
++    if( !fullscreen )
++        return;
++
++    char *uri = input_item_GetURI( input_GetItem( input ) );
++    const QUrl currentUrl = QUrl::fromEncoded( QByteArray( uri ) );
++    free( uri );
++    if( !currentUrl.isLocalFile() )
++        return;
++
++    const QFileInfo current( currentUrl.toLocalFile() );
++    if( !current.isFile() )
++        return;
++
++    QStringList patterns = QStringLiteral( EXTENSIONS_VIDEO ).split( QLatin1Char( ';' ) );
++    patterns.removeOne( QStringLiteral( "*.iso" ) );
++    QFileInfoList files = current.dir().entryInfoList( patterns, QDir::Files | QDir::Readable, QDir::NoSort );
++    if( !files.contains( current ) )
++        files.append( current );
++
++    QCollator names;
++    names.setCaseSensitivity( Qt::CaseInsensitive );
++    names.setNumericMode( true );
++    std::sort( files.begin(), files.end(), [&names, order]( const QFileInfo &a, const QFileInfo &b ) {
++        if( order == FOLDER_BY_DATE && a.lastModified() != b.lastModified() )
++            return a.lastModified() < b.lastModified();
++        const int cmp = names.compare( a.fileName(), b.fileName() );
++        return cmp != 0 ? cmp < 0 : a.fileName() < b.fileName();
++    } );
++
++    const int target = files.indexOf( current ) + direction;
++    if( target < 0 || target >= files.size() )
++        return;
++    const QString targetMrl = toURI( files.at( target ).absoluteFilePath() );
++    if( targetMrl.isEmpty() )
++        return;
++
++    var_SetBool( THEPL, "fullscreen", true );
++    {
++        const QByteArray targetUri = targetMrl.toUtf8();
++        vlc_playlist_locker lock( THEPL );
++        playlist_item_t *root = THEPL->p_playing;
++        for( int i = 0; i < root->i_children; ++i )
++        {
++            playlist_item_t *candidate = root->pp_children[i];
++            if( candidate->i_children >= 0 )
++                continue;
++            char *candidateUri = input_item_GetURI( candidate->p_input );
++            const bool matches = candidateUri && targetUri == candidateUri;
++            free( candidateUri );
++            if( matches )
++            {
++                playlist_ViewPlay( THEPL, nullptr, candidate );
++                return;
++            }
++        }
++    }
++    Open::openMRL( p_intf, targetMrl );
++}
++
+ void MainInterface::closeEvent( QCloseEvent *e )
+ {
+ //  hide();
+diff --git a/modules/gui/qt/main_interface.hpp b/modules/gui/qt/main_interface.hpp
+index 5e3bb07..b03bd16 100644
+--- a/modules/gui/qt/main_interface.hpp
++++ b/modules/gui/qt/main_interface.hpp
+@@ -92,6 +92,12 @@ public:
+         RAISE_AUDIO,
+         RAISE_AUDIOVIDEO,
+     };
++    enum FolderOrder
++    {
++        FOLDER_NAVIGATION_DISABLED,
++        FOLDER_BY_NAME,
++        FOLDER_BY_DATE,
++    };
+     int getControlsVisibilityStatus();
+     bool isAdvancedWidgetAvailable();
+     bool isPlDocked() { return ( b_plDocked != false ); }
+@@ -233,6 +239,7 @@ protected slots:
+     void showCryptedLabel( bool );
+ 
+     void handleKeyPress( QKeyEvent * );
++    void playAdjacentFolderFile( int direction );
+ 
+     void resizeStack( int w, int h )
+     {
+diff --git a/modules/gui/qt/qt.cpp b/modules/gui/qt/qt.cpp
+index f33fdb4..841e654 100644
+--- a/modules/gui/qt/qt.cpp
++++ b/modules/gui/qt/qt.cpp
+@@ -196,6 +196,10 @@ static void ShowDialog   ( intf_thread_t *, int, int, intf_dialog_args_t * );
+ #define FULLSCREEN_CONTROL_PIXELS N_( "Fullscreen controller mouse sensitivity" )
+ 
+ #define CONTINUE_PLAYBACK_TEXT N_("Continue playback?")
++#define FULLSCREEN_FOLDER_ORDER_TEXT N_("Fullscreen folder navigation")
++#define FULLSCREEN_FOLDER_ORDER_LONGTEXT N_( \
++    "Use the navigation keys (Left and Right by default) to play the previous or " \
++    "next video in the same folder while fullscreen. Date order shows oldest files first." )
+ 
+ static const int i_notification_list[] =
+     { NOTIFICATION_NEVER, NOTIFICATION_MINIMIZED, NOTIFICATION_ALWAYS };
+@@ -209,6 +213,13 @@ static const int i_continue_list[] =
+ static const char *const psz_continue_list_text[] =
+     { N_("Never"), N_("Ask"), N_("Always") };
+ 
++static const int i_fullscreen_folder_order[] =
++    { MainInterface::FOLDER_NAVIGATION_DISABLED, MainInterface::FOLDER_BY_NAME,
++      MainInterface::FOLDER_BY_DATE };
++
++static const char *const psz_fullscreen_folder_order[] =
++    { N_("Disabled"), N_("File name"), N_("Date modified") };
++
+ static const int i_raise_list[] =
+     { MainInterface::RAISE_NEVER, MainInterface::RAISE_VIDEO, \
+       MainInterface::RAISE_AUDIO, MainInterface::RAISE_AUDIOVIDEO,  };
+@@ -258,8 +269,11 @@ vlc_module_begin ()
+               RECENTPLAY_TEXT, false )
+     add_string( "qt-recentplay-filter", "",
+                 RECENTPLAY_FILTER_TEXT, RECENTPLAY_FILTER_LONGTEXT, false )
+-    add_integer( "qt-continue", 1, CONTINUE_PLAYBACK_TEXT, CONTINUE_PLAYBACK_TEXT, false )
++    add_integer( "qt-continue", 2, CONTINUE_PLAYBACK_TEXT, CONTINUE_PLAYBACK_TEXT, false )
+             change_integer_list(i_continue_list, psz_continue_list_text )
++    add_integer( "qt-fullscreen-folder-order", MainInterface::FOLDER_BY_NAME,
++                 FULLSCREEN_FOLDER_ORDER_TEXT, FULLSCREEN_FOLDER_ORDER_LONGTEXT, false )
++            change_integer_list( i_fullscreen_folder_order, psz_fullscreen_folder_order )
+     add_bool( "qt-dark-palette", false, QT_DARK_TEXT,
+                   QT_DARK_LONGTEXT, false )
+ 
+@@ -714,9 +728,6 @@ static void *ThreadPlatform( void *obj, char *platform_name )
+      */
+     DialogsProvider::killInstance();
+ 
+-    /* Delete the recentsMRL object before the configuration */
+-    RecentsMRL::killInstance();
+-
+     /* Save the path or delete if recent play are disabled */
+     if( var_InheritBool( p_intf, "qt-recentplay" ) )
+         getSettings()->setValue( "filedialog-path", p_sys->filepath );
+@@ -729,6 +740,9 @@ static void *ThreadPlatform( void *obj, char *platform_name )
+     /* Destroy the MainInputManager */
+     MainInputManager::killInstance();
+ 
++    /* InputManager saves the final playback position to RecentsMRL. */
++    RecentsMRL::killInstance();
++
+     /* Delete the configuration. Application has to be deleted after that. */
+     delete p_sys->mainSettings;
+ 
+diff --git a/modules/gui/qt/recents.cpp b/modules/gui/qt/recents.cpp
+index d485c2d..82cec67 100644
+--- a/modules/gui/qt/recents.cpp
++++ b/modules/gui/qt/recents.cpp
+@@ -28,9 +28,12 @@
+ #include "menus.hpp"
+ #include "util/qt_dirs.hpp"
+ 
+-#include <QStringList>
++#include <QCryptographicHash>
++#include <QFileInfo>
+ #include <QRegularExpression>
+ #include <QSignalMapper>
++#include <QStringList>
++#include <QUrl>
+ 
+ #ifdef _WIN32
+     #include <shlobj.h>
+@@ -120,6 +123,7 @@ void RecentsMRL::addRecent( const QString &mrl )
+ 
+ void RecentsMRL::clear()
+ {
++    getSettings()->remove( "PlaybackPositions" );
+     if ( recents.isEmpty() )
+         return;
+ 
+@@ -161,23 +165,38 @@ void RecentsMRL::playMRL( const QString &mrl )
+     Open::openMRL( p_intf, mrl );
+ }
+ 
+-int RecentsMRL::time( const QString &mrl )
++QString RecentsMRL::playbackKey( const QString &mrl ) const
+ {
+-    if( !isActive )
+-        return -1;
++    if( !isActive || ( filter && filter->match( mrl ).hasMatch() ) )
++        return QString();
+ 
+-    int i_index = recents.indexOf( mrl );
+-    if( i_index != -1 )
+-        return times.value(i_index, "-1").toInt();
+-    else
+-        return -1;
++    const QUrl url = QUrl::fromEncoded( mrl.toUtf8() );
++    if( !url.isLocalFile() )
++        return QString();
++
++    const QFileInfo file( url.toLocalFile() );
++    const QString path = file.canonicalFilePath();
++    if( path.isEmpty() || !file.isFile() )
++        return QString();
++
++    const QByteArray hash = QCryptographicHash::hash( path.toUtf8(), QCryptographicHash::Sha256 );
++    return QStringLiteral( "PlaybackPositions/" ) + QString::fromLatin1( hash.toHex() );
+ }
+ 
+-void RecentsMRL::setTime( const QString &mrl, const int64_t time )
++int64_t RecentsMRL::playbackPosition( const QString &key, const QString &mrl ) const
+ {
+-    int i_index = recents.indexOf( mrl );
+-    if( i_index != -1 )
+-        times[i_index] = QString::number( time / 1000 );
++    const QStringList position = getSettings()->value( key ).toStringList();
++    if( position.size() == 2 )
++        return position.first().toLongLong();
++
++    /* Positions from older versions are stored in milliseconds. */
++    const int index = recents.indexOf( mrl );
++    return times.value( index ).toLongLong() * 1000;
++}
++
++void RecentsMRL::setPlaybackPosition( const QString &key, int64_t time, int64_t duration )
++{
++    getSettings()->setValue( key, QStringList{ QString::number( time ), QString::number( duration ) } );
+ }
+ 
+ int Open::openMRL( intf_thread_t *p_intf,
+diff --git a/modules/gui/qt/recents.hpp b/modules/gui/qt/recents.hpp
+index d624ec9..9fd910c 100644
+--- a/modules/gui/qt/recents.hpp
++++ b/modules/gui/qt/recents.hpp
+@@ -61,8 +61,9 @@ public:
+     QStringList recentList();
+     QSignalMapper *signalMapper;
+ 
+-    int time( const QString &mrl );
+-    void setTime( const QString &mrl, const int64_t time );
++    QString playbackKey( const QString &mrl ) const;
++    int64_t playbackPosition( const QString &key, const QString &mrl ) const;
++    void setPlaybackPosition( const QString &key, int64_t time, int64_t duration );
+ 
+ private:
+     RecentsMRL( intf_thread_t* _p_intf );
+diff --git a/modules/gui/qt/ui/sprefs_interface.ui b/modules/gui/qt/ui/sprefs_interface.ui
+index d8425b3..33d4988 100644
+--- a/modules/gui/qt/ui/sprefs_interface.ui
++++ b/modules/gui/qt/ui/sprefs_interface.ui
+@@ -481,6 +481,19 @@
+         </property>
+        </widget>
+       </item>
++      <item row="5" column="0">
++       <widget class="QLabel" name="fullscreenFolderOrderLabel">
++        <property name="text">
++         <string>Fullscreen folder navigation</string>
++        </property>
++        <property name="buddy">
++         <cstring>fullscreenFolderOrder</cstring>
++        </property>
++       </widget>
++      </item>
++      <item row="5" column="1">
++       <widget class="QComboBox" name="fullscreenFolderOrder"/>
++      </item>
+       <item row="0" column="0">
+        <widget class="QCheckBox" name="OneInterfaceMode">
+         <property name="text">
+@@ -683,6 +696,7 @@
+   <tabstop>treePlaylist</tabstop>
+   <tabstop>playPauseBox</tabstop>
+   <tabstop>continuePlaybackComboBox</tabstop>
++  <tabstop>fullscreenFolderOrder</tabstop>
+   <tabstop>updatesBox</tabstop>
+   <tabstop>updatesDays</tabstop>
+   <tabstop>saveRecentlyPlayed</tabstop>
+diff --git a/src/input/input.c b/src/input/input.c
+index fcd3ecb..65576fd 100644
+--- a/src/input/input.c
++++ b/src/input/input.c
+@@ -745,6 +745,7 @@ static void MainLoop( input_thread_t *p_input, bool b_interactive )
+                 vlc_value_t val = { .i_int = PAUSE_S };
+ 
+                 msg_Dbg( p_input, "pausing at EOF (pause after each)");
++                var_SetBool( p_input, "playback-completed", true );
+                 Control( p_input, INPUT_CONTROL_SET_STATE, val );
+ 
+                 b_paused = true;
+@@ -753,7 +754,10 @@ static void MainLoop( input_thread_t *p_input, bool b_interactive )
+             else
+             {
+                 if( MainLoopTryRepeat( p_input ) )
++                {
++                    var_SetBool( p_input, "playback-completed", true );
+                     break;
++                }
+             }
+ 
+             /* Update interface and statistics */
+@@ -2041,6 +2045,7 @@ static bool Control( input_thread_t *p_input,
+                 if( input_priv(p_input)->i_slave > 0 )
+                     SlaveSeek( p_input );
+                 input_priv(p_input)->master->b_eof = false;
++                var_SetBool( p_input, "playback-completed", false );
+ 
+                 b_force_update = true;
+             }
+@@ -2093,6 +2098,7 @@ static bool Control( input_thread_t *p_input,
+                 if( input_priv(p_input)->i_slave > 0 )
+                     SlaveSeek( p_input );
+                 input_priv(p_input)->master->b_eof = false;
++                var_SetBool( p_input, "playback-completed", false );
+ 
+                 b_force_update = true;
+             }
+diff --git a/src/input/var.c b/src/input/var.c
+index 631b571..f376c09 100644
+--- a/src/input/var.c
++++ b/src/input/var.c
+@@ -134,6 +134,7 @@ void input_ControlVarInit ( input_thread_t *p_input )
+     var_Create( p_input, "state", VLC_VAR_INTEGER );
+     val.i_int = input_priv(p_input)->i_state;
+     var_Change( p_input, "state", VLC_VAR_SETVALUE, &val, NULL );
++    var_Create( p_input, "playback-completed", VLC_VAR_BOOL );
+ 
+     /* Rate */
+     var_Create( p_input, "rate", VLC_VAR_FLOAT | VLC_VAR_DOINHERIT );

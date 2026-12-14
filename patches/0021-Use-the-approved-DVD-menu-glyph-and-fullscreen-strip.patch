@@ -1,0 +1,46 @@
+From 7b544a4937098df61c0058058be54db4f5561359 Mon Sep 17 00:00:00 2001
+From: Codex <codex@openai.com>
+Date: Fri, 11 Dec 2026 15:12:59 +0100
+Subject: [PATCH 21/22] Use the approved DVD menu glyph and fullscreen strip
+ shading
+
+---
+ modules/gui/qt/components/controller.cpp | 17 +++++++++++------
+ 1 file changed, 11 insertions(+), 6 deletions(-)
+
+diff --git a/modules/gui/qt/components/controller.cpp b/modules/gui/qt/components/controller.cpp
+index 0a497fc..fce2ae7 100644
+--- a/modules/gui/qt/components/controller.cpp
++++ b/modules/gui/qt/components/controller.cpp
+@@ -963,11 +963,16 @@ void FullscreenControllerWidget::createMinimalLayout()
+     auto *menu = new QToolButton( this );
+     menu->setFixedSize( fullscreenMenuWidth, fullscreenStripHeight );
+     menu->setFocusPolicy( Qt::NoFocus );
+-    QPixmap menuIcon = QIcon( ":/toolbar/dvd_menu.svg" ).pixmap( 48 );
++    QPixmap menuIcon( 48, 48 );
++    menuIcon.fill( Qt::transparent );
+     {
+-        QPainter tint( &menuIcon );
+-        tint.setCompositionMode( QPainter::CompositionMode_SourceIn );
+-        tint.fillRect( menuIcon.rect(), QColor( 240, 239, 241 ) );
++        QPainter icon( &menuIcon );
++        icon.setRenderHint( QPainter::Antialiasing );
++        icon.scale( 3, 3 );
++        icon.setPen( QColor( 240, 239, 241 ) );
++        icon.drawRoundedRect( QRectF( 0.5, 1.5, 15, 13 ), 2, 2 );
++        for( qreal y : { 5.5, 8.5, 11.5 } )
++            icon.drawLine( QPointF( 4.5, y ), QPointF( 11.5, y ) );
+     }
+     menu->setIcon( QIcon( menuIcon ) );
+     menu->setIconSize( QSize( 16, 16 ) );
+@@ -1398,8 +1403,8 @@ void FullscreenControllerWidget::paintEvent( QPaintEvent *event )
+     }
+ 
+     QLinearGradient background( 0, 0, 0, height() );
+-    background.setColorAt( 0, QColor( 10, 12, 16, 48 ) );
+-    background.setColorAt( 1, QColor( 10, 12, 16, 190 ) );
++    background.setColorAt( 0, QColor( 3, 5, 9, 30 ) );
++    background.setColorAt( 1, QColor( 3, 5, 9, 155 ) );
+     QPainter painter( this );
+     painter.fillRect( rect(), background );
+ }

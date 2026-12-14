@@ -1,0 +1,76 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Codex <codex@openai.com>
+Date: Sat, 12 Dec 2026 11:11:57 +0100
+Subject: [PATCH] input: preserve a new frame request during a paused end seek
+
+An earlier EOF callback can finish after the user has already stepped away from the end of a paused clip. Keep the newer boundary while flushing and finish buffering when a paused precise seek drains a short tail.
+---
+ src/input/decoder.c | 33 +++++++++++++++++++++------------
+ src/input/es_out.c  |  6 ++++--
+ 2 files changed, 25 insertions(+), 14 deletions(-)
+
+diff --git a/src/input/decoder.c b/src/input/decoder.c
+index f51e479..88b5056 100644
+--- a/src/input/decoder.c
++++ b/src/input/decoder.c
+@@ -1804,19 +1804,28 @@ static void *DecoderThread( void *p_data )
+             if( p_owner->p_aout != NULL )
+                 aout_DecFlush( p_owner->p_aout, true );
+ 
+-            /* At EOF, keep the current picture if there is no next frame. */
++            /* A flush can replace the frame request while the previous
++             * drain is blocked in the output callback. Preserve the new
++             * boundary and candidate until that timeline reaches EOF. */
++            picture_t *candidate = NULL;
++            bool restore = false;
+             vlc_mutex_lock( &p_owner->lock );
+-            picture_t *candidate = p_owner->step_candidate;
+-            const bool restore = !p_owner->step_backward &&
+-                                 p_owner->step_boundary != VLC_TICK_INVALID &&
+-                                 candidate != NULL &&
+-                                 (p_owner->step_generation == 0 ||
+-                                  p_owner->step_generation == atomic_load( &input_priv(p_owner->p_input)->frame_step_generation ));
+-            p_owner->step_candidate = NULL;
+-            p_owner->step_boundary = VLC_TICK_INVALID;
+-            p_owner->step_generation = 0;
+-            if( restore )
+-                p_owner->i_preroll_end = INT64_MIN;
++            vlc_fifo_Lock( p_owner->p_fifo );
++            if( !p_owner->flushing )
++            {
++                candidate = p_owner->step_candidate;
++                restore = !p_owner->step_backward &&
++                          p_owner->step_boundary != VLC_TICK_INVALID &&
++                          candidate != NULL &&
++                          (p_owner->step_generation == 0 ||
++                           p_owner->step_generation == atomic_load( &input_priv(p_owner->p_input)->frame_step_generation ));
++                p_owner->step_candidate = NULL;
++                p_owner->step_boundary = VLC_TICK_INVALID;
++                p_owner->step_generation = 0;
++                if( restore )
++                    p_owner->i_preroll_end = INT64_MIN;
++            }
++            vlc_fifo_Unlock( p_owner->p_fifo );
+             vlc_mutex_unlock( &p_owner->lock );
+ 
+             if( restore )
+diff --git a/src/input/es_out.c b/src/input/es_out.c
+index 10635d7..40d839d 100644
+--- a/src/input/es_out.c
++++ b/src/input/es_out.c
+@@ -3035,8 +3035,10 @@ static int EsOutControlLocked( es_out_t *out, int i_query, va_list args )
+                 input_DecoderDrain(id->p_dec);
+         }
+ 
+-        /* A paused frame seek can reach EOF before filling the input cache. */
+-        if( p_sys->b_frame_seek && p_sys->b_buffering )
++        /* A paused seek near EOF cannot fill the normal cache. The paused
++         * input loop will not poll the empty decoder queues to finish it. */
++        if( p_sys->b_buffering && p_sys->p_pgrm &&
++            (p_sys->b_frame_seek || (p_sys->b_paused && p_sys->i_preroll_end >= 0)) )
+             EsOutDecodersStopBuffering( out, true );
+         return VLC_SUCCESS;
+     }
+-- 
+2.56.1
+

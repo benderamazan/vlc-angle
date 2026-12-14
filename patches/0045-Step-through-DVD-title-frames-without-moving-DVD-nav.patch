@@ -1,0 +1,547 @@
+From 3e33e0a412eb4075e09025dec28f958e66701dad Mon Sep 17 00:00:00 2001
+From: Codex <codex@local>
+Date: Fri, 11 Dec 2026 19:37:57 +0100
+Subject: [PATCH 45/46] Step through DVD title frames without moving DVD
+ navigation
+
+---
+ modules/access/dvdnav.c          |   1 +
+ modules/codec/avcodec/video.c    |   6 +-
+ modules/control/hotkeys.c        |  11 +-
+ src/input/decoder.c              |   7 +-
+ src/input/decoder.h              |   2 +-
+ src/input/es_out.c               |   2 +-
+ src/input/input.c                |  14 +-
+ src/input/var.c                  |   5 +
+ src/video_output/control.h       |   2 +
+ src/video_output/video_output.c  | 216 +++++++++++++++++++++++++++++--
+ src/video_output/vout_control.h  |   2 +
+ src/video_output/vout_internal.h |   9 ++
+ 12 files changed, 243 insertions(+), 34 deletions(-)
+
+diff --git a/modules/access/dvdnav.c b/modules/access/dvdnav.c
+index 6e377cd..b51b287 100644
+--- a/modules/access/dvdnav.c
++++ b/modules/access/dvdnav.c
+@@ -332,6 +332,7 @@ static int CommonOpen( vlc_object_t *p_this,
+     var_Create( p_demux->p_input, "dvd-angle-next", VLC_VAR_VOID );
+     var_AddCallback( p_demux->p_input, "dvd-angle-next", EventAngle, p_demux );
+     var_Create( p_demux->p_input, "dvd-interactive", VLC_VAR_BOOL );
++    var_SetBool( p_demux->p_input, "dvd-interactive", true );
+ 
+     /* FIXME hack hack hack hack FIXME */
+     /* Get p_input and create variable */
+diff --git a/modules/codec/avcodec/video.c b/modules/codec/avcodec/video.c
+index 1ab8f4b..35f59e9 100644
+--- a/modules/codec/avcodec/video.c
++++ b/modules/codec/avcodec/video.c
+@@ -1914,7 +1914,11 @@ no_reuse:
+     p_sys->profile = p_context->profile;
+     p_sys->level = p_context->level;
+ 
+-    if (!can_hwaccel)
++    /* DVD frame inspection copies recent pictures without pinning decoder
++     * surfaces. The video output can still present them with the GPU. */
++    const bool dvd = p_dec->obj.parent != NULL &&
++                     var_Type(p_dec->obj.parent, "dvd-interactive") == VLC_VAR_BOOL;
++    if (!can_hwaccel || dvd)
+         return swfmt;
+ 
+ #if (LIBAVCODEC_VERSION_MICRO >= 100) && !(LIBAVCODEC_VERSION_CHECK(57, 83, 101))
+diff --git a/modules/control/hotkeys.c b/modules/control/hotkeys.c
+index 9a26657..3c26cda 100644
+--- a/modules/control/hotkeys.c
++++ b/modules/control/hotkeys.c
+@@ -602,16 +602,9 @@ static int PutAction( intf_thread_t *p_intf, input_thread_t *p_input,
+         case ACTIONID_FRAME_NEXT:
+             if( p_input )
+             {
+-                if( p_vout && var_Type( p_vout, "dvd-interactive" ) )
+-                {
+-                    if( !var_GetBool( p_vout, "dvd-interactive" ) )
+-                        var_SetInteger( p_input, "frame-step", 1 );
+-                }
+-                else
+-                {
+-                    var_TriggerCallback( p_input, "frame-next" );
++                var_TriggerCallback( p_input, "frame-next" );
++                if( !var_Type( p_input, "dvd-interactive" ) )
+                     DisplayMessage( p_vout, _("Next frame") );
+-                }
+             }
+             break;
+ 
+diff --git a/src/input/decoder.c b/src/input/decoder.c
+index c071277..5d00070 100644
+--- a/src/input/decoder.c
++++ b/src/input/decoder.c
+@@ -2541,14 +2541,17 @@ vlc_tick_t input_DecoderGetDisplayedMediaPts( decoder_t *p_dec, unsigned *serial
+ 
+ bool input_DecoderStepBuffered( decoder_t *dec, vlc_tick_t current,
+                                 bool backward, bool *ready_forward,
+-                                bool allow_decode, bool *needs_decode )
++                                bool allow_decode, bool *needs_decode,
++                                bool dvd )
+ {
+     decoder_owner_sys_t *owner = dec->p_owner;
+     bool moved = false;
+ 
+     vlc_mutex_lock( &owner->lock );
+     vout_thread_t *vout = owner->p_vout;
+-    if( vout != NULL && !var_GetBool( vout, "dvd-interactive" ) )
++    if( vout != NULL && dvd )
++        moved = vout_StepDvdPicture( vout, backward, allow_decode, needs_decode );
++    else if( vout != NULL )
+     {
+         for( unsigned i = 0; i < owner->step_cache_count; ++i )
+         {
+diff --git a/src/input/decoder.h b/src/input/decoder.h
+index 31f8afc..0a57944 100644
+--- a/src/input/decoder.h
++++ b/src/input/decoder.h
+@@ -91,7 +91,7 @@ void input_DecoderSeekFrame( decoder_t *p_dec, vlc_tick_t boundary, bool backwar
+ void input_DecoderCancelFramePreview( decoder_t *p_dec );
+ bool input_DecoderStepBuffered( decoder_t *, vlc_tick_t current, bool backward,
+                                 bool *ready_forward, bool allow_decode,
+-                                bool *needs_decode );
++                                bool *needs_decode, bool dvd );
+ 
+ /**
+  * This function will return true if the ES format or meta data have changed since
+diff --git a/src/input/es_out.c b/src/input/es_out.c
+index 8869d8f..10635d7 100644
+--- a/src/input/es_out.c
++++ b/src/input/es_out.c
+@@ -2877,7 +2877,7 @@ static int EsOutControlLocked( es_out_t *out, int i_query, va_list args )
+         const bool allow_decode = !input_priv(p_sys->p_input)->master->b_eof;
+         bool needs_decode = false;
+         if( input_DecoderStepBuffered( es->p_dec, pts, backward, ready_forward,
+-                                       allow_decode, &needs_decode ) )
++                                       allow_decode, &needs_decode, preserve_tracks ) )
+             return VLC_SUCCESS;
+ 
+         if( !needs_decode )
+diff --git a/src/input/input.c b/src/input/input.c
+index d2086b5..e384b8a 100644
+--- a/src/input/input.c
++++ b/src/input/input.c
+@@ -2535,17 +2535,9 @@ static bool Control( input_thread_t *p_input,
+                 break;
+ 
+             const bool backward = val.i_int < 0;
+-            const char *module = demux->p_module != NULL
+-                               ? module_get_object( demux->p_module ) : "";
+-            const bool dvd = strcmp( module, "dvdnav" ) == 0;
+-            if( dvd )
++            if( var_Type( p_input, "dvd-interactive" ) )
+             {
+-                vout_thread_t *vout = input_resource_HoldVout( priv->p_resource );
+-                if( vout == NULL )
+-                    break;
+-                const bool menu = var_GetBool( vout, "dvd-interactive" );
+-                vlc_object_release( vout );
+-                if( backward || menu )
++                if( var_GetBool( p_input, "dvd-interactive" ) )
+                     break;
+ 
+                 vlc_tick_t pts;
+@@ -2558,7 +2550,7 @@ static bool Control( input_thread_t *p_input,
+                 bool ready_forward = true;
+                 if( priv->i_state == PAUSE_S &&
+                     es_out_Control( priv->p_es_out, ES_OUT_STEP_BUFFERED_FRAME, pts,
+-                                    false, &ready_forward, true ) == VLC_SUCCESS )
++                                    backward, &ready_forward, true ) == VLC_SUCCESS )
+                 {
+                     priv->frame_step_serial = serial;
+                     priv->frame_step_active_generation = generation;
+diff --git a/src/input/var.c b/src/input/var.c
+index c8fa9d8..be26f88 100644
+--- a/src/input/var.c
++++ b/src/input/var.c
+@@ -853,6 +853,11 @@ static int FrameNextCallback( vlc_object_t *p_this, char const *psz_cmd,
+         input_ControlPush( p_input, INPUT_CONTROL_STEP_FRAME, &newval );
+     else if( strcmp( psz_cmd, "frame-step-cancel" ) == 0 )
+         input_ControlPush( p_input, INPUT_CONTROL_CANCEL_FRAME_STEP, NULL );
++    else if( var_Type( p_input, "dvd-interactive" ) )
++    {
++        vlc_value_t direction = { .i_int = 1 };
++        input_ControlPush( p_input, INPUT_CONTROL_STEP_FRAME, &direction );
++    }
+     else
+         input_ControlPush( p_input, INPUT_CONTROL_SET_FRAME_NEXT, NULL );
+ 
+diff --git a/src/video_output/control.h b/src/video_output/control.h
+index feb1c3f..73f153e 100644
+--- a/src/video_output/control.h
++++ b/src/video_output/control.h
+@@ -53,6 +53,7 @@ enum {
+     VOUT_CONTROL_STEP,                  /* time_ptr */
+     VOUT_CONTROL_STEP_PICTURE,          /* picture */
+     VOUT_CONTROL_STEP_READY,            /* step */
++    VOUT_CONTROL_STEP_DVD,              /* step */
+     VOUT_CONTROL_STEP_CANCEL,
+ 
+     VOUT_CONTROL_FULLSCREEN,            /* bool */
+@@ -111,6 +112,7 @@ typedef struct {
+         struct {
+             vlc_tick_t expected_pts;
+             bool allow_decode;
++            bool backward;
+             bool *shown;
+             bool *needs_decode;
+         } step;
+diff --git a/src/video_output/video_output.c b/src/video_output/video_output.c
+index 8b6deeb..ee3bcb9 100644
+--- a/src/video_output/video_output.c
++++ b/src/video_output/video_output.c
+@@ -430,6 +430,21 @@ bool vout_StepReadyPicture(vout_thread_t *vout, vlc_tick_t expected_pts,
+     return shown;
+ }
+ 
++bool vout_StepDvdPicture(vout_thread_t *vout, bool backward,
++                         bool allow_decode, bool *needs_decode)
++{
++    bool shown = false;
++    vout_control_cmd_t cmd;
++    vout_control_cmd_Init(&cmd, VOUT_CONTROL_STEP_DVD);
++    cmd.u.step.backward = backward;
++    cmd.u.step.allow_decode = allow_decode;
++    cmd.u.step.shown = &shown;
++    cmd.u.step.needs_decode = needs_decode;
++    vout_control_Push(&vout->p->control, &cmd);
++    vout_control_WaitEmpty(&vout->p->control);
++    return shown;
++}
++
+ void vout_CancelFrameStep(vout_thread_t *vout)
+ {
+     vout_control_PushVoid(&vout->p->control, VOUT_CONTROL_STEP_CANCEL);
+@@ -1046,12 +1061,13 @@ static picture_t *ConvertRGB32AndBlend(vout_thread_t *vout, picture_t *pic,
+     return NULL;
+ }
+ 
+-static int ThreadDisplayRenderPicture(vout_thread_t *vout, bool is_forced)
++static int ThreadDisplayRenderPicture(vout_thread_t *vout, picture_t *source,
++                                      bool is_forced)
+ {
+     vout_thread_sys_t *sys = vout->p;
+     vout_display_t *vd = vout->p->display.vd;
+ 
+-    picture_t *torender = picture_Hold(vout->p->displayed.current);
++    picture_t *torender = picture_Hold(source);
+ 
+     vout_chrono_Start(&vout->p->render);
+ 
+@@ -1062,7 +1078,7 @@ static int ThreadDisplayRenderPicture(vout_thread_t *vout, bool is_forced)
+     if (!filtered)
+         return VLC_EGENERIC;
+ 
+-    if (filtered->date != vout->p->displayed.current->date)
++    if (filtered->date != source->date)
+         msg_Warn(vout, "Unsupported timestamp modifications done by chain_interactive");
+ 
+     /*
+@@ -1264,9 +1280,119 @@ static int ThreadDisplayRenderPicture(vout_thread_t *vout, bool is_forced)
+     return VLC_SUCCESS;
+ }
+ 
++static bool ThreadDvdTitle(vout_thread_t *vout)
++{
++    vlc_value_t interactive;
++    return var_Get(vout, "dvd-interactive", &interactive) == VLC_SUCCESS &&
++           !interactive.b_bool;
++}
++
++static void ThreadPublishPicture(vout_thread_t *vout, const picture_t *picture)
++{
++    atomic_store_explicit(&vout->p->displayed_media_pts, picture->media_pts,
++                          memory_order_relaxed);
++    atomic_fetch_add_explicit(&vout->p->displayed_media_serial, 1, memory_order_release);
++}
++
++static void ThreadClearDvdHistory(vout_thread_t *vout)
++{
++    for (unsigned i = 0; i < vout->p->dvd_history.count; ++i)
++        picture_Release(vout->p->dvd_history.pictures[i]);
++    vout->p->dvd_history.count = 0;
++    vout->p->dvd_history.preview = -1;
++    vout->p->dvd_history.step_on_pause = 0;
++}
++
++static void ThreadRememberDvdPicture(vout_thread_t *vout, const picture_t *source)
++{
++    /* DVD-Video is at most 720x576. Allow aligned storage dimensions while
++     * preventing filters from filling the history with oversized pictures. */
++    if (source->context != NULL || source->i_planes == 0 ||
++        source->format.i_width > 768 || source->format.i_height > 608 ||
++        source->media_pts <= VLC_TICK_INVALID)
++        return;
++
++    picture_t **pictures = vout->p->dvd_history.pictures;
++    unsigned count = vout->p->dvd_history.count;
++    if (count && pictures[count - 1]->media_pts >= source->media_pts) {
++        if (pictures[count - 1]->media_pts == source->media_pts)
++            return;
++        ThreadClearDvdHistory(vout);
++        count = 0;
++    }
++
++    picture_t *copy = NULL;
++    if (count == DVD_FRAME_HISTORY_COUNT) {
++        copy = pictures[0];
++        --count;
++        memmove(pictures, pictures + 1, count * sizeof(*pictures));
++        if (!video_format_IsSimilar(&copy->format, &source->format)) {
++            picture_Release(copy);
++            copy = NULL;
++        }
++    }
++    if (copy == NULL)
++        copy = picture_NewFromFormat(&source->format);
++    if (copy != NULL) {
++        VideoFormatCopyCropAr(&copy->format, &source->format);
++        picture_Copy(copy, source);
++        pictures[count++] = copy;
++    }
++    vout->p->dvd_history.count = count;
++}
++
++static bool ThreadRenderDvdPreview(vout_thread_t *vout, const picture_t *cached)
++{
++    const video_format_t *format = &cached->format;
++    if (format->i_chroma != vout->p->original.i_chroma ||
++        format->i_width != vout->p->original.i_width ||
++        format->i_height != vout->p->original.i_height)
++        return false;
++
++    picture_t *picture = picture_pool_Get(vout->p->private_pool);
++    if (picture == NULL)
++        return false;
++    picture_Reset(picture);
++    VideoFormatCopyCropAr(&picture->format, format);
++    picture_Copy(picture, cached);
++    const bool shown = ThreadDisplayRenderPicture(vout, picture, true) == VLC_SUCCESS;
++    picture_Release(picture);
++    return shown;
++}
++
++static void ThreadPrepareStepPicture(vout_thread_t *vout, vlc_tick_t pts,
++                                     bool dvd)
++{
++    for (;;) {
++        if (vout->p->displayed.next == NULL &&
++            ThreadDisplayPreparePicture(vout, false, true))
++            return;
++        if (!dvd || vout->p->displayed.next->media_pts > pts)
++            return;
++        /* A deinterlacing filter can output several fields of a DVD frame. */
++        picture_Release(vout->p->displayed.next);
++        vout->p->displayed.next = NULL;
++    }
++}
++
+ static int ThreadDisplayPicture(vout_thread_t *vout, vlc_tick_t *deadline)
+ {
+     bool paused = vout->p->pause.is_on;
++    const bool dvd = ThreadDvdTitle(vout);
++    if (!dvd && vout->p->dvd_history.count != 0)
++        ThreadClearDvdHistory(vout);
++
++    const int preview = vout->p->dvd_history.preview;
++    if (paused && deadline && preview >= 0) {
++        *deadline = vout->p->displayed.date + VOUT_REDISPLAY_DELAY;
++        const vlc_tick_t now = mdate();
++        if (*deadline <= now) {
++            ThreadRenderDvdPreview(vout, vout->p->dvd_history.pictures[preview]);
++            *deadline = now + VOUT_REDISPLAY_DELAY;
++        }
++        return VLC_EGENERIC;
++    }
++
+     const vlc_tick_t requested = vout->p->step.requested_pts;
+     if (deadline && requested != VLC_TICK_INVALID &&
+         var_GetBool(vout, "dvd-interactive"))
+@@ -1274,8 +1400,7 @@ static int ThreadDisplayPicture(vout_thread_t *vout, vlc_tick_t *deadline)
+     else if (deadline && requested != VLC_TICK_INVALID && paused &&
+         vout->p->displayed.current != NULL &&
+         vout->p->displayed.current->media_pts == requested) {
+-        if (vout->p->displayed.next == NULL)
+-            ThreadDisplayPreparePicture(vout, false, true);
++        ThreadPrepareStepPicture(vout, requested, dvd);
+         if (vout->p->displayed.next != NULL &&
+             vout->p->displayed.next->media_pts > requested) {
+             vout->p->step.requested_pts = VLC_TICK_INVALID;
+@@ -1345,15 +1470,53 @@ static int ThreadDisplayPicture(vout_thread_t *vout, vlc_tick_t *deadline)
+ 
+     /* display the picture immediately */
+     bool is_forced = frame_by_frame || force_refresh || vout->p->displayed.current->b_force;
+-    int ret = ThreadDisplayRenderPicture(vout, is_forced);
++    int ret = ThreadDisplayRenderPicture(vout, vout->p->displayed.current, is_forced);
+     if (ret == VLC_SUCCESS && (first || drop_next_frame)) {
+-        atomic_store_explicit(&vout->p->displayed_media_pts,
+-                              vout->p->displayed.current->media_pts, memory_order_relaxed);
+-        atomic_fetch_add_explicit(&vout->p->displayed_media_serial, 1, memory_order_release);
++        ThreadPublishPicture(vout, vout->p->displayed.current);
++        if (dvd)
++            ThreadRememberDvdPicture(vout, vout->p->displayed.current);
+     }
+     return force_refresh ? VLC_EGENERIC : ret;
+ }
+ 
++static bool ThreadStepDvdPicture(vout_thread_t *vout, bool backward,
++                                 bool allow_decode, bool *needs_decode)
++{
++    picture_t *current = vout->p->displayed.current;
++    if (current == NULL || current->media_pts <= VLC_TICK_INVALID)
++        return false;
++
++    const int preview = vout->p->dvd_history.preview;
++    if (backward || preview >= 0) {
++        const int newest = (int)vout->p->dvd_history.count - 1;
++        picture_t **pictures = vout->p->dvd_history.pictures;
++        if (newest < 0 || pictures[newest]->media_pts != current->media_pts)
++            return false;
++        const int position = (preview >= 0 ? preview : newest) +
++                             (backward ? -1 : 1);
++        if (position < 0 || position > newest)
++            return false;
++
++        const bool shown = position == newest ?
++            ThreadDisplayRenderPicture(vout, current, true) == VLC_SUCCESS :
++            ThreadRenderDvdPreview(vout, pictures[position]);
++        if (shown) {
++            vout->p->dvd_history.preview = position == newest ? -1 : position;
++            ThreadPublishPicture(vout, pictures[position]);
++        }
++        return shown;
++    }
++
++    ThreadPrepareStepPicture(vout, current->media_pts, true);
++    if (vout->p->displayed.next != NULL)
++        return ThreadDisplayPicture(vout, NULL) == VLC_SUCCESS;
++    if (allow_decode) {
++        vout->p->step.requested_pts = current->media_pts;
++        *needs_decode = true;
++    }
++    return false;
++}
++
+ static void ThreadDisplaySubpicture(vout_thread_t *vout,
+                                     subpicture_t *subpicture)
+ {
+@@ -1394,10 +1557,19 @@ static void ThreadChangePause(vout_thread_t *vout, bool is_paused, vlc_tick_t da
+ {
+     assert(!vout->p->pause.is_on || !is_paused);
+     vout->p->step.requested_pts = VLC_TICK_INVALID;
++    const int dvd_step = vout->p->dvd_history.step_on_pause;
++    vout->p->dvd_history.step_on_pause = 0;
+ 
+     if (vout->p->pause.is_on) {
+         const vlc_tick_t duration = date - vout->p->pause.date;
+ 
++        if (vout->p->dvd_history.preview >= 0) {
++            /* A historical preview never moves the disc or audio cursor. */
++            vout->p->dvd_history.preview = -1;
++            if (vout->p->displayed.current != NULL)
++                ThreadPublishPicture(vout, vout->p->displayed.current);
++        }
++
+         if (vout->p->step.timestamp > VLC_TICK_INVALID)
+             vout->p->step.timestamp += duration;
+         if (vout->p->step.last > VLC_TICK_INVALID)
+@@ -1415,6 +1587,11 @@ static void ThreadChangePause(vout_thread_t *vout, bool is_paused, vlc_tick_t da
+     vout->p->pause.is_on = is_paused;
+     vout->p->pause.date  = date;
+ 
++    if (is_paused && dvd_step != 0 && ThreadDvdTitle(vout)) {
++        bool needs_decode = false;
++        ThreadStepDvdPicture(vout, dvd_step < 0, true, &needs_decode);
++    }
++
+     vout_window_t *window = vout->p->window;
+     if (window != NULL)
+         vout_window_SetInhibition(window, !is_paused);
+@@ -1425,6 +1602,7 @@ static void ThreadFlush(vout_thread_t *vout, bool below, vlc_tick_t date)
+     vout->p->step.timestamp = VLC_TICK_INVALID;
+     vout->p->step.last      = VLC_TICK_INVALID;
+     vout->p->step.requested_pts = VLC_TICK_INVALID;
++    ThreadClearDvdHistory(vout);
+ 
+     ThreadFilterFlush(vout, false); /* FIXME too much */
+ 
+@@ -1656,6 +1834,9 @@ static int ThreadStart(vout_thread_t *vout, vout_display_state_t *state)
+     vout->p->step.last               = VLC_TICK_INVALID;
+     vout->p->step.timestamp          = VLC_TICK_INVALID;
+     vout->p->step.requested_pts       = VLC_TICK_INVALID;
++    vout->p->dvd_history.count       = 0;
++    vout->p->dvd_history.preview     = -1;
++    vout->p->dvd_history.step_on_pause = 0;
+ 
+     vout->p->spu_blend_chroma        = 0;
+     vout->p->spu_blend               = NULL;
+@@ -1874,8 +2055,25 @@ static int ThreadControl(vout_thread_t *vout, vout_control_cmd_t cmd)
+             *cmd.u.step.shown = ThreadDisplayPicture(vout, NULL) == VLC_SUCCESS;
+         break;
+     }
++    case VOUT_CONTROL_STEP_DVD:
++        if (!ThreadDvdTitle(vout))
++            break;
++        if (!vout->p->pause.is_on) {
++            /* The decoder applies the requested pause asynchronously. */
++            vout->p->dvd_history.step_on_pause = cmd.u.step.backward ? -1 : 1;
++            if (!cmd.u.step.backward && cmd.u.step.allow_decode)
++                *cmd.u.step.needs_decode = true;
++            else
++                *cmd.u.step.shown = true;
++            break;
++        }
++        *cmd.u.step.shown = ThreadStepDvdPicture(vout, cmd.u.step.backward,
++                                                cmd.u.step.allow_decode,
++                                                cmd.u.step.needs_decode);
++        break;
+     case VOUT_CONTROL_STEP_CANCEL:
+         vout->p->step.requested_pts = VLC_TICK_INVALID;
++        vout->p->dvd_history.step_on_pause = 0;
+         break;
+     case VOUT_CONTROL_FULLSCREEN:
+         ThreadChangeFullscreen(vout, cmd.u.boolean);
+diff --git a/src/video_output/vout_control.h b/src/video_output/vout_control.h
+index 1102a15..ed89cd1 100644
+--- a/src/video_output/vout_control.h
++++ b/src/video_output/vout_control.h
+@@ -65,6 +65,8 @@ bool vout_DisplayCachedPicture( vout_thread_t *vout, const picture_t *cached );
+ void vout_CancelFrameStep( vout_thread_t *vout );
+ bool vout_StepReadyPicture( vout_thread_t *vout, vlc_tick_t expected_pts,
+                             bool allow_decode, bool *needs_decode );
++bool vout_StepDvdPicture( vout_thread_t *vout, bool backward,
++                          bool allow_decode, bool *needs_decode );
+ 
+ /**
+  * This function will ask the display of the input title
+diff --git a/src/video_output/vout_internal.h b/src/video_output/vout_internal.h
+index d49c9a2..1b16fa2 100644
+--- a/src/video_output/vout_internal.h
++++ b/src/video_output/vout_internal.h
+@@ -45,6 +45,8 @@
+ #define VOUT_MAX_PICTURES (20)
+ 
+ /* */
++#define DVD_FRAME_HISTORY_COUNT 16
++
+ struct vout_thread_sys_t
+ {
+     /* Splitter module if used */
+@@ -102,6 +104,13 @@ struct vout_thread_sys_t
+         vlc_tick_t  requested_pts;
+     } step;
+ 
++    struct {
++        picture_t *pictures[DVD_FRAME_HISTORY_COUNT];
++        unsigned count;
++        int preview;
++        int step_on_pause;
++    } dvd_history;
++
+     struct {
+         bool        is_on;
+         vlc_tick_t  date;

@@ -1,0 +1,57 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Codex <codex@openai.com>
+Date: Sat, 12 Dec 2026 14:04:26 +0100
+Subject: [PATCH] Put Snapshot in the Random slot on the Windows main toolbar
+
+Keep the compact strip and the fullscreen layout unchanged. Upgrade the two previous default rows once and respect custom toolbars.
+---
+ modules/gui/qt/components/controller.hpp |  3 ++-
+ modules/gui/qt/main_interface.cpp        | 18 ++++++++++++++++++
+ 2 files changed, 20 insertions(+), 1 deletion(-)
+
+diff --git a/modules/gui/qt/components/controller.hpp b/modules/gui/qt/components/controller.hpp
+index 3fdf595..c619f05 100644
+--- a/modules/gui/qt/components/controller.hpp
++++ b/modules/gui/qt/components/controller.hpp
+@@ -36,7 +36,8 @@
+ 
+ #define MAIN_TB1_DEFAULT "64;39;64;38;65"
+ #ifdef Q_OS_WIN
+-#define MAIN_TB2_DEFAULT "0-2;64;27;1;28;64;26;9;64;10;20;19;64-4;37;65;35-4"
++// Place Snapshot (11) immediately after Repeat (20) on the main strip.
++#define MAIN_TB2_DEFAULT "0-2;64;27;1;28;64;26;9;64;10;20;11;64-4;37;65;35-4"
+ #else
+ #define MAIN_TB2_DEFAULT "0-2;64;3;1;4;64;7;9;64;10;20;19;64-4;37;65;35-4"
+ #endif
+diff --git a/modules/gui/qt/main_interface.cpp b/modules/gui/qt/main_interface.cpp
+index c46be5e..ec98a4c 100644
+--- a/modules/gui/qt/main_interface.cpp
++++ b/modules/gui/qt/main_interface.cpp
+@@ -251,6 +251,24 @@ MainInterface::MainInterface( intf_thread_t *_p_intf ) : QVLCMW( _p_intf )
+     /* Set the other interface settings */
+     settings = getSettings();
+ 
++#ifdef Q_OS_WIN
++    // Upgrade only saved defaults once. The toolbar editor adds a trailing
++    // separator and users may deliberately put Random back afterwards.
++    if( !settings->value( "MainWindow/snapshot-toolbar-v1", false ).toBool() )
++    {
++        QString bar = settings->value( "MainWindow/MainToolbar2" ).toString();
++        if( bar.endsWith( ';' ) )
++            bar.chop( 1 );
++        if( bar == QLatin1String( "0-2;64;27;1;28;64;26;9;64;10;20;19;64-4;37;65;35-4" ) ||
++            bar == QLatin1String( "0-2;64;3;1;4;64;7;9;64;10;20;19;64-4;37;65;35-4" ) )
++        {
++            bar.replace( QStringLiteral( ";19;" ), QStringLiteral( ";11;" ) );
++            settings->setValue( "MainWindow/MainToolbar2", bar );
++        }
++        settings->setValue( "MainWindow/snapshot-toolbar-v1", true );
++    }
++#endif
++
+     /* */
+     b_plDocked = getSettings()->value( "MainWindow/pl-dock-status", true ).toBool();
+ 
+-- 
+2.56.1
+

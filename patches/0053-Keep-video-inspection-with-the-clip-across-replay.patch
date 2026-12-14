@@ -1,0 +1,419 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Codex <codex@openai.com>
+Date: Sat, 12 Dec 2026 07:03:57 +0100
+Subject: [PATCH 53/56] Keep video inspection with the clip across replay
+
+---
+ include/vlc_input_item.h            |  16 ++++
+ modules/control/hotkeys.c           |  10 ++-
+ modules/video_output/win32/events.c | 132 +++++++++++++++++++++-------
+ src/input/item.c                    |  14 +++
+ src/input/item.h                    |   1 +
+ src/libvlccore.sym                  |   2 +
+ src/video_output/video_output.c     |   9 +-
+ 7 files changed, 145 insertions(+), 39 deletions(-)
+
+diff --git a/include/vlc_input_item.h b/include/vlc_input_item.h
+index 62494cb..c4d10a1 100644
+--- a/include/vlc_input_item.h
++++ b/include/vlc_input_item.h
+@@ -241,6 +241,22 @@ VLC_API int input_item_AddOptions(input_item_t *, int i_options,
+                                   unsigned i_flags );
+ VLC_API int input_item_AddOpaque(input_item_t *, const char *, void *);
+ 
++enum video_inspection_mode
++{
++    INSPECTION_FIT, INSPECTION_NATIVE, INSPECTION_REGION,
++};
++
++typedef struct
++{
++    enum video_inspection_mode mode;
++    /* Relative to the visible video in display orientation. */
++    double center_x, center_y;
++    double width, height;
++} video_inspection_t;
++
++VLC_API void input_item_GetVideoInspection(input_item_t *, video_inspection_t *);
++VLC_API void input_item_SetVideoInspection(input_item_t *, const video_inspection_t *);
++
+ void input_item_ApplyOptions(vlc_object_t *, input_item_t *);
+ 
+ VLC_API bool input_item_slave_GetType(const char *, enum slave_type *);
+diff --git a/modules/control/hotkeys.c b/modules/control/hotkeys.c
+index 088d52c..ec4fd1a 100644
+--- a/modules/control/hotkeys.c
++++ b/modules/control/hotkeys.c
+@@ -1208,10 +1208,16 @@ static int PutAction( intf_thread_t *p_intf, input_thread_t *p_input,
+             break;
+ 
+         case ACTIONID_ZOOM_FIT_SCREEN:
++            if( p_vout && var_Type( p_vout, "video-inspection-reset" ) )
++            {
++                var_SetFloat( p_vout, "zoom", 1.f );
++                var_SetBool( p_vout, "autoscale", true );
++                var_TriggerCallback( p_vout, "video-inspection-reset" );
++            }
++            break;
+         case ACTIONID_ZOOM_NATIVE_PIXELS:
+             if( p_vout )
+-                var_TriggerCallback( p_vout, i_action == ACTIONID_ZOOM_NATIVE_PIXELS ?
+-                                     "video-inspection-native" : "video-inspection-reset" );
++                var_TriggerCallback( p_vout, "video-inspection-native" );
+             break;
+ 
+         case ACTIONID_ZOOM_QUARTER:
+diff --git a/modules/video_output/win32/events.c b/modules/video_output/win32/events.c
+index a13ad04..54a2db1 100644
+--- a/modules/video_output/win32/events.c
++++ b/modules/video_output/win32/events.c
+@@ -56,23 +56,22 @@
+ #define WM_VLC_CHANGE_TEXT  (WM_APP + 1)
+ #define VOUT_PLAY_CLICK_TIMER 1
+ 
+-enum inspection_mode { INSPECTION_FIT, INSPECTION_NATIVE, INSPECTION_REGION };
+ enum inspection_drag { INSPECTION_IDLE, INSPECTION_PAN, INSPECTION_SELECT };
+ 
+ struct inspection
+ {
+     bool enabled;
+     bool available;
++    bool applied;
+     bool changed;
+-    enum inspection_mode mode;
++    input_item_t *item;
++    video_inspection_t view;
+     enum inspection_drag drag;
+     bool captured; /* only accessed by the window thread */
+     RECT bounds; /* source dimensions in display orientation */
+     unsigned source_x, source_y;
+     video_orientation_t orientation;
+     RECT viewport;
+-    SIZE region_size;
+-    POINT region_center; /* twice the center position, in display-oriented source pixels */
+     vout_display_place_t place;
+     vout_display_place_t original_place;
+     POINT anchor;
+@@ -339,25 +338,72 @@ static RECT FillInspectionRegion(const struct inspection *inspection,
+     const double display_sar = (double)cfg->display.sar.num / cfg->display.sar.den;
+     const double aspect = (double)cfg->display.width / cfg->display.height * display_sar *
+                           (ORIENT_IS_SWAP(source->orientation) ? source_sar : 1.0 / source_sar);
+-    const double width = fmax(inspection->region_size.cx, inspection->region_size.cy * aspect);
+-    const double height = width / aspect;
+     const RECT bounds = inspection->bounds;
++    const double width = fmax(inspection->view.width * bounds.right,
++                              inspection->view.height * bounds.bottom * aspect);
++    const double height = width / aspect;
+     const double scale = fmin(1.0, fmin(bounds.right / width, bounds.bottom / height));
+     const LONG crop_width = ClampCoordinate(lround(width * scale), 1, bounds.right);
+     const LONG crop_height = ClampCoordinate(lround(height * scale), 1, bounds.bottom);
+-    const LONG x = (inspection->region_center.x - crop_width) / 2;
+-    const LONG y = (inspection->region_center.y - crop_height) / 2;
++    const LONG x = lround(inspection->view.center_x * bounds.right - crop_width / 2.0);
++    const LONG y = lround(inspection->view.center_y * bounds.bottom - crop_height / 2.0);
+ 
+     return MoveInspectionRect((RECT){ 0, 0, crop_width, crop_height }, bounds, x, y);
+ }
+ 
+ static void ResetInspection(struct inspection *inspection)
+ {
+-    inspection->mode = INSPECTION_FIT;
++    inspection->view = (video_inspection_t){ .mode = INSPECTION_FIT };
+     inspection->drag = INSPECTION_IDLE;
+     inspection->viewport = inspection->bounds;
+ }
+ 
++static void SetInspectionCenter(struct inspection *inspection, RECT viewport)
++{
++    inspection->view.center_x = (viewport.left + viewport.right) / (2.0 * inspection->bounds.right);
++    inspection->view.center_y = (viewport.top + viewport.bottom) / (2.0 * inspection->bounds.bottom);
++}
++
++static void SaveInspection(const struct inspection *inspection)
++{
++    if (inspection->item != NULL)
++        input_item_SetVideoInspection(inspection->item, &inspection->view);
++}
++
++static int InspectionInputChanged(vlc_object_t *vout, const char *name,
++                                  vlc_value_t old_value, vlc_value_t new_value,
++                                  void *opaque)
++{
++    VLC_UNUSED(name); VLC_UNUSED(old_value); VLC_UNUSED(new_value);
++    event_thread_t *event = opaque;
++    struct inspection *inspection = &event->inspection;
++    input_item_t *item = NULL;
++    input_thread_t *input = vout_HoldInput((vout_thread_t *)vout);
++    if (input != NULL)
++    {
++        item = input_item_Hold(input_GetItem(input));
++        vlc_object_release(input);
++    }
++
++    vlc_mutex_lock(&event->lock);
++    input_item_t *previous = inspection->item;
++    inspection->item = item;
++    if (item != previous)
++    {
++        inspection->drag = INSPECTION_IDLE;
++        /* A recycled output can still show the last frame until the next input. */
++        if (item != NULL)
++        {
++            input_item_GetVideoInspection(item, &inspection->view);
++            inspection->changed = true;
++        }
++    }
++    vlc_mutex_unlock(&event->lock);
++    if (previous != NULL)
++        input_item_Release(previous);
++    return VLC_SUCCESS;
++}
++
+ static bool InspectionAvailable(event_thread_t *event, bool fullscreen, bool rectangular)
+ {
+     if (!rectangular || event->use_desktop)
+@@ -386,12 +432,17 @@ static int InspectionCommand(vlc_object_t *object, const char *name,
+ 
+     vlc_mutex_lock(&event->lock);
+     if (strcmp(name, "video-inspection-reset") == 0)
++    {
+         ResetInspection(inspection);
+-    else if (inspection->mode != INSPECTION_NATIVE &&
++        SaveInspection(inspection);
++    }
++    else if (inspection->view.mode != INSPECTION_NATIVE &&
+              CanStartInspection(event))
+     {
+-        inspection->mode = INSPECTION_NATIVE;
++        SetInspectionCenter(inspection, inspection->viewport);
++        inspection->view.mode = INSPECTION_NATIVE;
+         inspection->drag = INSPECTION_IDLE;
++        SaveInspection(inspection);
+     }
+     inspection->changed = true;
+     vlc_mutex_unlock(&event->lock);
+@@ -408,8 +459,16 @@ void EventThreadEnableInspection(event_thread_t *event)
+         var_Destroy(vout, "video-inspection-native");
+         return;
+     }
++    if (var_Create(vout, "video-inspection-input", VLC_VAR_VOID) != VLC_SUCCESS)
++    {
++        var_Destroy(vout, "video-inspection-reset");
++        var_Destroy(vout, "video-inspection-native");
++        return;
++    }
+     var_AddCallback(vout, "video-inspection-native", InspectionCommand, event);
+     var_AddCallback(vout, "video-inspection-reset", InspectionCommand, event);
++    var_AddCallback(vout, "video-inspection-input", InspectionInputChanged, event);
++    var_TriggerCallback(vout, "video-inspection-input");
+     vlc_mutex_lock(&event->lock);
+     event->inspection.enabled = true;
+     event->inspection.changed = true;
+@@ -456,15 +515,20 @@ bool EventThreadPlaceInspection(event_thread_t *event, const video_format_t *sou
+                              source->projection_mode == PROJECTION_MODE_RECTANGULAR);
+     inspection->changed = false;
+     if (source_changed || !inspection->available)
+-        ResetInspection(inspection);
++        inspection->drag = INSPECTION_IDLE;
++
++    inspection->applied = inspection->available && inspection->view.mode != INSPECTION_FIT &&
++                          bounds.right > 0 && bounds.bottom > 0 &&
++                          cfg->display.width > 0 && cfg->display.height > 0;
+ 
+-    if (inspection->mode == INSPECTION_NATIVE)
++    if (!inspection->applied)
++        inspection->viewport = bounds;
++    else if (inspection->view.mode == INSPECTION_NATIVE)
+     {
+         LONG width  = __MIN((LONG)cfg->display.width, bounds.right);
+         LONG height = __MIN((LONG)cfg->display.height, bounds.bottom);
+-        RECT old = inspection->viewport;
+-        LONG x = (old.left + old.right - width) / 2;
+-        LONG y = (old.top + old.bottom - height) / 2;
++        const LONG x = lround(inspection->view.center_x * bounds.right - width / 2.0);
++        const LONG y = lround(inspection->view.center_y * bounds.bottom - height / 2.0);
+         inspection->viewport = MoveInspectionRect((RECT){ 0, 0, width, height },
+                                                   bounds, x, y);
+         place->width = width;
+@@ -473,14 +537,11 @@ bool EventThreadPlaceInspection(event_thread_t *event, const video_format_t *sou
+         place->y = (cfg->display.height - height) / 2;
+         InspectionCrop(source, inspection->viewport, crop);
+     }
+-    else if (inspection->mode == INSPECTION_REGION)
++    else
+     {
+-        if (cfg->display.width > 0 && cfg->display.height > 0)
+-        {
+-            inspection->viewport = FillInspectionRegion(inspection, source, cfg);
+-            *place = (vout_display_place_t){ .width = cfg->display.width,
+-                                            .height = cfg->display.height };
+-        }
++        inspection->viewport = FillInspectionRegion(inspection, source, cfg);
++        *place = (vout_display_place_t){ .width = cfg->display.width,
++                                        .height = cfg->display.height };
+         InspectionCrop(source, inspection->viewport, crop);
+     }
+ 
+@@ -490,7 +551,7 @@ bool EventThreadPlaceInspection(event_thread_t *event, const video_format_t *sou
+         inspection->drag = INSPECTION_IDLE;
+ 
+     inspection->place = *place;
+-    const bool active = inspection->mode != INSPECTION_FIT;
++    const bool active = inspection->applied;
+     vlc_mutex_unlock(&event->lock);
+     return active;
+ }
+@@ -533,15 +594,16 @@ static void UpdateInspectionDrag(event_thread_t *event, POINT point, bool releas
+         inspection->viewport = MoveInspectionRect(viewport, inspection->bounds,
+             lround((anchor.x - point.x) * scale_x),
+             lround((anchor.y - point.y) * scale_y));
+-        if (inspection->mode == INSPECTION_REGION)
+-            inspection->region_center = (POINT){ inspection->viewport.left + inspection->viewport.right,
+-                                                 inspection->viewport.top + inspection->viewport.bottom };
++        SetInspectionCenter(inspection, inspection->viewport);
+         inspection->changed = true;
+         if (released)
++        {
++            SaveInspection(inspection);
+             msg_Dbg(event->vd, "video inspection pan source %ld,%ld %ldx%ld",
+                     inspection->viewport.left, inspection->viewport.top,
+                     inspection->viewport.right - inspection->viewport.left,
+                     inspection->viewport.bottom - inspection->viewport.top);
++        }
+     }
+     else if (inspection->drag == INSPECTION_SELECT)
+     {
+@@ -561,9 +623,11 @@ static void UpdateInspectionDrag(event_thread_t *event, POINT point, bool releas
+             };
+             region.right = __MIN(region.right, viewport.right);
+             region.bottom = __MIN(region.bottom, viewport.bottom);
+-            inspection->mode = INSPECTION_REGION;
+-            inspection->region_size = (SIZE){ region.right - region.left, region.bottom - region.top };
+-            inspection->region_center = (POINT){ region.left + region.right, region.top + region.bottom };
++            inspection->view.mode = INSPECTION_REGION;
++            inspection->view.width = (double)(region.right - region.left) / inspection->bounds.right;
++            inspection->view.height = (double)(region.bottom - region.top) / inspection->bounds.bottom;
++            SetInspectionCenter(inspection, region);
++            SaveInspection(inspection);
+             inspection->changed = true;
+             msg_Dbg(event->vd, "video inspection zoom source %ld,%ld %ldx%ld",
+                     region.left, region.top, region.right - region.left, region.bottom - region.top);
+@@ -605,7 +669,7 @@ static bool HandleInspectionGesture(event_thread_t *event, const MSG *msg)
+                         point.x >= place.x && point.x < place.x + (int)place.width &&
+                         point.y >= place.y && point.y < place.y + (int)place.height;
+     if (!CanStartInspection(event) || !inside ||
+-        (!select && inspection->mode == INSPECTION_FIT) || event->button_pressed)
++        (!select && !inspection->applied) || event->button_pressed)
+     {
+         vlc_mutex_unlock(&event->lock);
+         return false;
+@@ -631,7 +695,7 @@ static void SendVideoMousePosition(event_thread_t *event, const MSG *msg)
+     const video_orientation_t orientation = event->inspection.enabled
+                                           ? source.orientation : ORIENT_NORMAL;
+     const bool swap = ORIENT_IS_SWAP(orientation);
+-    const bool original_buttons = event->inspection.mode != INSPECTION_FIT &&
++    const bool original_buttons = event->inspection.applied &&
+         event->vd->info.subpicture_chromas != NULL &&
+         var_GetBool(event->vd->obj.parent, "dvd-interactive");
+     if (original_buttons)
+@@ -1059,8 +1123,12 @@ void EventThreadDestroy( event_thread_t *p_event )
+         vlc_object_t *vout = p_event->vd->obj.parent;
+         var_DelCallback(vout, "video-inspection-native", InspectionCommand, p_event);
+         var_DelCallback(vout, "video-inspection-reset", InspectionCommand, p_event);
++        var_DelCallback(vout, "video-inspection-input", InspectionInputChanged, p_event);
+         var_Destroy(vout, "video-inspection-native");
+         var_Destroy(vout, "video-inspection-reset");
++        var_Destroy(vout, "video-inspection-input");
++        if (p_event->inspection.item != NULL)
++            input_item_Release(p_event->inspection.item);
+     }
+     free( p_event->psz_title );
+     vlc_cond_destroy( &p_event->wait );
+diff --git a/src/input/item.c b/src/input/item.c
+index 9257e8d..3ff71a6 100644
+--- a/src/input/item.c
++++ b/src/input/item.c
+@@ -1054,6 +1054,20 @@ void input_item_SetEpgOffline( input_item_t *p_item )
+                     &(vlc_event_t) { .type = vlc_InputItemInfoChanged } );
+ }
+ 
++void input_item_GetVideoInspection(input_item_t *item, video_inspection_t *view)
++{
++    vlc_mutex_lock(&item->lock);
++    *view = item_owner(item)->inspection;
++    vlc_mutex_unlock(&item->lock);
++}
++
++void input_item_SetVideoInspection(input_item_t *item, const video_inspection_t *view)
++{
++    vlc_mutex_lock(&item->lock);
++    item_owner(item)->inspection = *view;
++    vlc_mutex_unlock(&item->lock);
++}
++
+ input_item_t *
+ input_item_NewExt( const char *psz_uri, const char *psz_name,
+                    vlc_tick_t duration, int type, enum input_item_net_type i_net )
+diff --git a/src/input/item.h b/src/input/item.h
+index f4b89a4..2e9b9ef 100644
+--- a/src/input/item.h
++++ b/src/input/item.h
+@@ -35,6 +35,7 @@ typedef struct input_item_owner
+ {
+     input_item_t item;
+     atomic_uint refs;
++    video_inspection_t inspection;
+ } input_item_owner_t;
+ 
+ # define item_owner(item) ((struct input_item_owner *)(item))
+diff --git a/src/libvlccore.sym b/src/libvlccore.sym
+index 5b4a95a..b6df1be 100644
+--- a/src/libvlccore.sym
++++ b/src/libvlccore.sym
+@@ -181,6 +181,7 @@ input_item_GetName
+ input_item_GetNowPlayingFb
+ input_item_GetTitleFbName
+ input_item_GetURI
++input_item_GetVideoInspection
+ input_item_HasErrorWhenReading
+ input_item_IsArtFetched
+ input_item_IsPreparsed
+@@ -198,6 +199,7 @@ input_item_SetDuration
+ input_item_SetMeta
+ input_item_SetName
+ input_item_SetURI
++input_item_SetVideoInspection
+ input_item_WriteMeta
+ input_item_slave_GetType
+ input_item_slave_New
+diff --git a/src/video_output/video_output.c b/src/video_output/video_output.c
+index 61ba055..f8c35f2 100644
+--- a/src/video_output/video_output.c
++++ b/src/video_output/video_output.c
+@@ -142,6 +142,9 @@ static void VoutChangeInput(vout_thread_t *vout, vlc_object_t *input)
+         vout->p->input = input;
+         vlc_mutex_unlock(&vout->p->spu_lock);
+     }
++#ifdef _WIN32
++    var_TriggerCallback(vout, "video-inspection-input");
++#endif
+ }
+ 
+ input_thread_t *vout_HoldInput(vout_thread_t *vout)
+@@ -274,12 +277,8 @@ vout_thread_t *vout_Request(vlc_object_t *object,
+ 
+     /* If a vout is provided, try reusing it */
+     if (vout) {
+-        if (vout->p->input != cfg->input) {
+-#ifdef _WIN32
+-            var_TriggerCallback(vout, "video-inspection-reset");
+-#endif
++        if (vout->p->input != cfg->input)
+             VoutChangeInput(vout, cfg->input);
+-        }
+ 
+         if (cfg->change_fmt) {
+             vout_control_cmd_t cmd;
+-- 
+2.56.1
+

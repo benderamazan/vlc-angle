@@ -1,0 +1,98 @@
+From 87200ebad43942aceb7b2922b5d460a45dc74919 Mon Sep 17 00:00:00 2001
+From: Codex <codex@local>
+Date: Fri, 11 Dec 2026 19:44:57 +0100
+Subject: [PATCH] Keep paused seek position at the displayed target
+
+---
+ src/input/input.c          | 26 ++++++++++++++++++++++----
+ src/input/input_internal.h |  1 +
+ 2 files changed, 23 insertions(+), 4 deletions(-)
+
+diff --git a/src/input/input.c b/src/input/input.c
+index e533a37..83c014d 100644
+--- a/src/input/input.c
++++ b/src/input/input.c
+@@ -313,6 +313,7 @@ static input_thread_t *Create( vlc_object_t *p_parent, input_item_t *p_item,
+     priv->b_can_pace_control = true;
+     priv->i_start = 0;
+     priv->i_time  = 0;
++    priv->paused_seek_position = -1.f;
+     priv->i_stop  = 0;
+     priv->i_title = 0;
+     priv->title = NULL;
+@@ -666,6 +667,7 @@ static int MainLoopTryRepeat( input_thread_t *p_input )
+  */
+ static void MainLoopStatistics( input_thread_t *p_input )
+ {
++    input_thread_private_t *priv = input_priv( p_input );
+     double f_position = 0.0;
+     vlc_tick_t i_time = 0;
+     vlc_tick_t i_length = 0;
+@@ -678,13 +680,21 @@ static void MainLoopStatistics( input_thread_t *p_input )
+     if( demux_Control( input_priv(p_input)->master->p_demux,
+                        DEMUX_GET_TIME, &i_time ) )
+         i_time = 0;
+-    input_priv(p_input)->i_time = i_time;
+-
+     if( demux_Control( input_priv(p_input)->master->p_demux,
+                        DEMUX_GET_LENGTH, &i_length ) )
+         i_length = 0;
+ 
+-    es_out_SetTimes( input_priv(p_input)->p_es_out, f_position, i_time, i_length );
++    if( priv->paused_seek_position >= 0.f && i_length > 0 )
++    {
++        /* The demuxer may buffer past the picture shown during a paused seek. */
++        f_position = priv->paused_seek_position;
++        i_time = f_position * i_length;
++        input_SendEventLength( p_input, i_length );
++        input_SendEventPosition( p_input, f_position, i_time );
++    }
++    else
++        es_out_SetTimes( priv->p_es_out, f_position, i_time, i_length );
++    priv->i_time = i_time;
+ 
+     /* update current bookmark */
+     vlc_mutex_lock( &input_priv(p_input)->p_item->lock );
+@@ -2158,7 +2168,11 @@ static bool Control( input_thread_t *p_input,
+     if( !p_input )
+         return b_force_update;
+ 
+-    if( i_type != INPUT_CONTROL_STEP_FRAME && ControlIsSeekRequest( i_type ) )
++    const bool seeking = ControlIsSeekRequest( i_type );
++    if( seeking || i_type == INPUT_CONTROL_SET_FRAME_NEXT )
++        input_priv(p_input)->paused_seek_position = -1.f;
++
++    if( i_type != INPUT_CONTROL_STEP_FRAME && seeking )
+     {
+         input_priv(p_input)->b_frame_step_seek = false;
+         input_priv(p_input)->b_frame_step_forward_queue = false;
+@@ -2201,6 +2215,8 @@ static bool Control( input_thread_t *p_input,
+                 if( i_type == INPUT_CONTROL_SET_POSITION_PRECISE )
+                 {
+                     const vlc_tick_t length = var_GetInteger( p_input, "length" );
++                    if( input_priv(p_input)->i_state == PAUSE_S )
++                        input_priv(p_input)->paused_seek_position = f_pos;
+                     if( length > 0 )
+                         input_SendEventPosition( p_input, f_pos, (double) f_pos * length );
+                 }
+@@ -3502,6 +3518,8 @@ static void input_ChangeState( input_thread_t *p_input, int i_state )
+         return;
+ 
+     input_priv(p_input)->i_state = i_state;
++    if( i_state != PAUSE_S )
++        input_priv(p_input)->paused_seek_position = -1.f;
+     if( i_state == ERROR_S )
+         input_item_SetErrorWhenReading( input_priv(p_input)->p_item, true );
+     else if ( i_state == PLAYING_S )
+diff --git a/src/input/input_internal.h b/src/input/input_internal.h
+index 06b7ed0..61ab6d6 100644
+--- a/src/input/input_internal.h
++++ b/src/input/input_internal.h
+@@ -114,6 +114,7 @@ typedef struct input_thread_private_t
+     int64_t     i_start;    /* :start-time,0 by default */
+     int64_t     i_stop;     /* :stop-time, 0 if none */
+     int64_t     i_time;     /* Current time */
++    float       paused_seek_position; /* Last precise seek while paused, or -1 */
+     bool        b_fast_seek;/* :input-fast-seek */
+ 
+     /* Output */

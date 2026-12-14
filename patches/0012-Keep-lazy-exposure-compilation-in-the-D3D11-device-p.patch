@@ -1,0 +1,96 @@
+From c79df2cc305581da4ebcb1090315919bedec8c39 Mon Sep 17 00:00:00 2001
+From: Codex <codex@openai.com>
+Date: Fri, 11 Dec 2026 14:59:25 +0100
+Subject: [PATCH 12/12] Keep lazy exposure compilation in the D3D11 device
+ phase
+
+---
+ modules/video_output/win32/direct3d11.c | 54 +++++++++++++------------
+ 1 file changed, 29 insertions(+), 25 deletions(-)
+
+diff --git a/modules/video_output/win32/direct3d11.c b/modules/video_output/win32/direct3d11.c
+index 13ed912..5e16a82 100644
+--- a/modules/video_output/win32/direct3d11.c
++++ b/modules/video_output/win32/direct3d11.c
+@@ -172,6 +172,7 @@ struct vout_display_sys_t
+     /* copy from the decoder pool into picSquad before display
+      * Uses a Texture2D with slices rather than a Texture2DArray for the decoder */
+     bool                     legacy_shader;
++    bool                     pixel_shader_legacy;
+     ID3D11PixelShader        *exposureShader;
+     bool                     exposure_control;
+ 
+@@ -1295,6 +1296,32 @@ static void Prepare(vout_display_t *vd, picture_t *picture, subpicture_t *subpic
+         }
+     }
+ 
++    ID3D11PixelShader *videoShader = sys->picQuad.d3dpixelShader;
++    if (sys->exposure_control)
++    {
++        float stops = var_GetFloat(vd->obj.parent, "d3d11-exposure");
++        if (isfinite(stops) && stops != 0.0f)
++        {
++            if (sys->exposureShader == NULL)
++            {
++                const video_format_t *fmt = &sys->quad_fmt;
++                /* Compile on first use to avoid extending normal display startup. */
++                HRESULT hr = D3D11_CompilePixelShader(vd, &sys->hd3d, sys->pixel_shader_legacy, &sys->d3d_dev,
++                                                       sys->picQuad.formatInfo, &sys->display, fmt->transfer, fmt->primaries,
++                                                       fmt->b_color_range_full, true, &sys->exposureShader);
++                if (FAILED(hr))
++                {
++                    msg_Warn(vd, "Exposure shader unavailable (hr=0x%lX)", hr);
++                    var_Destroy(vd->obj.parent, "d3d11-exposure");
++                    sys->exposure_control = false;
++                }
++            }
++            if (sys->exposureShader != NULL &&
++                D3D11_UpdateQuadExposureScale(vd, &sys->d3d_dev, &sys->picQuad, exp2f(stops)))
++                videoShader = sys->exposureShader;
++        }
++    }
++
+     FLOAT blackRGBA[4] = {0.0f, 0.0f, 0.0f, 1.0f};
+     ID3D11DeviceContext_ClearRenderTargetView(sys->d3d_dev.d3dcontext, sys->d3drenderTargetView, blackRGBA);
+ 
+@@ -1323,30 +1350,6 @@ static void Prepare(vout_display_t *vd, picture_t *picture, subpicture_t *subpic
+         p_sys = ActivePictureSys(picture);
+         memcpy(SRV, p_sys->resourceView, sizeof(SRV));
+     }
+-    ID3D11PixelShader *videoShader = sys->picQuad.d3dpixelShader;
+-    if (sys->exposure_control)
+-    {
+-        float stops = var_GetFloat(vd->obj.parent, "d3d11-exposure");
+-        if (isfinite(stops) && stops != 0.0f)
+-        {
+-            if (sys->exposureShader == NULL)
+-            {
+-                const video_format_t *fmt = &sys->quad_fmt;
+-                HRESULT hr = D3D11_CompilePixelShader(vd, &sys->hd3d, sys->legacy_shader, &sys->d3d_dev,
+-                                                       sys->picQuad.formatInfo, &sys->display, fmt->transfer, fmt->primaries,
+-                                                       fmt->b_color_range_full, true, &sys->exposureShader);
+-                if (FAILED(hr))
+-                {
+-                    msg_Warn(vd, "Exposure shader unavailable (hr=0x%lX)", hr);
+-                    var_Destroy(vd->obj.parent, "d3d11-exposure");
+-                    sys->exposure_control = false;
+-                }
+-            }
+-            if (sys->exposureShader != NULL &&
+-                D3D11_UpdateQuadExposureScale(vd, &sys->d3d_dev, &sys->picQuad, exp2f(stops)))
+-                videoShader = sys->exposureShader;
+-        }
+-    }
+     D3D11_RenderQuad(&sys->d3d_dev, &sys->picQuad, videoShader, SRV,
+                      sys->d3drenderTargetView);
+ 
+@@ -2086,7 +2089,8 @@ static int Direct3D11CreateFormatResources(vout_display_t *vd, const video_forma
+     vout_display_sys_t *sys = vd->sys;
+     HRESULT hr;
+ 
+-    hr = D3D11_CompilePixelShader(vd, &sys->hd3d, sys->legacy_shader, &sys->d3d_dev,
++    sys->pixel_shader_legacy = sys->legacy_shader;
++    hr = D3D11_CompilePixelShader(vd, &sys->hd3d, sys->pixel_shader_legacy, &sys->d3d_dev,
+                                   sys->picQuad.formatInfo, &sys->display, fmt->transfer, fmt->primaries,
+                                   fmt->b_color_range_full, false,
+                                   &sys->picQuad.d3dpixelShader);

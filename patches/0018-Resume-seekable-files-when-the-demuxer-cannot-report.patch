@@ -1,0 +1,44 @@
+From 5938a33b87dabb4ef68751cff8d16690b5b80ff2 Mon Sep 17 00:00:00 2001
+From: Codex <codex@openai.com>
+Date: Fri, 11 Dec 2026 15:06:56 +0100
+Subject: [PATCH 18/18] Resume seekable files when the demuxer cannot report a
+ duration
+
+---
+ modules/gui/qt/input_manager.cpp | 8 ++++----
+ 1 file changed, 4 insertions(+), 4 deletions(-)
+
+diff --git a/modules/gui/qt/input_manager.cpp b/modules/gui/qt/input_manager.cpp
+index 6ab2f70..ee63a6c 100644
+--- a/modules/gui/qt/input_manager.cpp
++++ b/modules/gui/qt/input_manager.cpp
+@@ -440,25 +440,25 @@ void InputManager::restorePlaybackPosition()
+ 
+     const int state = var_GetInteger( p_input, "state" );
+     const int64_t length = var_GetInteger( p_input, "length" );
+-    if( ( state != PLAYING_S && state != PAUSE_S ) || length <= 0 ||
++    if( ( state != PLAYING_S && state != PAUSE_S ) ||
+         !var_GetBool( p_input, "can-seek" ) )
+         return;
+ 
+     playbackReady = true;
+     playbackPositionSaved.start();
+     const int64_t position = RecentsMRL::getInstance( p_intf )->playbackPosition( playbackKey, playbackMRL );
+-    if( position > 0 && position < length )
++    if( position > 0 && ( length <= 0 || position < length ) )
+         emit resumePlayback( position );
+ }
+ 
+ void InputManager::savePlaybackPosition( int64_t time, int64_t duration )
+ {
+-    if( !playbackReady || duration <= 0 )
++    if( !playbackReady )
+         return;
+ 
+     if( var_GetBool( p_input, "playback-completed" ) )
+         time = 0;
+-    else if( time <= 0 || time >= duration )
++    else if( time <= 0 || ( duration > 0 && time >= duration ) )
+         return;
+ 
+     RecentsMRL::getInstance( p_intf )->setPlaybackPosition( playbackKey, time, duration );

@@ -1,0 +1,41 @@
+From 86aedd10f1007182eaaed648bb77cec9d2d206a8 Mon Sep 17 00:00:00 2001
+From: Codex <codex@openai.com>
+Date: Fri, 11 Dec 2026 14:58:23 +0100
+Subject: [PATCH 10/12] Match the fullscreen strip preview
+
+---
+ modules/gui/qt/components/controller.cpp | 14 +++++++-------
+ 1 file changed, 7 insertions(+), 7 deletions(-)
+
+diff --git a/modules/gui/qt/components/controller.cpp b/modules/gui/qt/components/controller.cpp
+index e1bbb53..0a497fc 100644
+--- a/modules/gui/qt/components/controller.cpp
++++ b/modules/gui/qt/components/controller.cpp
+@@ -133,12 +133,6 @@ public:
+ 
+         track.setRight( handle );
+         painter->fillRect( track, fill );
+-        painter->save();
+-        painter->setRenderHint( QPainter::Antialiasing );
+-        painter->setPen( Qt::NoPen );
+-        painter->setBrush( fill );
+-        painter->drawEllipse( QPointF( handle + 0.5, centerY + 0.5 ), 3.5, 3.5 );
+-        painter->restore();
+     }
+ 
+ private:
+@@ -969,7 +963,13 @@ void FullscreenControllerWidget::createMinimalLayout()
+     auto *menu = new QToolButton( this );
+     menu->setFixedSize( fullscreenMenuWidth, fullscreenStripHeight );
+     menu->setFocusPolicy( Qt::NoFocus );
+-    menu->setIcon( QIcon( ":/toolbar/dvd_menu.svg" ) );
++    QPixmap menuIcon = QIcon( ":/toolbar/dvd_menu.svg" ).pixmap( 48 );
++    {
++        QPainter tint( &menuIcon );
++        tint.setCompositionMode( QPainter::CompositionMode_SourceIn );
++        tint.fillRect( menuIcon.rect(), QColor( 240, 239, 241 ) );
++    }
++    menu->setIcon( QIcon( menuIcon ) );
+     menu->setIconSize( QSize( 16, 16 ) );
+     menu->setStyleSheet( "QToolButton { background: transparent; border: none; }"
+                          "QToolButton:hover { background: rgba(255, 255, 255, 36); }" );

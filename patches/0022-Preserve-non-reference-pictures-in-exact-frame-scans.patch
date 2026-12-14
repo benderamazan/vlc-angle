@@ -1,0 +1,37 @@
+From 120844a53939752b828da055a525149a138b86c1 Mon Sep 17 00:00:00 2001
+From: Codex <codex@openai.com>
+Date: Fri, 11 Dec 2026 15:12:35 +0100
+Subject: [PATCH 22/22] Preserve non-reference pictures in exact frame scans
+
+---
+ src/input/es_out.c | 10 ++++++++--
+ 1 file changed, 8 insertions(+), 2 deletions(-)
+
+diff --git a/src/input/es_out.c b/src/input/es_out.c
+index 00550c9..bcb8c28 100644
+--- a/src/input/es_out.c
++++ b/src/input/es_out.c
+@@ -2088,6 +2088,12 @@ static int EsOutSend( es_out_t *out, es_out_id_t *es, block_t *p_block )
+         return VLC_SUCCESS;
+     }
+ 
++    /* A frame seek needs every picture from the selected video decoder.
++     * Preroll can discard non-reference frames before the decoder's PTS scan. */
++    const bool video_frame_seek = p_sys->b_frame_seek && es == p_sys->video.p_main_es;
++    if( video_frame_seek )
++        p_block->i_flags &= ~BLOCK_FLAG_PREROLL;
++
+     /* Mark preroll blocks */
+     if( p_sys->i_preroll_end >= 0 )
+     {
+@@ -2111,8 +2117,8 @@ static int EsOutSend( es_out_t *out, es_out_id_t *es, block_t *p_block )
+ 
+         /* If i_date is still invalid (first/all non dated), expect to be in preroll */
+ 
+-        if( i_date == VLC_TICK_INVALID ||
+-            es->i_pts_level < p_sys->i_preroll_end )
++        if( !video_frame_seek &&
++            (i_date == VLC_TICK_INVALID || es->i_pts_level < p_sys->i_preroll_end) )
+             p_block->i_flags |= BLOCK_FLAG_PREROLL;
+     }
+ 

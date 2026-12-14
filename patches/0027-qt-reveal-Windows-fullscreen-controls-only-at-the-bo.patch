@@ -1,0 +1,254 @@
+From b664d54f101bec2fec7801673a4629d32c4d53f2 Mon Sep 17 00:00:00 2001
+From: Codex <codex@openai.com>
+Date: Fri, 11 Dec 2026 16:14:08 +0100
+Subject: [PATCH 27/30] qt: reveal Windows fullscreen controls only at the
+ bottom edge
+
+---
+ modules/gui/qt/components/controller.cpp | 131 +++++++++++++++++++++--
+ modules/gui/qt/components/controller.hpp |   7 +-
+ 2 files changed, 126 insertions(+), 12 deletions(-)
+
+diff --git a/modules/gui/qt/components/controller.cpp b/modules/gui/qt/components/controller.cpp
+index fce2ae7..7dd2b4d 100644
+--- a/modules/gui/qt/components/controller.cpp
++++ b/modules/gui/qt/components/controller.cpp
+@@ -45,6 +45,7 @@
+ #include "adapters/seekpoints.hpp"
+ 
+ #include <QToolButton>
++#include <QCursor>
+ #include <QHBoxLayout>
+ #include <QPainter>
+ #include <QProxyStyle>
+@@ -55,6 +56,9 @@
+ #include <QApplication>
+ #include <QWindow>
+ #include <QScreen>
++#ifdef _WIN32
++# include <windows.h>
++#endif
+ #if QT_VERSION < QT_VERSION_CHECK(5, 10, 0)
+ #include <QDesktopWidget>
+ #endif
+@@ -68,6 +72,23 @@ constexpr int fullscreenTrackHeight = 3;
+ constexpr int fullscreenVolumeWidth = 160;
+ constexpr int fullscreenVolumeGap = 16;
+ constexpr int fullscreenMenuWidth = 48;
++constexpr int fullscreenCursorInterval = 33;
++
++QRect fullscreenBottomZone( const QRect &screen )
++{
++    return QRect( screen.left(), screen.bottom() + 1 - fullscreenStripHeight,
++                  screen.width(), fullscreenStripHeight );
++}
++
++bool fullscreenPointerButtonPressed()
++{
++#ifdef _WIN32
++    return ( GetAsyncKeyState( VK_LBUTTON ) | GetAsyncKeyState( VK_MBUTTON ) |
++             GetAsyncKeyState( VK_RBUTTON ) ) & 0x8000;
++#else
++    return QApplication::mouseButtons() != Qt::NoButton;
++#endif
++}
+ 
+ class FullscreenSliderStyle final : public QProxyStyle
+ {
+@@ -916,6 +937,12 @@ FullscreenControllerWidget::FullscreenControllerWidget( intf_thread_t *_p_i, QWi
+     p_hideTimer = new QTimer( this );
+     p_hideTimer->setSingleShot( true );
+     connect( p_hideTimer, &QTimer::timeout, this, &FullscreenControllerWidget::hideFSC );
++    if( useMinimalLayout )
++    {
++        p_cursorTimer = new QTimer( this );
++        p_cursorTimer->setInterval( fullscreenCursorInterval );
++        connect( p_cursorTimer, &QTimer::timeout, this, &FullscreenControllerWidget::trackFullscreenCursor );
++    }
+ 
+     /* slow hiding timer */
+ #if HAVE_TRANSPARENCY
+@@ -1106,6 +1133,16 @@ void FullscreenControllerWidget::showFSC()
+     show();
+ }
+ 
++void FullscreenControllerWidget::hideFSC()
++{
++    p_hideTimer->stop();
++#if HAVE_TRANSPARENCY
++    p_slowHideTimer->stop();
++#endif
++    b_mouse_over = false;
++    hide();
++}
++
+ /**
+  * Plane to hide fullscreen controller
+  */
+@@ -1167,8 +1204,7 @@ void FullscreenControllerWidget::updateFullwidthGeometry( int number )
+     {
+         if( QWindow *window = windowHandle() )
+             window->setScreen( screen );
+-        setGeometry( screenGeometry.x(), screenGeometry.bottom() + 1 - height(),
+-                     screenGeometry.width(), height() );
++        setGeometry( fullscreenBottomZone( screenGeometry ) );
+         return;
+     }
+ 
+@@ -1197,6 +1233,14 @@ void FullscreenControllerWidget::setTargetScreen(int screennumber)
+ 
+ int FullscreenControllerWidget::targetScreen()
+ {
++    if( useMinimalLayout && parentWidget()->isFullScreen() )
++    {
++        auto *window = parentWidget()->windowHandle();
++        const int currentScreen = window ? QGuiApplication::screens().indexOf( window->screen() ) : -1;
++        if( currentScreen >= 0 )
++            return currentScreen;
++    }
++
+     if( i_screennumber < 0 || i_screennumber >= QGuiApplication::screens().length() )
+     {
+ #if QT_VERSION >= QT_VERSION_CHECK(5, 10, 0)
+@@ -1217,6 +1261,67 @@ int FullscreenControllerWidget::targetScreen()
+     return i_screennumber;
+ }
+ 
++QRect FullscreenControllerWidget::bottomZone()
++{
++    const auto *screen = QGuiApplication::screens().value( targetScreen(), QGuiApplication::primaryScreen() );
++    return screen ? fullscreenBottomZone( screen->geometry() ) : QRect();
++}
++
++void FullscreenControllerWidget::refreshFullscreenCursorTracking()
++{
++    vlc_mutex_lock( &lock );
++    const bool fullscreen = b_fullscreen;
++    vlc_mutex_unlock( &lock );
++
++    if( fullscreen )
++    {
++        if( !p_cursorTimer->isActive() )
++        {
++            cursorWasInBottomZone = bottomZone().contains( QCursor::pos() );
++            p_cursorTimer->start();
++        }
++    }
++    else
++    {
++        p_cursorTimer->stop();
++        hideFSC();
++    }
++}
++
++void FullscreenControllerWidget::trackFullscreenCursor()
++{
++    /* The native video output reports decoded-video coordinates. In a
++     * letterbox those do not reliably distinguish the physical bottom edge. */
++    const QRect zone = bottomZone();
++    const bool inBottomZone = zone.contains( QCursor::pos() );
++    const bool enteredBottomZone = inBottomZone && !cursorWasInBottomZone;
++    cursorWasInBottomZone = inBottomZone;
++
++    if( !parentWidget()->isActiveWindow() && !isActiveWindow() )
++        return;
++
++    if( inBottomZone )
++    {
++        if( !isHidden() )
++        {
++            if( geometry() != zone )
++                restoreFSC();
++            p_hideTimer->stop();
++#if HAVE_TRANSPARENCY
++            if( p_slowHideTimer->isActive() )
++            {
++                p_slowHideTimer->stop();
++                setWindowOpacity( f_opacity );
++            }
++#endif
++        }
++        else if( enteredBottomZone && !fullscreenPointerButtonPressed() )
++            showFSC();
++    }
++    else if( !isHidden() && !p_hideTimer->isActive() && !fullscreenPointerButtonPressed() )
++        planHideFSC();
++}
++
+ /**
+  * event handling
+  * events: show, hide, start timer for hiding
+@@ -1380,7 +1485,8 @@ void FullscreenControllerWidget::enterEvent( QEvent *event )
+  */
+ void FullscreenControllerWidget::leaveEvent( QEvent *event )
+ {
+-    planHideFSC();
++    if( !useMinimalLayout )
++        planHideFSC();
+ 
+     b_mouse_over = false;
+     event->accept();
+@@ -1509,8 +1615,10 @@ void FullscreenControllerWidget::fullscreenChanged( vout_thread_t *p_vout,
+         msg_Dbg( p_vout, "Qt: Entering Fullscreen" );
+         b_fullscreen = true;
+         i_hide_timeout = i_timeout;
+-        var_AddCallback( p_vout, "mouse-moved",
+-                FullscreenControllerWidgetMouseMoved, this );
++        if( useMinimalLayout )
++            QMetaObject::invokeMethod( this, "refreshFullscreenCursorTracking", Qt::QueuedConnection );
++        else
++            var_AddCallback( p_vout, "mouse-moved", FullscreenControllerWidgetMouseMoved, this );
+     }
+     /* Quitting fullscreen, unregistering callback */
+     else if( !b_fs && b_fullscreen )
+@@ -1518,12 +1626,13 @@ void FullscreenControllerWidget::fullscreenChanged( vout_thread_t *p_vout,
+         msg_Dbg( p_vout, "Qt: Quitting Fullscreen" );
+         b_fullscreen = false;
+         i_hide_timeout = i_timeout;
+-        var_DelCallback( p_vout, "mouse-moved",
+-                FullscreenControllerWidgetMouseMoved, this );
+-
+-        /* Force fs hiding */
+-        IMEvent *eHide = new IMEvent( IMEvent::FullscreenControlHide, 0 );
+-        QApplication::postEvent( this, eHide );
++        if( useMinimalLayout )
++            QMetaObject::invokeMethod( this, "refreshFullscreenCursorTracking", Qt::QueuedConnection );
++        else
++        {
++            var_DelCallback( p_vout, "mouse-moved", FullscreenControllerWidgetMouseMoved, this );
++            QApplication::postEvent( this, new IMEvent( IMEvent::FullscreenControlHide, 0 ) );
++        }
+     }
+     vlc_mutex_unlock( &lock );
+ }
+diff --git a/modules/gui/qt/components/controller.hpp b/modules/gui/qt/components/controller.hpp
+index 50dc31c..afd69a3 100644
+--- a/modules/gui/qt/components/controller.hpp
++++ b/modules/gui/qt/components/controller.hpp
+@@ -270,6 +270,8 @@ public:
+ 
+ private:
+     void createMinimalLayout();
++    QRect bottomZone();
++    void trackFullscreenCursor();
+     static int FullscreenChanged( vlc_object_t *obj,
+                     const char *, vlc_value_t, vlc_value_t new_val, void *data );
+ 
+@@ -302,13 +304,16 @@ protected:
+ private slots:
+     void showFSC();
+     void planHideFSC();
+-    void hideFSC() { hide(); }
++    void hideFSC();
+     void slowHideFSC();
+     void restoreFSC();
+     void centerFSC( int );
++    void refreshFullscreenCursorTracking();
+ 
+ private:
+     QTimer *p_hideTimer;
++    QTimer *p_cursorTimer = nullptr;
++    bool cursorWasInBottomZone = false;
+ #if HAVE_TRANSPARENCY
+     QTimer *p_slowHideTimer;
+     bool b_slow_hide_begin;

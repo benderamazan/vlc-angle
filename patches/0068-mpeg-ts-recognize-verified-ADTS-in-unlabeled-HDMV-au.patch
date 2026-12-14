@@ -1,0 +1,118 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Codex <codex@openai.com>
+Date: Sat, 12 Dec 2026 10:57:31 +0100
+Subject: [PATCH 68/70] mpeg/ts: recognize verified ADTS in unlabeled HDMV
+ audio PES
+
+Limit the fallback to fast-seekable BDAV, a descriptorless primary audio PID, and two complete ADTS frames with matching fixed headers. Peek a bounded prefix to avoid moving past the first video keyframe.
+---
+ modules/demux/mpeg/ts_psi.c | 86 +++++++++++++++++++++++++++++++++++++
+ 1 file changed, 86 insertions(+)
+
+diff --git a/modules/demux/mpeg/ts_psi.c b/modules/demux/mpeg/ts_psi.c
+index ebb4b72..3e99ba8 100644
+--- a/modules/demux/mpeg/ts_psi.c
++++ b/modules/demux/mpeg/ts_psi.c
+@@ -1488,6 +1488,88 @@ static void PIDFillFormat( demux_t *p_demux, ts_stream_t *p_pes,
+     }
+ }
+ 
++/* FFmpeg can mux ADTS into an HDMV primary audio PID as unlabelled
++ * private PES. Never infer a codec from the PID or a lone sync word. */
++static bool ProbeHDMVADTS( demux_sys_t *sys, const dvbpsi_pmt_t *pmt,
++                          const dvbpsi_pmt_es_t *es )
++{
++    if( !sys->b_canfastseek || sys->i_packet_size != 192 ||
++        sys->i_packet_header_size != 4 || es->i_pid < 0x1100 ||
++        es->i_pid > 0x111f || es->p_first_descriptor )
++        return false;
++
++    const dvbpsi_descriptor_t *dr = pmt->p_first_descriptor;
++    while( dr && (dr->i_tag != 0x05 || dr->i_length != 4 ||
++                  memcmp( dr->p_data, "HDMV", 4 )) )
++        dr = dr->p_next;
++    if( !dr )
++        return false;
++
++    /* Peek only, so probing cannot consume the first video keyframe. */
++    const uint8_t *data;
++    const ssize_t len = vlc_stream_Peek( sys->stream, &data, 1024 * 192 );
++    uint8_t audio[4096];
++    size_t used = 0, remaining = 0, start = 0;
++    unsigned cc = 0, frames = 0;
++    for( ssize_t off = 0; off + 192 <= len; off += 192 )
++    {
++        const uint8_t *ts = data + off + 4;
++        if( ts[0] != 0x47 )
++            return false;
++        if( (GetWBE( ts + 1 ) & 0x1fff) != es->i_pid || !(ts[3] & 0x10) )
++            continue;
++        if( (ts[1] & 0x80) || (ts[3] & 0xc0) ) /* error or scrambled */
++            return false;
++
++        size_t pos = (ts[3] & 0x20) ? 5 + ts[4] : 4;
++        if( pos >= 188 )
++            return false;
++        if( ts[1] & 0x40 )
++        {
++            const uint8_t *pes = ts + pos;
++            if( remaining || 188 - pos < 9 || memcmp( pes, "\x00\x00\x01", 3 ) ||
++                (pes[3] & 0xe0) != 0xc0 || (pes[6] & 0xf0) != 0x80 )
++                return false;
++            const size_t size = GetWBE( pes + 4 );
++            pos += 9 + pes[8];
++            if( pos > 188 || size <= 3u + pes[8] )
++                return false;
++            remaining = size - 3 - pes[8];
++        }
++        else if( !remaining )
++            continue;
++        if( used && (ts[3] & 0x0f) != cc )
++            return false;
++        cc = (ts[3] + 1) & 0x0f;
++
++        const size_t copy = __MIN( __MIN( 188 - pos, remaining ), sizeof(audio) - used );
++        memcpy( audio + used, ts + pos, copy );
++        used += copy;
++        remaining -= copy;
++
++        /* Require two complete ADTS frames with matching fixed headers. */
++        while( used - start >= 7 )
++        {
++            const uint8_t *h = audio + start;
++            if( h[0] != 0xff || (h[1] & 0xf6) != 0xf0 ||
++                ((h[2] >> 2) & 0x0f) >= 13 || (h[6] & 3) ||
++                memcmp( audio, h, 3 ) || ((audio[3] ^ h[3]) & 0xf0) )
++                return false;
++            const size_t size = ((h[3] & 3) << 11) | (h[4] << 3) | (h[5] >> 5);
++            if( size <= ((h[1] & 1) ? 7u : 9u) )
++                return false;
++            if( size > used - start )
++                break;
++            if( ++frames == 2 )
++                return true;
++            start += size;
++        }
++        if( used == sizeof(audio) )
++            break;
++    }
++    return false;
++}
++
+ static void FillPESFromDvbpsiES( demux_t *p_demux,
+                                  const dvbpsi_pmt_t *p_dvbpsipmt,
+                                  const dvbpsi_pmt_es_t *p_dvbpsies,
+@@ -1533,6 +1615,10 @@ static void FillPESFromDvbpsiES( demux_t *p_demux,
+         case 0x06:
+             /* Handle PES private data */
+             PMTSetupEs0x06( p_demux, p_pes, p_dvbpsies );
++            if( registration_type == TS_PMT_REGISTRATION_BLURAY &&
++                p_pes->p_es->fmt.i_cat == UNKNOWN_ES &&
++                ProbeHDMVADTS( p_demux->p_sys, p_dvbpsipmt, p_dvbpsies ) )
++                PIDFillFormat( p_demux, p_pes, 0x0f, &type_change );
+             break;
+         case 0x0a: /* DSM-CC */
+         case 0x0b:
+-- 
+2.56.1
+

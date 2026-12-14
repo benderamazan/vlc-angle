@@ -1,0 +1,62 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Codex <codex@openai.com>
+Date: Sat, 12 Dec 2026 09:55:17 +0100
+Subject: [PATCH 64/66] Wrap adjacent folder playback by natural name or
+ modification date
+
+---
+ modules/gui/qt/main_interface.cpp | 20 +++++++++++++++-----
+ 1 file changed, 15 insertions(+), 5 deletions(-)
+
+diff --git a/modules/gui/qt/main_interface.cpp b/modules/gui/qt/main_interface.cpp
+index 3cbf009..d104af5 100644
+--- a/modules/gui/qt/main_interface.cpp
++++ b/modules/gui/qt/main_interface.cpp
+@@ -1895,18 +1895,22 @@ static int adjacentFolderFileByDate( const QDir &folder, const QStringList &file
+     using DateRank = QPair<qint64, int>;
+     const DateRank start( current.lastModified().toMSecsSinceEpoch(), index );
+     DateRank best = start;
++    DateRank wrap = start;
+     for( int i = 0; i < files.size(); ++i )
+     {
+         if( i == index )
+             continue;
+         // A file's modification time can change without a directory notification.
+         const DateRank candidate( QFileInfo( folder, files.at( i ) ).lastModified().toMSecsSinceEpoch(), i );
++        // Track the opposite end in this pass, using name order to break ties.
++        if( direction > 0 ? candidate < wrap : wrap < candidate )
++            wrap = candidate;
+         const bool closer = direction > 0 ? start < candidate && ( best == start || candidate < best )
+                                           : candidate < start && ( best == start || best < candidate );
+         if( closer )
+             best = candidate;
+     }
+-    return best == start ? -1 : best.second;
++    return best == start ? wrap.second : best.second;
+ }
+ 
+ void MainInterface::playAdjacentFolderFile( int direction, bool fromToolbar )
+@@ -1984,10 +1988,16 @@ void MainInterface::playAdjacentFolderFile( int direction, bool fromToolbar )
+         index = files.indexOf( name );
+     }
+ 
+-    const int target = order == FOLDER_BY_DATE ? adjacentFolderFileByDate( folder, files, current, index, direction )
+-                                               : index + direction;
+-    if( target < 0 || target >= files.size() )
+-        return;
++    if( files.size() < 2 )
++        return; // Never reopen the only clip in the folder.
++
++    int target = index + direction;
++    if( order == FOLDER_BY_DATE )
++        target = adjacentFolderFileByDate( folder, files, current, index, direction );
++    else if( target < 0 )
++        target = files.size() - 1;
++    else if( target >= files.size() )
++        target = 0;
+     const QString targetMrl = toURI( toNativeSeparators( folder.absoluteFilePath( files.at( target ) ) ) );
+     if( targetMrl.isEmpty() )
+         return;
+-- 
+2.56.1
+

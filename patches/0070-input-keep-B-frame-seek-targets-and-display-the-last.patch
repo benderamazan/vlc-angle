@@ -1,0 +1,153 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Codex <codex@openai.com>
+Date: Sat, 12 Dec 2026 11:04:17 +0100
+Subject: [PATCH 70/70] input: keep B-frame seek targets and display the last
+ queued picture
+
+Retain eligible timestamps across reordered preroll packets. At EOF follow the presented frame after the transport clock stops and give a scheduled final picture time to reach the screen, bounded by its display date.
+---
+ src/input/decoder.c | 29 ++++++++++++++++++++++++++++-
+ src/input/input.c   | 30 ++++++++++++++++++++++--------
+ 2 files changed, 50 insertions(+), 9 deletions(-)
+
+diff --git a/src/input/decoder.c b/src/input/decoder.c
+index 483e95a..ab5ba15 100644
+--- a/src/input/decoder.c
++++ b/src/input/decoder.c
+@@ -134,6 +134,9 @@ struct decoder_owner_sys_t
+     size_t step_cache_bytes;
+     /* Pause */
+     vlc_tick_t pause_date;
++    /* Last scheduled output picture, protected by p_fifo. */
++    vlc_tick_t queued_video_pts;
++    vlc_tick_t queued_video_date;
+     unsigned frames_countdown;
+     bool paused;
+ 
+@@ -789,7 +792,12 @@ static inline void DecoderUpdatePreroll( int64_t *pi_preroll, const block_t *p,
+                                         bool video )
+ {
+     if( p->i_flags & BLOCK_FLAG_PREROLL )
+-        *pi_preroll = INT64_MAX;
++    {
++        /* A future reference picture may precede an earlier B-picture in
++         * decode order. Keep the first eligible presentation timestamp. */
++        if( !video || *pi_preroll == INT64_MIN || (p->i_flags & BLOCK_FLAG_DISCONTINUITY) )
++            *pi_preroll = INT64_MAX;
++    }
+     /* Check if we can use the packet for end of preroll */
+     else if( (p->i_flags & BLOCK_FLAG_DISCONTINUITY) &&
+              (p->i_buffer == 0 || (p->i_flags & BLOCK_FLAG_CORRUPTED)) )
+@@ -1224,6 +1232,8 @@ static int DecoderPlayVideo( decoder_t *p_dec, picture_t *p_picture,
+         vlc_fifo_Unlock( p_owner->p_fifo );
+         goto discard;
+     }
++    p_owner->queued_video_pts = p_picture->media_pts;
++    p_owner->queued_video_date = p_picture->b_force ? VLC_TICK_INVALID : p_picture->date;
+     if( unlikely(p_owner->paused) && likely(p_owner->frames_countdown > 0) )
+         p_owner->frames_countdown--;
+     vlc_fifo_Unlock( p_owner->p_fifo );
+@@ -1860,6 +1870,8 @@ static decoder_t * CreateDecoder( vlc_object_t *p_parent,
+         return NULL;
+     }
+     p_owner->i_preroll_end = INT64_MIN;
++    p_owner->queued_video_pts = VLC_TICK_INVALID;
++    p_owner->queued_video_date = VLC_TICK_INVALID;
+     p_owner->step_boundary = VLC_TICK_INVALID;
+     p_owner->step_candidate = NULL;
+     p_owner->step_backward = false;
+@@ -2272,6 +2284,8 @@ bool input_DecoderIsEmpty( decoder_t * p_dec )
+         vlc_fifo_Unlock( p_owner->p_fifo );
+         return false;
+     }
++    const vlc_tick_t last_pts = p_owner->queued_video_pts;
++    const vlc_tick_t last_date = p_owner->paused ? VLC_TICK_INVALID : p_owner->queued_video_date;
+     vlc_fifo_Unlock( p_owner->p_fifo );
+ 
+     bool b_empty;
+@@ -2283,7 +2297,19 @@ bool input_DecoderIsEmpty( decoder_t * p_dec )
+     else
+ #endif
+     if( p_owner->fmt.i_cat == VIDEO_ES && p_owner->p_vout != NULL )
++    {
+         b_empty = vout_IsEmpty( p_owner->p_vout );
++        /* The display thread takes the next picture out of the FIFO before
++         * its display deadline. Let it present that last picture at EOF.
++         * Ignore stale or distant deadlines and never wait while paused. */
++        if( b_empty && last_date > VLC_TICK_INVALID && last_pts > VLC_TICK_INVALID &&
++            vout_GetDisplayedMediaPts( p_owner->p_vout, NULL ) != last_pts )
++        {
++            const vlc_tick_t remaining = last_date - mdate();
++            if( remaining > -VLC_TICK_FROM_MS(20) && remaining <= VLC_TICK_FROM_MS(250) )
++                b_empty = false;
++        }
++    }
+     else if( p_owner->fmt.i_cat == AUDIO_ES )
+         b_empty = !p_owner->b_draining || p_owner->drained;
+     else
+@@ -2341,6 +2367,7 @@ void input_DecoderFlush( decoder_t *p_dec )
+      * dequeued by DecoderThread and there is no need to flush a second time in
+      * a row. */
+     p_owner->flushing = true;
++    p_owner->queued_video_date = VLC_TICK_INVALID;
+ 
+     /* Flush video/spu decoder when paused: increment frames_countdown in order
+      * to display one frame/subtitle */
+diff --git a/src/input/input.c b/src/input/input.c
+index 4d1ac12..213c52d 100644
+--- a/src/input/input.c
++++ b/src/input/input.c
+@@ -663,6 +663,14 @@ static int MainLoopTryRepeat( input_thread_t *p_input )
+     return VLC_SUCCESS;
+ }
+ 
++static bool ControlGetFrameTime( input_thread_private_t *priv, vlc_tick_t *pts,
++                                 vlc_tick_t *time, unsigned *serial )
++{
++    return es_out_Control( priv->p_es_out, ES_OUT_GET_DISPLAYED_MEDIA_PTS,
++                           pts, serial ) == VLC_SUCCESS &&
++           demux_Control( priv->master->p_demux, DEMUX_GET_FRAME_TIME, *pts, time ) == VLC_SUCCESS;
++}
++
+ /**
+  * Update timing infos and statistics.
+  */
+@@ -685,6 +693,20 @@ static void MainLoopStatistics( input_thread_t *p_input )
+                        DEMUX_GET_LENGTH, &i_length ) )
+         i_length = 0;
+ 
++    /* The final transport clock may precede the end of the video. Once
++     * demuxing has stopped, follow the pictures still reaching the screen. */
++    if( priv->master->b_eof && priv->i_state == PLAYING_S && i_length > i_time &&
++        priv->paused_seek_position < 0.f && !es_out_GetBuffering( priv->p_es_out ) )
++    {
++        vlc_tick_t pts, displayed;
++        if( ControlGetFrameTime( priv, &pts, &displayed, NULL ) &&
++            displayed > i_time && displayed <= i_length && i_length > 0 )
++        {
++            i_time = displayed;
++            f_position = (double)i_time / i_length;
++        }
++    }
++
+     if( priv->paused_seek_position >= 0.f && i_length > 0 )
+     {
+         /* The demuxer may buffer past the picture shown during a paused seek. */
+@@ -1905,14 +1927,6 @@ static void ControlPause( input_thread_t *p_input, vlc_tick_t i_control_date )
+     input_ChangeState( p_input, i_state );
+ }
+ 
+-static bool ControlGetFrameTime( input_thread_private_t *priv, vlc_tick_t *pts,
+-                                 vlc_tick_t *time, unsigned *serial )
+-{
+-    return es_out_Control( priv->p_es_out, ES_OUT_GET_DISPLAYED_MEDIA_PTS,
+-                           pts, serial ) == VLC_SUCCESS &&
+-           demux_Control( priv->master->p_demux, DEMUX_GET_FRAME_TIME, *pts, time ) == VLC_SUCCESS;
+-}
+-
+ static bool ControlSeekFrame( input_thread_t *input, vlc_tick_t pts,
+                               vlc_tick_t time, bool backward, unsigned generation )
+ {
+-- 
+2.56.1
+

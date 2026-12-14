@@ -1,0 +1,29 @@
+From d4949fafb548ebd20029a751ac21f31fbdda0075 Mon Sep 17 00:00:00 2001
+From: Codex <codex@openai.com>
+Date: Fri, 11 Dec 2026 18:22:33 +0100
+Subject: [PATCH 34/34] Read top-level MP4 boxes that extend to end of file
+
+---
+ modules/demux/mp4/libmp4.c | 9 +++++++++
+ 1 file changed, 9 insertions(+)
+
+diff --git a/modules/demux/mp4/libmp4.c b/modules/demux/mp4/libmp4.c
+index 1f2468e..0d70857 100644
+--- a/modules/demux/mp4/libmp4.c
++++ b/modules/demux/mp4/libmp4.c
+@@ -357,6 +357,15 @@ static MP4_Box_t *MP4_ReadBoxRestricted( stream_t *p_stream, MP4_Box_t *p_father
+     if ( !MP4_PeekBoxHeader( p_stream, &peekbox ) )
+         return NULL;
+ 
++    /* A top-level box with size zero extends to the end of the file. */
++    if( peekbox.i_shortsize == 0 && p_father && p_father->i_type == ATOM_root &&
++        peekbox.i_pos >= p_father->i_pos )
++    {
++        const uint64_t i_offset = peekbox.i_pos - p_father->i_pos;
++        if( i_offset < p_father->i_size )
++            peekbox.i_size = p_father->i_size - i_offset;
++    }
++
+     if( peekbox.i_size < 8 )
+     {
+         msg_Warn( p_stream, "found an invalid sized %"PRIu64" box %4.4s @%"PRIu64 ,

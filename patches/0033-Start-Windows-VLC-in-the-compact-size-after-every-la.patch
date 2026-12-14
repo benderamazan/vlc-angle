@@ -1,0 +1,37 @@
+From 476b88c559d29dde838239305d8867ddf048cfb2 Mon Sep 17 00:00:00 2001
+From: Codex <codex@openai.com>
+Date: Fri, 11 Dec 2026 18:21:02 +0100
+Subject: [PATCH 33/34] Start Windows VLC in the compact size after every
+ launch
+
+---
+ modules/gui/qt/main_interface.cpp | 9 ++++-----
+ 1 file changed, 4 insertions(+), 5 deletions(-)
+
+diff --git a/modules/gui/qt/main_interface.cpp b/modules/gui/qt/main_interface.cpp
+index d5da4cb..43b7ca8 100644
+--- a/modules/gui/qt/main_interface.cpp
++++ b/modules/gui/qt/main_interface.cpp
+@@ -297,7 +297,9 @@ MainInterface::MainInterface( intf_thread_t *_p_intf ) : QVLCMW( _p_intf )
+         togglePlaylist();
+ 
+ #ifdef _WIN32
+-    QVLCTools::restoreWidgetPosition( p_intf, "CompactWindow", this, QSize(440, 320) );
++    const QRect desktop = QGuiApplication::primaryScreen()->availableGeometry();
++    const QSize startupSize = QSize( 440, 320 ).boundedTo( desktop.size() );
++    setGeometry( QStyle::alignedRect( Qt::LeftToRight, Qt::AlignCenter, startupSize, desktop ) );
+ #else
+     QVLCTools::restoreWidgetPosition( settings, this, QSize(600, 420) );
+ #endif
+@@ -348,10 +350,7 @@ MainInterface::~MainInterface()
+     settings->setValue( "playlistSize", stackWidgetsSizes[playlistWidget] );
+     settings->endGroup();
+ 
+-    /* Save this size */
+-#ifdef _WIN32
+-    QVLCTools::saveWidgetPosition( p_intf, "CompactWindow", this );
+-#else
++#ifndef _WIN32
+     QVLCTools::saveWidgetPosition(settings, this);
+ #endif
+ 

@@ -1,0 +1,90 @@
+From f8e0616929e3c6409ac545541e99d781ad0c43f9 Mon Sep 17 00:00:00 2001
+From: Codex <codex@openai.com>
+Date: Fri, 11 Dec 2026 16:18:08 +0100
+Subject: [PATCH 30/30] direct3d11: fill fullscreen when zooming into a
+ selected region
+
+---
+ modules/video_output/win32/events.c | 40 ++++++++++++++++++++++++-----
+ 1 file changed, 34 insertions(+), 6 deletions(-)
+
+diff --git a/modules/video_output/win32/events.c b/modules/video_output/win32/events.c
+index 7764505..b836927 100644
+--- a/modules/video_output/win32/events.c
++++ b/modules/video_output/win32/events.c
+@@ -71,6 +71,8 @@ struct inspection
+     unsigned source_x, source_y;
+     video_orientation_t orientation;
+     RECT viewport;
++    SIZE region_size;
++    POINT region_center; /* twice the center position, in display-oriented source pixels */
+     vout_display_place_t place;
+     POINT anchor;
+     RECT drag_viewport;
+@@ -319,6 +321,27 @@ static void InspectionCrop(const video_format_t *source, RECT viewport,
+     crop->i_visible_height = labs(b.y - a.y);
+ }
+ 
++static RECT FillInspectionRegion(const struct inspection *inspection,
++                                 const video_format_t *source,
++                                 const vout_display_cfg_t *cfg)
++{
++    const double source_sar = source->i_sar_num != 0 && source->i_sar_den != 0
++                            ? (double)source->i_sar_num / source->i_sar_den : 1.0;
++    const double display_sar = (double)cfg->display.sar.num / cfg->display.sar.den;
++    const double aspect = (double)cfg->display.width / cfg->display.height * display_sar *
++                          (ORIENT_IS_SWAP(source->orientation) ? source_sar : 1.0 / source_sar);
++    const double width = fmax(inspection->region_size.cx, inspection->region_size.cy * aspect);
++    const double height = width / aspect;
++    const RECT bounds = inspection->bounds;
++    const double scale = fmin(1.0, fmin(bounds.right / width, bounds.bottom / height));
++    const LONG crop_width = ClampCoordinate(lround(width * scale), 1, bounds.right);
++    const LONG crop_height = ClampCoordinate(lround(height * scale), 1, bounds.bottom);
++    const LONG x = (inspection->region_center.x - crop_width) / 2;
++    const LONG y = (inspection->region_center.y - crop_height) / 2;
++
++    return MoveInspectionRect((RECT){ 0, 0, crop_width, crop_height }, bounds, x, y);
++}
++
+ static void ResetInspection(struct inspection *inspection)
+ {
+     inspection->mode = INSPECTION_FIT;
+@@ -429,12 +452,13 @@ bool EventThreadPlaceInspection(event_thread_t *event, const video_format_t *sou
+     }
+     else if (inspection->mode == INSPECTION_REGION)
+     {
++        if (cfg->display.width > 0 && cfg->display.height > 0)
++        {
++            inspection->viewport = FillInspectionRegion(inspection, source, cfg);
++            *place = (vout_display_place_t){ .width = cfg->display.width,
++                                            .height = cfg->display.height };
++        }
+         InspectionCrop(source, inspection->viewport, crop);
+-        vout_display_cfg_t fit = *cfg;
+-        fit.is_display_filled = true;
+-        fit.align.horizontal = VOUT_DISPLAY_ALIGN_CENTER;
+-        fit.align.vertical = VOUT_DISPLAY_ALIGN_CENTER;
+-        vout_display_PlacePicture(place, crop, &fit, true);
+     }
+ 
+     if (inspection->drag != INSPECTION_IDLE &&
+@@ -486,6 +510,9 @@ static void UpdateInspectionDrag(struct inspection *inspection, POINT point,
+         inspection->viewport = MoveInspectionRect(viewport, inspection->bounds,
+             lround((anchor.x - point.x) * scale_x),
+             lround((anchor.y - point.y) * scale_y));
++        if (inspection->mode == INSPECTION_REGION)
++            inspection->region_center = (POINT){ inspection->viewport.left + inspection->viewport.right,
++                                                 inspection->viewport.top + inspection->viewport.bottom };
+         inspection->changed = true;
+     }
+     else if (inspection->drag == INSPECTION_SELECT)
+@@ -507,7 +534,8 @@ static void UpdateInspectionDrag(struct inspection *inspection, POINT point,
+             region.right = __MIN(region.right, viewport.right);
+             region.bottom = __MIN(region.bottom, viewport.bottom);
+             inspection->mode = INSPECTION_REGION;
+-            inspection->viewport = region;
++            inspection->region_size = (SIZE){ region.right - region.left, region.bottom - region.top };
++            inspection->region_center = (POINT){ region.left + region.right, region.top + region.bottom };
+             inspection->changed = true;
+         }
+     }

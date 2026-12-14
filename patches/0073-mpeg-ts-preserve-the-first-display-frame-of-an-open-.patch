@@ -1,0 +1,52 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Codex <codex@openai.com>
+Date: Sat, 12 Dec 2026 11:16:49 +0100
+Subject: [PATCH] mpeg/ts: preserve the first display frame of an open GOP
+
+Detect presentation timestamps preceding the new access picture in decode order. Seek to the preceding GOP when that boundary is requested exactly so a leading frame cannot displace the selected picture.
+---
+ modules/demux/mpeg/ts.c | 14 +++++++++++++-
+ 1 file changed, 13 insertions(+), 1 deletion(-)
+
+diff --git a/modules/demux/mpeg/ts.c b/modules/demux/mpeg/ts.c
+index ab7a8cf..c3492bf 100644
+--- a/modules/demux/mpeg/ts.c
++++ b/modules/demux/mpeg/ts.c
+@@ -907,7 +907,12 @@ struct m2ts_index
+     int64_t size;
+     uint16_t pid;
+     unsigned count;
+-    struct { vlc_tick_t pts; int64_t offset; } points[1024];
++    struct
++    {
++        vlc_tick_t pts;
++        uint32_t offset;
++        bool leading;
++    } points[1024];
+ };
+ 
+ static void PESDataChainHandle( vlc_object_t *, void *, block_t *, ts_90khz_t );
+@@ -992,6 +997,8 @@ static bool ReadM2TSIndex( demux_t *demux, struct m2ts_index *idx )
+                 idx->points[idx->count].pts = pts;
+                 idx->points[idx->count++].offset = pos + n;
+             }
++            else if( pts < idx->points[idx->count - 1].pts )
++                idx->points[idx->count - 1].leading = true;
+         }
+         pos += len;
+     }
+@@ -1055,6 +1062,11 @@ static int SeekM2TS( demux_t *demux, const ts_pmt_t *pmt, vlc_tick_t time )
+     unsigned n = idx->count - 1;
+     while( n && idx->points[n].pts > target )
+         --n;
++    /* In an open GOP, a leading picture can arrive after the access
++     * picture but carry an earlier PTS. Start one GOP earlier when the
++     * user requests that exact boundary so preroll can reorder both. */
++    if( n && target == idx->points[n].pts && idx->points[n].leading )
++        --n;
+     if( vlc_stream_Seek( demux->s, idx->points[n].offset ) )
+         return VLC_EGENERIC;
+     ReadyQueuesPostSeek( demux );
+-- 
+2.56.1
+

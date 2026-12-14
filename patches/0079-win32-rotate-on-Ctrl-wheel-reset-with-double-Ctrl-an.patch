@@ -1,0 +1,353 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Codex <codex@openai.com>
+Date: Sat, 12 Dec 2026 12:08:35 +0100
+Subject: [PATCH] win32: rotate on Ctrl+wheel, reset with double Ctrl and quit
+ on double Shift
+
+Use a single release-based detector for Qt and the embedded video surface. Cancel on other keys, scrolling, mouse buttons and focus loss so that region zoom and pan are independent of tapping. Respect existing R gestures and prefer rotation over old subtitle wheel bindings.
+---
+ include/vlc_actions.h               |  6 +++
+ modules/gui/qt/main_interface.cpp   | 48 +++++++++++++++++-
+ modules/gui/qt/menus.cpp            | 36 ++++++++------
+ modules/video_output/win32/events.c | 29 +++++++++++
+ src/libvlc-module.c                 | 12 +++--
+ src/misc/actions.c                  | 76 +++++++++++++++++++++++++++++
+ 6 files changed, 188 insertions(+), 19 deletions(-)
+
+diff --git a/include/vlc_actions.h b/include/vlc_actions.h
+index 2f2bd23..37b5a22 100644
+--- a/include/vlc_actions.h
++++ b/include/vlc_actions.h
+@@ -48,6 +48,12 @@ libvlc_InternalActionsClean(libvlc_int_t *p_libvlc);
+ # define KEY_MODIFIER_ROTATE 0x20000000
+ # define KEY_MODIFIER_FLIP   0x40000000
+ # define KEY_MODIFIER_EXPOSURE 0x60000000
++/* Input phases for view-modifier. Keyboard and pointer events can
++ * arrive on different Windows threads for the same embedded player. */
++enum {
++    VLC_VIEW_CANCEL = 1, VLC_VIEW_CTRL_PRESS, VLC_VIEW_CTRL_RELEASE,
++    VLC_VIEW_SHIFT_PRESS, VLC_VIEW_SHIFT_RELEASE,
++};
+ #endif
+ 
+ #define KEY_UNSET            0x00000000
+diff --git a/modules/gui/qt/main_interface.cpp b/modules/gui/qt/main_interface.cpp
+index 82743bf..e5b2ffd 100644
+--- a/modules/gui/qt/main_interface.cpp
++++ b/modules/gui/qt/main_interface.cpp
+@@ -1855,7 +1855,9 @@ void MainInterface::wheelEvent( QWheelEvent *e )
+         modifiers == Qt::NoModifier;
+     int chord = 0;
+ #ifdef _WIN32
+-    if( vertical && modifiers == Qt::AltModifier )
++    if( vertical && modifiers == Qt::ControlModifier )
++        chord = KEY_MODIFIER_CTRL;
++    else if( vertical && modifiers == Qt::AltModifier )
+         chord = KEY_MODIFIER_ALT;
+     else if( vertical && modifiers == Qt::NoModifier )
+     {
+@@ -2076,6 +2078,50 @@ bool MainInterface::eventFilter( QObject *obj, QEvent *event )
+         return true;
+     }
+ 
++#ifdef _WIN32
++    /* Observe releases without consuming Ctrl or Shift. The video surface
++     * may receive a drag or wheel event while Qt retains keyboard focus. */
++    int phase = 0;
++    const QEvent::Type type = event->type();
++    if( type == QEvent::KeyPress || type == QEvent::KeyRelease || type == QEvent::ShortcutOverride )
++    {
++        auto *key = static_cast<QKeyEvent *>( event );
++        const bool ctrl = key->key() == Qt::Key_Control;
++        if( !ctrl && key->key() != Qt::Key_Shift )
++        {
++            if( type != QEvent::KeyRelease )
++                phase = VLC_VIEW_CANCEL;
++        }
++        else if( type != QEvent::ShortcutOverride && !key->isAutoRepeat() && obj->isWidgetType() )
++        {
++            const QWidget *top = static_cast<QWidget *>( obj )->window();
++            const QWidget *focus = QApplication::focusWidget();
++            const auto other = ctrl ? Qt::ShiftModifier : Qt::ControlModifier;
++            if( ( top == this || top == fullscreenControls ) &&
++                !QApplication::activeModalWidget() && !QApplication::activePopupWidget() &&
++                !( key->modifiers() & ( other | Qt::AltModifier | Qt::MetaModifier ) ) &&
++                QApplication::mouseButtons() == Qt::NoButton &&
++                !qobject_cast<const QLineEdit *>( focus ) && !qobject_cast<const QTextEdit *>( focus ) &&
++                !qobject_cast<const QPlainTextEdit *>( focus ) && !qobject_cast<const QComboBox *>( focus ) &&
++                !qobject_cast<const QAbstractSpinBox *>( focus ) )
++            {
++                if( type == QEvent::KeyPress )
++                    phase = ctrl ? VLC_VIEW_CTRL_PRESS : VLC_VIEW_SHIFT_PRESS;
++                else
++                    phase = ctrl ? VLC_VIEW_CTRL_RELEASE : VLC_VIEW_SHIFT_RELEASE;
++            }
++            else
++                phase = VLC_VIEW_CANCEL;
++        }
++    }
++    else if( type == QEvent::Wheel || type == QEvent::MouseButtonPress ||
++             type == QEvent::MouseButtonDblClick || type == QEvent::ApplicationDeactivate ||
++             type == QEvent::WindowDeactivate || type == QEvent::Shortcut )
++        phase = VLC_VIEW_CANCEL;
++    if( phase )
++        var_SetInteger( p_intf->obj.libvlc, "view-modifier", phase );
++#endif
++
+     if( event->type() == QEvent::ShortcutOverride || event->type() == QEvent::KeyPress )
+     {
+         const int key = qtEventToVLCKey( static_cast<QKeyEvent *>( event ) );
+diff --git a/modules/gui/qt/menus.cpp b/modules/gui/qt/menus.cpp
+index 2fe3ac7..ac06163 100644
+--- a/modules/gui/qt/menus.cpp
++++ b/modules/gui/qt/menus.cpp
+@@ -690,12 +690,30 @@ static QAction *addViewAction( intf_thread_t *p_intf, QMenu *menu,
+ 
+ static void addVideoViewEntries( intf_thread_t *p_intf, QMenu *menu )
+ {
++    auto viewKey = [p_intf]( const char *name ) {
++        uint_fast32_t *keys = nullptr;
++        QString shortcut;
++        if( vlc_actions_get_keycodes( p_intf, name, false, &keys ) )
++        {
++            shortcut = VLCKeyToString( keys[0], true );
++            if( shortcut.size() == 1 || ( shortcut.size() >= 2 && shortcut.at( shortcut.size() - 2 ) == '+' ) )
++                shortcut[shortcut.size() - 1] = shortcut.at( shortcut.size() - 1 ).toUpper();
++        }
++        free( keys );
++        return shortcut;
++    };
++    auto rotateKey = [&viewKey]( const char *name, const QString &alternate ) -> QString {
++        const QString shortcut = viewKey( name );
++        return shortcut.isEmpty() ? alternate : qtr( "%1 or %2" ).arg( shortcut, alternate );
++    };
+     QMenu *orientation = addActionWithSubmenu( menu, "video-view-command", qtr( "Rotate and Flip" ) );
+-    addViewAction( p_intf, orientation, qtr( "Rotate 90° clockwise" ), qtr( "R + Wheel Up" ),
++    addViewAction( p_intf, orientation, qtr( "Rotate 90° clockwise" ),
++                   rotateKey( "view-rotate-cw", qtr( "R + Wheel Up" ) ),
+                    ACTIONID_VIEW_ROTATE_CW );
+-    addViewAction( p_intf, orientation, qtr( "Rotate 90° counterclockwise" ), qtr( "R + Wheel Down" ),
++    addViewAction( p_intf, orientation, qtr( "Rotate 90° counterclockwise" ),
++                   rotateKey( "view-rotate-ccw", qtr( "R + Wheel Down" ) ),
+                    ACTIONID_VIEW_ROTATE_CCW );
+-    addViewAction( p_intf, orientation, qtr( "Reset rotation" ), qtr( "Double-tap R" ),
++    addViewAction( p_intf, orientation, qtr( "Reset rotation" ), qtr( "Double-tap Ctrl or R" ),
+                    ACTIONID_VIEW_ROTATE_RESET );
+     orientation->addSeparator();
+     addViewAction( p_intf, orientation, qtr( "Flip vertically" ), qtr( "Y + Wheel Up" ),
+@@ -713,18 +731,6 @@ static void addVideoViewEntries( intf_thread_t *p_intf, QMenu *menu )
+     addViewAction( p_intf, exposure, qtr( "Reset exposure" ), qtr( "Double-tap 2" ),
+                    ACTIONID_EXPOSURE_RESET );
+ 
+-    auto viewKey = [p_intf]( const char *name ) {
+-        uint_fast32_t *keys = nullptr;
+-        QString shortcut;
+-        if( vlc_actions_get_keycodes( p_intf, name, false, &keys ) )
+-        {
+-            shortcut = VLCKeyToString( keys[0], true );
+-            if( shortcut.size() == 1 || ( shortcut.size() >= 2 && shortcut.at( shortcut.size() - 2 ) == '+' ) )
+-                shortcut[shortcut.size() - 1] = shortcut.at( shortcut.size() - 1 ).toUpper();
+-        }
+-        free( keys );
+-        return shortcut;
+-    };
+     auto addEnhancement = [p_intf, menu]( const char *name, const QString &label,
+                                          const QString &shortcut, vlc_action_id_t id ) {
+         QAction *action = addViewAction( p_intf, menu, label, shortcut, id );
+diff --git a/modules/video_output/win32/events.c b/modules/video_output/win32/events.c
+index f1aa581..2b83c83 100644
+--- a/modules/video_output/win32/events.c
++++ b/modules/video_output/win32/events.c
+@@ -1066,6 +1066,35 @@ static void *EventThread( void *p_this )
+             ForgetPlayClick( p_event->hwnd, &play_click );
+             p_event->play_click_pressed = false;
+         }
++        /* Cancel before inspection can consume a drag, or before a
++         * fractional wheel delta has accumulated a full notch. */
++        const bool ctrl = msg.wParam == VK_CONTROL || msg.wParam == VK_LCONTROL ||
++                          msg.wParam == VK_RCONTROL;
++        const bool shift = msg.wParam == VK_SHIFT || msg.wParam == VK_LSHIFT ||
++                           msg.wParam == VK_RSHIFT;
++        const bool down = msg.message == WM_KEYDOWN || msg.message == WM_SYSKEYDOWN;
++        const bool up = msg.message == WM_KEYUP || msg.message == WM_SYSKEYUP;
++        int phase = 0;
++        if ((ctrl || shift) && (down || up))
++        {
++            if (!IsWindowEnabled(GetAncestor(msg.hwnd, GA_ROOT)) ||
++                GetKeyState(ctrl ? VK_SHIFT : VK_CONTROL) < 0 || GetKeyState(VK_MENU) < 0 ||
++                GetKeyState(VK_LWIN) < 0 || GetKeyState(VK_RWIN) < 0 ||
++                GetKeyState(VK_LBUTTON) < 0 || GetKeyState(VK_RBUTTON) < 0 ||
++                GetKeyState(VK_MBUTTON) < 0)
++                phase = VLC_VIEW_CANCEL;
++            else if (up)
++                phase = ctrl ? VLC_VIEW_CTRL_RELEASE : VLC_VIEW_SHIFT_RELEASE;
++            else if (!(msg.lParam & (1L << 30)))
++                phase = ctrl ? VLC_VIEW_CTRL_PRESS : VLC_VIEW_SHIFT_PRESS;
++        }
++        else if (down || msg.message == WM_MOUSEWHEEL || msg.message == WM_MOUSEHWHEEL ||
++                 msg.message == WM_LBUTTONDOWN || msg.message == WM_LBUTTONDBLCLK ||
++                 msg.message == WM_RBUTTONDOWN || msg.message == WM_MBUTTONDOWN ||
++                 msg.message == WM_XBUTTONDOWN)
++            phase = VLC_VIEW_CANCEL;
++        if (phase)
++            var_SetInteger(vd->obj.libvlc, "view-modifier", phase);
+         if (HandleInspectionGesture(p_event, &msg))
+         {
+             if( msg.message == WM_LBUTTONDBLCLK )
+diff --git a/src/libvlc-module.c b/src/libvlc-module.c
+index dc5b431..e64900c 100644
+--- a/src/libvlc-module.c
++++ b/src/libvlc-module.c
+@@ -2408,8 +2408,13 @@ vlc_module_begin ()
+ #   define KEY_SUBDELAY_DOWN      "g"
+ #   define KEY_SUBPOS_DOWN        NULL
+ #   define KEY_SUBPOS_UP          NULL
++# ifdef _WIN32
++#   define KEY_SUBTEXT_SCALEUP    NULL
++#   define KEY_SUBTEXT_SCALEDOWN  NULL
++# else
+ #   define KEY_SUBTEXT_SCALEUP    "Ctrl+Mouse Wheel Up"
+ #   define KEY_SUBTEXT_SCALEDOWN  "Ctrl+Mouse Wheel Down"
++# endif
+ #   define KEY_SUBTEXT_SCALE      "Ctrl+0"
+ #   define KEY_SUBSYNC_MARKAUDIO  "Shift+h"
+ #   define KEY_SUBSYNC_MARKSUB    "Shift+j"
+@@ -2699,9 +2704,10 @@ vlc_module_begin ()
+              N_("Clear fullscreen inspection zoom"), false )
+     add_key( "key-zoom-native-pixels", "1", N_("Show video at 100% pixel size"),
+              N_("Use one screen pixel per video pixel in fullscreen"), false )
+-    add_key( "key-view-rotate-cw", NULL, N_("Rotate video clockwise by 90 degrees"), NULL, false )
+-    add_key( "key-view-rotate-ccw", NULL, N_("Rotate video counterclockwise by 90 degrees"), NULL, false )
+-    add_key( "key-view-rotate-reset", NULL, N_("Reset video rotation"), NULL, false )
++    add_key( "key-view-rotate-cw", "Ctrl+Mouse Wheel Up", N_("Rotate video clockwise by 90 degrees"), NULL, false )
++    add_key( "key-view-rotate-ccw", "Ctrl+Mouse Wheel Down", N_("Rotate video counterclockwise by 90 degrees"), NULL, false )
++    add_key( "key-view-rotate-reset", NULL, N_("Reset video rotation"),
++             N_("Double-tap Ctrl or R to reset rotation."), false )
+     add_key( "key-view-flip-h", NULL, N_("Flip video horizontally"), NULL, false )
+     add_key( "key-view-flip-v", NULL, N_("Flip video vertically"), NULL, false )
+     add_key( "key-view-flip-reset", NULL, N_("Reset video flips"), NULL, false )
+diff --git a/src/misc/actions.c b/src/misc/actions.c
+index e592f0a..40afbda 100644
+--- a/src/misc/actions.c
++++ b/src/misc/actions.c
+@@ -421,6 +421,10 @@ struct vlc_actions_t
+ #ifdef _WIN32
+     vlc_tick_t last_escape;
+     vlc_tick_t last_view_tap;
++    struct {
++        int held, last;
++        vlc_tick_t down, released;
++    } modifier;
+     unsigned view_key;
+ #endif
+     const char *ppsz_keys[];
+@@ -460,6 +464,51 @@ static int vlc_filtered_key_to_action (vlc_object_t *obj, const char *varname,
+     return vlc_key_to_action (obj, varname, prevkey, curkey, data);
+ }
+ 
++#ifdef _WIN32
++/* Serialized by the variable callback across Qt and the video thread.
++ * Wait for release before acting: even the second press may be an
++ * ordinary shortcut, selection, pan or high-resolution wheel gesture. */
++static int modifier_event (vlc_object_t *obj, const char *name,
++                           vlc_value_t old, vlc_value_t value, void *data)
++{
++    VLC_UNUSED(name); VLC_UNUSED(old);
++    vlc_actions_t *as = data;
++    const int phase = value.i_int;
++    const vlc_tick_t now = mdate();
++    const vlc_tick_t interval = CLOCK_FREQ * 2 / 5;
++    if (phase == VLC_VIEW_CTRL_PRESS || phase == VLC_VIEW_SHIFT_PRESS)
++    {
++        if (as->modifier.held == phase)
++            return VLC_SUCCESS;
++        if (as->modifier.held || as->modifier.last != phase)
++            as->modifier.last = 0;
++        as->modifier.held = phase;
++        as->modifier.down = now;
++        return VLC_SUCCESS;
++    }
++    const int held = as->modifier.held;
++    as->modifier.held = 0;
++    if (phase != VLC_VIEW_CANCEL && !held)
++        return VLC_SUCCESS; /* duplicate release or a consumed press */
++    if (((held == VLC_VIEW_CTRL_PRESS && phase == VLC_VIEW_CTRL_RELEASE) ||
++         (held == VLC_VIEW_SHIFT_PRESS && phase == VLC_VIEW_SHIFT_RELEASE)) &&
++        now - as->modifier.down <= interval)
++    {
++        if (as->modifier.last == held && now - as->modifier.released <= interval)
++        {
++            as->modifier.last = 0;
++            return var_SetInteger (obj, "key-action", held == VLC_VIEW_SHIFT_PRESS
++                                    ? ACTIONID_QUIT : ACTIONID_VIEW_ROTATE_RESET);
++        }
++        as->modifier.last = held;
++        as->modifier.released = now;
++    }
++    else
++        as->modifier.last = 0;
++    return VLC_SUCCESS;
++}
++#endif
++
+ static int vlc_local_key_to_action (vlc_object_t *obj, const char *varname,
+                                     vlc_value_t prevkey, vlc_value_t curkey,
+                                     void *data)
+@@ -534,6 +583,21 @@ static int add_mapping (void **map, uint32_t keycode, vlc_action_id_t action)
+         return ENOMEM;
+     if (*pent != entry)
+     {
++#ifdef _WIN32
++        /* Old profiles may explicitly bind the former Ctrl+wheel defaults.
++         * Prefer rotation only for that conflict. Preserve custom bindings. */
++        if (((keycode == (KEY_MODIFIER_CTRL | KEY_MOUSEWHEELUP) &&
++              action == ACTIONID_VIEW_ROTATE_CW) ||
++             (keycode == (KEY_MODIFIER_CTRL | KEY_MOUSEWHEELDOWN) &&
++              action == ACTIONID_VIEW_ROTATE_CCW)) &&
++            ((*pent)->action == ACTIONID_SUBTITLE_TEXT_SCALE_UP ||
++             (*pent)->action == ACTIONID_SUBTITLE_TEXT_SCALE_DOWN))
++        {
++            (*pent)->action = action;
++            free (entry);
++            return 0;
++        }
++#endif
+         free (entry);
+         return EEXIST;
+     }
+@@ -621,6 +685,7 @@ int libvlc_InternalActionsInit (libvlc_int_t *libvlc)
+     as->last_escape = VLC_TICK_INVALID;
+     as->view_key = 0;
+     as->last_view_tap = VLC_TICK_INVALID;
++    memset (&as->modifier, 0, sizeof(as->modifier));
+ #endif
+ 
+     var_Create (obj, "key-pressed", VLC_VAR_INTEGER);
+@@ -659,6 +724,10 @@ int libvlc_InternalActionsInit (libvlc_int_t *libvlc)
+                          var_InheritInteger (obj, "hotkeys-y-wheel-mode"));
+ 
+     libvlc_priv(libvlc)->actions = as;
++#ifdef _WIN32
++    if (var_Create (obj, "view-modifier", VLC_VAR_INTEGER) == VLC_SUCCESS)
++        var_AddCallback (obj, "view-modifier", modifier_event, as);
++#endif
+     var_AddCallback (obj, "key-pressed", vlc_local_key_to_action, as);
+     var_AddCallback (obj, "global-key-pressed", vlc_key_to_action,
+                      &as->global_map);
+@@ -678,6 +747,13 @@ void libvlc_InternalActionsClean (libvlc_int_t *libvlc)
+     if (unlikely(as == NULL))
+         return;
+ 
++#ifdef _WIN32
++    if (var_Type (libvlc, "view-modifier"))
++    {
++        var_DelCallback (libvlc, "view-modifier", modifier_event, as);
++        var_Destroy (libvlc, "view-modifier");
++    }
++#endif
+     var_DelCallback (libvlc, "global-key-pressed", vlc_key_to_action,
+                      &as->global_map);
+     var_DelCallback (libvlc, "key-pressed", vlc_local_key_to_action, as);
+-- 
+2.56.1
+

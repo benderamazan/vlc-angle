@@ -1,0 +1,96 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: VLC Angle <dev@localhost>
+Date: Sun, 13 Dec 2026 08:30:00 +0100
+Subject: [PATCH] win32: use 1 to toggle cursor zoom and full-frame fit
+
+---
+ modules/video_output/win32/events.c | 33 ++++++++++++++++++-----------
+ src/libvlc-module.c                 |  6 +++---
+ 2 files changed, 24 insertions(+), 15 deletions(-)
+
+diff --git a/modules/video_output/win32/events.c b/modules/video_output/win32/events.c
+index 40698cf..51e1a92 100644
+--- a/modules/video_output/win32/events.c
++++ b/modules/video_output/win32/events.c
+@@ -644,7 +644,7 @@ static int InspectionCommand(vlc_object_t *object, const char *name,
+                              vlc_value_t old_value, vlc_value_t new_value,
+                              void *opaque)
+ {
+-    VLC_UNUSED(object); VLC_UNUSED(old_value); VLC_UNUSED(new_value);
++    VLC_UNUSED(old_value); VLC_UNUSED(new_value);
+     event_thread_t *event = opaque;
+     struct inspection *inspection = &event->inspection;
+     const bool reset = strcmp(name, "video-inspection-reset") == 0;
+@@ -652,31 +652,40 @@ static int InspectionCommand(vlc_object_t *object, const char *name,
+     const bool have_cursor = !reset && GetCursorPos(&cursor);
+ 
+     vlc_mutex_lock(&event->lock);
+-    if (reset)
++    if (!reset && (!CanStartInspection(event) || inspection->bounds.right <= 0 ||
++                   inspection->bounds.bottom <= 0))
+     {
+-        ResetInspection(inspection);
++        vlc_mutex_unlock(&event->lock);
++        return VLC_SUCCESS;
+     }
+-    else if (CanStartInspection(event) && inspection->bounds.right > 0 &&
+-             inspection->bounds.bottom > 0)
++    /* Use the actual saved mode, including after a pan or a loop. The
++     * second press always fits the video, even if the pointer has moved. */
++    const bool fit = reset || inspection->view.mode == INSPECTION_NATIVE;
++    if (fit)
++        ResetInspection(inspection);
++    else
+     {
+         /* The window origin is cached in screen coordinates with the placement.
+          * A cursor on another monitor or in a margin has no video target. */
+         if (!have_cursor || !InspectionCenterAtCursor(inspection,
+                 (POINT){ cursor.x - event->x, cursor.y - event->y }))
+-        {
+-            if (inspection->view.mode == INSPECTION_NATIVE)
+-                goto done;
+             SetInspectionCenter(inspection, inspection->viewport);
+-        }
+         inspection->view.mode = INSPECTION_NATIVE;
+         inspection->drag = INSPECTION_IDLE;
+     }
+-    else
+-        goto done;
+     SaveInspection(inspection);
+     inspection->changed = true;
+-done:
+     vlc_mutex_unlock(&event->lock);
++
++    /* Stock zoom and autoscale have their own callbacks. Do not invoke
++     * them under the placement lock. An explicit reset already set both. */
++    if (fit && !reset)
++    {
++        if (var_GetFloat(object, "zoom") != 1.f)
++            var_SetFloat(object, "zoom", 1.f);
++        if (!var_GetBool(object, "autoscale"))
++            var_SetBool(object, "autoscale", true);
++    }
+     return VLC_SUCCESS;
+ }
+ 
+diff --git a/src/libvlc-module.c b/src/libvlc-module.c
+index b5df1f0..0efe153 100644
+--- a/src/libvlc-module.c
++++ b/src/libvlc-module.c
+@@ -2704,10 +2704,10 @@ vlc_module_begin ()
+     add_key( "key-zoom-double",   KEY_ZOOM_DOUBLE,
+         ZOOM_DOUBLE_KEY_TEXT,   NULL, false )
+ #ifdef _WIN32
+-    add_key( "key-zoom-fit-screen", "0", N_("Fit video to screen"),
++    add_key( "key-zoom-fit-screen", NULL, N_("Fit video to screen"),
+              N_("Clear fullscreen inspection zoom"), false )
+-    add_key( "key-zoom-native-pixels", "1", N_("Show video at 100% pixel size"),
+-             N_("Center the 100% view on the mouse pointer, keeping the crop inside the video."), false )
++    add_key( "key-zoom-native-pixels", "1", N_("Toggle 100% zoom at the mouse pointer"),
++             N_("Center the native view on the pointer. Press again to fit the whole video."), false )
+     add_key( "key-view-rotate-cw", "Ctrl+Mouse Wheel Up", N_("Rotate video clockwise by 90 degrees"), NULL, false )
+     add_key( "key-view-rotate-ccw", "Ctrl+Mouse Wheel Down", N_("Rotate video counterclockwise by 90 degrees"), NULL, false )
+     add_key( "key-view-rotate-reset", NULL, N_("Reset video rotation"),
+-- 
+2.56.1
+

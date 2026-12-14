@@ -1,0 +1,45 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Codex <codex@openai.com>
+Date: Sat, 12 Dec 2026 11:07:36 +0100
+Subject: [PATCH] input: cancel a pending decoder drain when seeking away from
+ EOF
+
+A paused seek into the last buffered second can leave the old drain pending. If the next seek briefly runs out of input, that drain resets references in the middle of its GOP. Protect drain completion with the FIFO lock, invalidate the old request on flush, and keep any newly queued drain for the next timeline.
+---
+ src/input/decoder.c | 9 +++++++--
+ 1 file changed, 7 insertions(+), 2 deletions(-)
+
+diff --git a/src/input/decoder.c b/src/input/decoder.c
+index ab5ba15..f51e479 100644
+--- a/src/input/decoder.c
++++ b/src/input/decoder.c
+@@ -1828,12 +1828,12 @@ static void *DecoderThread( void *p_data )
+ 
+         /* TODO? Wait for draining instead of polling. */
+         vlc_mutex_lock( &p_owner->lock );
+-        if( p_owner->b_draining && (p_block == NULL) )
++        vlc_fifo_Lock( p_owner->p_fifo );
++        if( p_owner->b_draining && !p_owner->flushing && p_block == NULL )
+         {
+             p_owner->b_draining = false;
+             p_owner->drained = true;
+         }
+-        vlc_fifo_Lock( p_owner->p_fifo );
+         vlc_cond_signal( &p_owner->wait_acknowledge );
+         vlc_mutex_unlock( &p_owner->lock );
+     }
+@@ -2367,6 +2367,11 @@ void input_DecoderFlush( decoder_t *p_dec )
+      * dequeued by DecoderThread and there is no need to flush a second time in
+      * a row. */
+     p_owner->flushing = true;
++    /* A paused seek at EOF may leave a drain queued behind the displayed
++     * frame. It belongs to the discarded timeline. Letting it run when
++     * the new FIFO momentarily empties would drop the decoder references. */
++    p_owner->b_draining = false;
++    p_owner->drained = false;
+     p_owner->queued_video_date = VLC_TICK_INVALID;
+ 
+     /* Flush video/spu decoder when paused: increment frames_countdown in order
+-- 
+2.56.1
+

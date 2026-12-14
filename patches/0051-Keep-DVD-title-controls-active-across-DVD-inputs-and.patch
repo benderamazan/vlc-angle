@@ -1,0 +1,482 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Codex <codex@openai.com>
+Date: Fri, 11 Dec 2026 21:20:13 +0100
+Subject: [PATCH 51/52] Keep DVD title controls active across DVD inputs and
+ Windows renderers
+
+---
+ modules/access/dvdnav.c                 | 29 +++++++++----
+ modules/access/dvdread.c                |  4 ++
+ modules/codec/avcodec/video.c           |  2 +-
+ modules/control/hotkeys.c               |  2 +-
+ modules/video_output/win32/direct3d11.c | 10 +++++
+ modules/video_output/win32/events.c     | 54 ++++++++++++++++++-------
+ src/input/input.c                       |  4 +-
+ src/input/var.c                         |  2 +-
+ src/video_output/video_output.c         | 32 ++++++++++++---
+ src/video_output/vout_internal.h        |  3 ++
+ 10 files changed, 110 insertions(+), 32 deletions(-)
+
+diff --git a/modules/access/dvdnav.c b/modules/access/dvdnav.c
+index 332a7b1..56efaaa 100644
+--- a/modules/access/dvdnav.c
++++ b/modules/access/dvdnav.c
+@@ -165,6 +165,7 @@ struct demux_sys_t
+     vlc_mutex_t vout_lock;
+     vout_thread_t *p_vout;
+     bool interactive_video;
++    bool menu_domain;
+     struct
+     {
+         vlc_mutex_t lock;
+@@ -334,6 +335,10 @@ static int CommonOpen( vlc_object_t *p_this,
+     var_AddCallback( p_demux->p_input, "dvd-angle-next", EventAngle, p_demux );
+     var_Create( p_demux->p_input, "dvd-interactive", VLC_VAR_BOOL );
+     var_SetBool( p_demux->p_input, "dvd-interactive", true );
++    var_Create( p_demux->p_input, "dvd-menu-domain", VLC_VAR_BOOL );
++    var_SetBool( p_demux->p_input, "dvd-menu-domain", true );
++    var_Create( p_demux->p_input, "dvd-video", VLC_VAR_BOOL );
++    var_SetBool( p_demux->p_input, "dvd-video", true );
+ 
+     /* FIXME hack hack hack hack FIXME */
+     /* Get p_input and create variable */
+@@ -348,6 +353,7 @@ static int CommonOpen( vlc_object_t *p_this,
+ 
+     /* catch vout creation event */
+     p_sys->interactive_video = true;
++    p_sys->menu_domain = true;
+     vlc_mutex_init( &p_sys->vout_lock );
+     vlc_mutex_init( &p_sys->mouse.lock );
+     var_AddCallback( p_demux->p_input, "intf-event", EventIntf, p_demux );
+@@ -613,6 +619,8 @@ static void Close( vlc_object_t *p_this )
+     var_DelCallback( p_demux->p_input, "dvd-angle-next", EventAngle, p_demux );
+     var_Destroy( p_demux->p_input, "dvd-angle-next" );
+     var_Destroy( p_demux->p_input, "dvd-interactive" );
++    var_Destroy( p_demux->p_input, "dvd-menu-domain" );
++    var_Destroy( p_demux->p_input, "dvd-video" );
+ 
+     /* Stop vout event handler */
+     var_DelCallback( p_demux->p_input, "intf-event", EventIntf, p_demux );
+@@ -621,7 +629,6 @@ static void Close( vlc_object_t *p_this )
+         msg_Warn( p_sys->p_vout, "removing dangling mouse DVD callbacks" );
+         var_DelCallback( p_sys->p_vout, "mouse-moved", EventMouse, p_demux );
+         var_DelCallback( p_sys->p_vout, "mouse-clicked", EventMouse, p_demux );
+-        var_Destroy( p_sys->p_vout, "dvd-interactive" );
+         vlc_object_release( p_sys->p_vout );
+     }
+     vlc_mutex_destroy( &p_sys->vout_lock );
+@@ -965,10 +972,17 @@ static int ControlInternal( demux_t *p_demux, int i_query, ... )
+     return i_result;
+ }
+ 
+-static void SetInteractiveVideo( demux_t *p_demux, bool interactive )
++static void SetVideoDomain( demux_t *p_demux, bool menu, bool interactive )
+ {
+     demux_sys_t *p_sys = p_demux->p_sys;
+     vlc_mutex_lock( &p_sys->vout_lock );
++    if( p_sys->menu_domain != menu )
++    {
++        p_sys->menu_domain = menu;
++        var_SetBool( p_demux->p_input, "dvd-menu-domain", menu );
++        if( p_sys->p_vout != NULL )
++            var_SetBool( p_sys->p_vout, "dvd-menu-domain", menu );
++    }
+     if( p_sys->interactive_video != interactive )
+     {
+         p_sys->interactive_video = interactive;
+@@ -1187,7 +1201,7 @@ static int Demux( demux_t *p_demux )
+         msg_Dbg( p_demux, "     - vtsN=%d", event->new_vtsN );
+         msg_Dbg( p_demux, "     - domain=%d", event->new_domain );
+ 
+-        SetInteractiveVideo( p_demux, true );
++        SetVideoDomain( p_demux, true, true );
+         if( atomic_exchange( &p_sys->button_packet_valid, false ) )
+             ButtonUpdate( p_demux, false );
+         SetButtonStream( p_demux, 0 );
+@@ -1318,7 +1332,9 @@ static int Demux( demux_t *p_demux )
+             }
+             p_sys->seek_target = 0;
+         }
+-        SetInteractiveVideo( p_demux, b_has_buttons || !b_title );
++        /* Buttons over the movie retain ordinary click and key navigation.
++         * Their presence does not turn an entire title into a menu. */
++        SetVideoDomain( p_demux, !b_title, b_has_buttons || !b_title );
+         if( b_has_buttons || b_title )
+             p_sys->b_retry_root_menu = false;
+         bool b_had_buttons = atomic_exchange( &p_sys->button_packet_valid,
+@@ -1384,7 +1400,7 @@ static int Demux( demux_t *p_demux )
+ 
+     case DVDNAV_HOP_CHANNEL:
+         msg_Dbg( p_demux, "DVDNAV_HOP_CHANNEL" );
+-        SetInteractiveVideo( p_demux, true );
++        SetVideoDomain( p_demux, true, true );
+         if( atomic_exchange( &p_sys->button_packet_valid, false ) )
+             ButtonUpdate( p_demux, false );
+         SetButtonStream( p_demux, 0 );
+@@ -1969,16 +1985,15 @@ static int EventIntf( vlc_object_t *p_input, char const *psz_var,
+         {
+             var_DelCallback( p_sys->p_vout, "mouse-moved", EventMouse, p_demux );
+             var_DelCallback( p_sys->p_vout, "mouse-clicked", EventMouse, p_demux );
+-            var_Destroy( p_sys->p_vout, "dvd-interactive" );
+             vlc_object_release( p_sys->p_vout );
+         }
+ 
+         p_sys->p_vout = vout;
+         if( p_sys->p_vout != NULL )
+         {
+-            var_Create( p_sys->p_vout, "dvd-interactive", VLC_VAR_BOOL );
+             var_SetBool( p_sys->p_vout, "dvd-interactive",
+                          p_sys->interactive_video );
++            var_SetBool( p_sys->p_vout, "dvd-menu-domain", p_sys->menu_domain );
+             var_AddCallback( p_sys->p_vout, "mouse-moved", EventMouse, p_demux );
+             var_AddCallback( p_sys->p_vout, "mouse-clicked", EventMouse, p_demux );
+         }
+diff --git a/modules/access/dvdread.c b/modules/access/dvdread.c
+index f4a8959..f3a0de8 100644
+--- a/modules/access/dvdread.c
++++ b/modules/access/dvdread.c
+@@ -289,6 +289,8 @@ static int Open( vlc_object_t *p_this )
+         return VLC_EGENERIC;
+     }
+ 
++    var_Create( p_demux->p_input, "dvd-video", VLC_VAR_BOOL );
++    var_SetBool( p_demux->p_input, "dvd-video", true );
+     return VLC_SUCCESS;
+ }
+ 
+@@ -300,6 +302,8 @@ static void Close( vlc_object_t *p_this )
+     demux_t     *p_demux = (demux_t*)p_this;
+     demux_sys_t *p_sys = p_demux->p_sys;
+ 
++    var_Destroy( p_demux->p_input, "dvd-video" );
++
+     for( int i = 0; i < PS_TK_COUNT; i++ )
+     {
+         ps_track_t *tk = &p_sys->tk[i];
+diff --git a/modules/codec/avcodec/video.c b/modules/codec/avcodec/video.c
+index 35f59e9..449d7fc 100644
+--- a/modules/codec/avcodec/video.c
++++ b/modules/codec/avcodec/video.c
+@@ -1917,7 +1917,7 @@ no_reuse:
+     /* DVD frame inspection copies recent pictures without pinning decoder
+      * surfaces. The video output can still present them with the GPU. */
+     const bool dvd = p_dec->obj.parent != NULL &&
+-                     var_Type(p_dec->obj.parent, "dvd-interactive") == VLC_VAR_BOOL;
++                     var_GetBool(p_dec->obj.parent, "dvd-video");
+     if (!can_hwaccel || dvd)
+         return swfmt;
+ 
+diff --git a/modules/control/hotkeys.c b/modules/control/hotkeys.c
+index 3c26cda..088d52c 100644
+--- a/modules/control/hotkeys.c
++++ b/modules/control/hotkeys.c
+@@ -603,7 +603,7 @@ static int PutAction( intf_thread_t *p_intf, input_thread_t *p_input,
+             if( p_input )
+             {
+                 var_TriggerCallback( p_input, "frame-next" );
+-                if( !var_Type( p_input, "dvd-interactive" ) )
++                if( !var_GetBool( p_input, "dvd-video" ) )
+                     DisplayMessage( p_vout, _("Next frame") );
+             }
+             break;
+diff --git a/modules/video_output/win32/direct3d11.c b/modules/video_output/win32/direct3d11.c
+index 3def394..ac4a58a 100644
+--- a/modules/video_output/win32/direct3d11.c
++++ b/modules/video_output/win32/direct3d11.c
+@@ -1773,10 +1773,13 @@ static int Direct3D11Open(vout_display_t *vd, bool external_device)
+ {
+     vout_display_sys_t *sys = vd->sys;
+     IDXGIFactory2 *dxgifactory;
++    const bool dvd = !external_device && var_GetBool(vd->obj.parent, "dvd-video");
+ 
+     char *psz_hdr = var_InheritString(vd, "d3d11-hdr-mode");
+     sys->hdrMode = HdrModeFromString(VLC_OBJECT(vd), psz_hdr);
+     free(psz_hdr);
++    if (dvd && sys->hdrMode == hdr_Fake)
++        sys->hdrMode = hdr_Auto;
+ 
+     if (!external_device)
+     {
+@@ -1861,6 +1864,13 @@ static int Direct3D11Open(vout_display_t *vd, bool external_device)
+     }
+     free(psz_upscale);
+ 
++    /* The shader sampler can crop the original picture and preserve the same
++     * coordinate space for DVD buttons and subtitles. Processor output is
++     * scaled before the shader and does not support inspection cropping. */
++    if (dvd && (sys->upscaleMode == upscale_VideoProcessor ||
++                sys->upscaleMode == upscale_SuperResolution))
++        sys->upscaleMode = upscale_LinearSampler;
++
+     video_format_Copy(&sys->pool_fmt, &vd->source);
+     video_format_Copy(&sys->quad_fmt, &vd->source);
+     int err = SetupOutputFormat(vd, &sys->pool_fmt, &sys->quad_fmt);
+diff --git a/modules/video_output/win32/events.c b/modules/video_output/win32/events.c
+index 45d0229..a13ad04 100644
+--- a/modules/video_output/win32/events.c
++++ b/modules/video_output/win32/events.c
+@@ -74,6 +74,7 @@ struct inspection
+     SIZE region_size;
+     POINT region_center; /* twice the center position, in display-oriented source pixels */
+     vout_display_place_t place;
++    vout_display_place_t original_place;
+     POINT anchor;
+     RECT drag_viewport;
+     vout_display_place_t drag_place;
+@@ -359,14 +360,12 @@ static void ResetInspection(struct inspection *inspection)
+ 
+ static bool InspectionAvailable(event_thread_t *event, bool fullscreen, bool rectangular)
+ {
+-    if (!rectangular)
++    if (!rectangular || event->use_desktop)
+         return false;
+ 
+-    /* DVDNAV owns this variable. It also covers DVDs opened from file URIs.
+-     * Its playable titles can use the viewport in the window or in either fullscreen mode. */
+-    vlc_value_t dvd_interactive;
+-    if (var_Get(event->vd->obj.parent, "dvd-interactive", &dvd_interactive) == VLC_SUCCESS)
+-        return !dvd_interactive.b_bool;
++    vlc_object_t *vout = event->vd->obj.parent;
++    if (var_GetBool(vout, "dvd-video"))
++        return !var_GetBool(vout, "dvd-menu-domain");
+     return fullscreen;
+ }
+ 
+@@ -374,7 +373,7 @@ static bool CanStartInspection(event_thread_t *event)
+ {
+     /* A menu can become active before the display thread refreshes the placement. */
+     return event->inspection.available &&
+-           !var_GetBool(event->vd->obj.parent, "dvd-interactive");
++           !var_GetBool(event->vd->obj.parent, "dvd-menu-domain");
+ }
+ 
+ static int InspectionCommand(vlc_object_t *object, const char *name,
+@@ -452,6 +451,7 @@ bool EventThreadPlaceInspection(event_thread_t *event, const video_format_t *sou
+     inspection->source_x = source->i_x_offset;
+     inspection->source_y = source->i_y_offset;
+     inspection->orientation = source->orientation;
++    inspection->original_place = *place;
+     inspection->available = InspectionAvailable(event, cfg->is_fullscreen,
+                              source->projection_mode == PROJECTION_MODE_RECTANGULAR);
+     inspection->changed = false;
+@@ -519,9 +519,9 @@ static void CancelInspectionDrag(event_thread_t *event)
+     vlc_mutex_unlock(&event->lock);
+ }
+ 
+-static void UpdateInspectionDrag(struct inspection *inspection, POINT point,
+-                                 bool released)
++static void UpdateInspectionDrag(event_thread_t *event, POINT point, bool released)
+ {
++    struct inspection *inspection = &event->inspection;
+     const POINT anchor = inspection->anchor;
+     const vout_display_place_t place = inspection->drag_place;
+     RECT viewport = inspection->drag_viewport;
+@@ -537,6 +537,11 @@ static void UpdateInspectionDrag(struct inspection *inspection, POINT point,
+             inspection->region_center = (POINT){ inspection->viewport.left + inspection->viewport.right,
+                                                  inspection->viewport.top + inspection->viewport.bottom };
+         inspection->changed = true;
++        if (released)
++            msg_Dbg(event->vd, "video inspection pan source %ld,%ld %ldx%ld",
++                    inspection->viewport.left, inspection->viewport.top,
++                    inspection->viewport.right - inspection->viewport.left,
++                    inspection->viewport.bottom - inspection->viewport.top);
+     }
+     else if (inspection->drag == INSPECTION_SELECT)
+     {
+@@ -560,6 +565,8 @@ static void UpdateInspectionDrag(struct inspection *inspection, POINT point,
+             inspection->region_size = (SIZE){ region.right - region.left, region.bottom - region.top };
+             inspection->region_center = (POINT){ region.left + region.right, region.top + region.bottom };
+             inspection->changed = true;
++            msg_Dbg(event->vd, "video inspection zoom source %ld,%ld %ldx%ld",
++                    region.left, region.top, region.right - region.left, region.bottom - region.top);
+         }
+     }
+ }
+@@ -580,7 +587,7 @@ static bool HandleInspectionGesture(event_thread_t *event, const MSG *msg)
+     {
+         if (inspection->drag != INSPECTION_IDLE &&
+             CanStartInspection(event))
+-            UpdateInspectionDrag(inspection, point, released);
++            UpdateInspectionDrag(event, point, released);
+         if (released)
+         {
+             inspection->captured = false;
+@@ -617,26 +624,43 @@ static bool HandleInspectionGesture(event_thread_t *event, const MSG *msg)
+ 
+ static void SendVideoMousePosition(event_thread_t *event, const MSG *msg)
+ {
++    POINT mouse = { GET_X_LPARAM(msg->lParam), GET_Y_LPARAM(msg->lParam) };
+     vlc_mutex_lock(&event->lock);
+     vout_display_place_t place = event->place;
+-    const video_format_t source = event->source;
++    video_format_t source = event->source;
+     const video_orientation_t orientation = event->inspection.enabled
+                                           ? source.orientation : ORIENT_NORMAL;
++    const bool swap = ORIENT_IS_SWAP(orientation);
++    const bool original_buttons = event->inspection.mode != INSPECTION_FIT &&
++        event->vd->info.subpicture_chromas != NULL &&
++        var_GetBool(event->vd->obj.parent, "dvd-interactive");
++    if (original_buttons)
++    {
++        /* GPU overlays are blended separately, at their original size and
++         * placement. Use those coordinates to hit-test buttons over a title. */
++        place = event->inspection.original_place;
++        const RECT bounds = event->inspection.bounds;
++        source.i_visible_width = swap ? bounds.bottom : bounds.right;
++        source.i_visible_height = swap ? bounds.right : bounds.bottom;
++        source.i_x_offset = event->inspection.source_x;
++        source.i_y_offset = event->inspection.source_y;
++    }
+     vlc_mutex_unlock(&event->lock);
+ 
+     if (place.width == 0 || place.height == 0 ||
+         source.i_visible_width == 0 || source.i_visible_height == 0)
+         return;
+ 
+-    if (msg->hwnd == event->hvideownd)
++    if (original_buttons && msg->hwnd != event->hvideownd)
++        MapWindowPoints(msg->hwnd, event->hvideownd, &mouse, 1);
++    else if (!original_buttons && msg->hwnd == event->hvideownd)
+         place.x = place.y = 0; /* The video child begins at the picture. */
+ 
+-    const bool swap = ORIENT_IS_SWAP(orientation);
+     const LONG width = swap ? source.i_visible_height : source.i_visible_width;
+     const LONG height = swap ? source.i_visible_width : source.i_visible_height;
+     POINT point = {
+-        floor((GET_X_LPARAM(msg->lParam) - place.x) * (double)width / place.width),
+-        floor((GET_Y_LPARAM(msg->lParam) - place.y) * (double)height / place.height),
++        floor((mouse.x - place.x) * (double)width / place.width),
++        floor((mouse.y - place.y) * (double)height / place.height),
+     };
+     point = OrientedSourcePoint(orientation, source.i_visible_width - 1,
+                                  source.i_visible_height - 1, point);
+diff --git a/src/input/input.c b/src/input/input.c
+index 682f69f..40cf6f1 100644
+--- a/src/input/input.c
++++ b/src/input/input.c
+@@ -2581,9 +2581,9 @@ static bool Control( input_thread_t *p_input,
+                 break;
+ 
+             const bool backward = val.i_int < 0;
+-            if( var_Type( p_input, "dvd-interactive" ) )
++            if( var_GetBool( p_input, "dvd-video" ) )
+             {
+-                if( var_GetBool( p_input, "dvd-interactive" ) )
++                if( var_GetBool( p_input, "dvd-menu-domain" ) )
+                     break;
+ 
+                 vlc_tick_t pts;
+diff --git a/src/input/var.c b/src/input/var.c
+index be26f88..b155d03 100644
+--- a/src/input/var.c
++++ b/src/input/var.c
+@@ -853,7 +853,7 @@ static int FrameNextCallback( vlc_object_t *p_this, char const *psz_cmd,
+         input_ControlPush( p_input, INPUT_CONTROL_STEP_FRAME, &newval );
+     else if( strcmp( psz_cmd, "frame-step-cancel" ) == 0 )
+         input_ControlPush( p_input, INPUT_CONTROL_CANCEL_FRAME_STEP, NULL );
+-    else if( var_Type( p_input, "dvd-interactive" ) )
++    else if( var_GetBool( p_input, "dvd-video" ) )
+     {
+         vlc_value_t direction = { .i_int = 1 };
+         input_ControlPush( p_input, INPUT_CONTROL_STEP_FRAME, &direction );
+diff --git a/src/video_output/video_output.c b/src/video_output/video_output.c
+index ee3bcb9..61ba055 100644
+--- a/src/video_output/video_output.c
++++ b/src/video_output/video_output.c
+@@ -113,12 +113,23 @@ static bool VideoFormatIsCropArEqual(video_format_t *dst,
+            dst->i_visible_height == src->i_visible_height;
+ }
+ 
++static void VoutSetDvdState(vout_thread_t *vout, vlc_object_t *input)
++{
++    var_SetBool(vout, "dvd-video", input != NULL && var_GetBool(input, "dvd-video"));
++    var_SetBool(vout, "dvd-interactive",
++                input != NULL && var_GetBool(input, "dvd-interactive"));
++    var_SetBool(vout, "dvd-menu-domain",
++                input != NULL && var_GetBool(input, "dvd-menu-domain"));
++}
++
+ static void VoutChangeInput(vout_thread_t *vout, vlc_object_t *input)
+ {
+     vlc_object_t *previous = vout->p->input;
+     if (previous == input)
+         return;
+ 
++    VoutSetDvdState(vout, input);
++
+     if (previous != NULL) {
+         vlc_mutex_lock(&vout->p->spu_lock);
+         vout->p->input = NULL;
+@@ -165,6 +176,10 @@ static vout_thread_t *VoutCreate(vlc_object_t *object,
+     vout->p->original = original;
+     vout->p->dpb_size = cfg->dpb_size;
+     vout->p->input = NULL;
++    var_Create(vout, "dvd-video", VLC_VAR_BOOL);
++    var_Create(vout, "dvd-interactive", VLC_VAR_BOOL);
++    var_Create(vout, "dvd-menu-domain", VLC_VAR_BOOL);
++    VoutSetDvdState(vout, cfg->input);
+ 
+     vout_control_Init(&vout->p->control);
+     vout_control_PushVoid(&vout->p->control, VOUT_CONTROL_INIT);
+@@ -1282,9 +1297,7 @@ static int ThreadDisplayRenderPicture(vout_thread_t *vout, picture_t *source,
+ 
+ static bool ThreadDvdTitle(vout_thread_t *vout)
+ {
+-    vlc_value_t interactive;
+-    return var_Get(vout, "dvd-interactive", &interactive) == VLC_SUCCESS &&
+-           !interactive.b_bool;
++    return var_GetBool(vout, "dvd-video") && !var_GetBool(vout, "dvd-menu-domain");
+ }
+ 
+ static void ThreadPublishPicture(vout_thread_t *vout, const picture_t *picture)
+@@ -1395,7 +1408,7 @@ static int ThreadDisplayPicture(vout_thread_t *vout, vlc_tick_t *deadline)
+ 
+     const vlc_tick_t requested = vout->p->step.requested_pts;
+     if (deadline && requested != VLC_TICK_INVALID &&
+-        var_GetBool(vout, "dvd-interactive"))
++        var_GetBool(vout, "dvd-menu-domain"))
+         vout->p->step.requested_pts = VLC_TICK_INVALID;
+     else if (deadline && requested != VLC_TICK_INVALID && paused &&
+         vout->p->displayed.current != NULL &&
+@@ -1773,6 +1786,9 @@ static void ThreadExecuteViewpoint(vout_thread_t *vout,
+ 
+ static int ThreadStart(vout_thread_t *vout, vout_display_state_t *state)
+ {
++#ifdef _WIN32
++    vout->p->dvd_display = var_GetBool(vout, "dvd-video");
++#endif
+     vlc_mouse_Init(&vout->p->mouse);
+     vout->p->decoder_fifo = picture_fifo_New();
+     vout->p->decoder_pool = NULL;
+@@ -1919,7 +1935,13 @@ static int ThreadReinit(vout_thread_t *vout,
+      * previous format). */
+     vout->p->original.i_sar_num = original.i_sar_num;
+     vout->p->original.i_sar_den = original.i_sar_den;
+-    if (video_format_IsSimilar(&original, &vout->p->original)) {
++    bool reuse_display = video_format_IsSimilar(&original, &vout->p->original);
++#ifdef _WIN32
++    /* DVD opens a crop-capable display pipeline. A saved display may have
++     * used a hardware processor for the preceding regular video. */
++    reuse_display &= vout->p->dvd_display == var_GetBool(vout, "dvd-video");
++#endif
++    if (reuse_display) {
+         if (cfg->dpb_size <= vout->p->dpb_size) {
+             video_format_Clean(&original);
+             return VLC_SUCCESS;
+diff --git a/src/video_output/vout_internal.h b/src/video_output/vout_internal.h
+index 1b16fa2..ba4f321 100644
+--- a/src/video_output/vout_internal.h
++++ b/src/video_output/vout_internal.h
+@@ -130,6 +130,9 @@ struct vout_thread_sys_t
+ 
+     /* */
+     bool            is_late_dropped;
++#ifdef _WIN32
++    bool            dvd_display;
++#endif
+ 
+     /* Video filter2 chain */
+     struct {
+-- 
+2.56.1
+

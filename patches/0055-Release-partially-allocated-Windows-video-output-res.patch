@@ -1,0 +1,383 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Codex <codex@openai.com>
+Date: Sat, 12 Dec 2026 07:11:42 +0100
+Subject: [PATCH 55/56] Release partially allocated Windows video output
+ resources
+
+---
+ modules/video_chroma/d3d11_fmt.c        |  7 ++-
+ modules/video_output/win32/direct3d11.c | 73 +++++++++++++++----------
+ modules/video_output/win32/events.c     | 17 ++----
+ modules/video_output/win32/wingdi.c     | 61 ++++++++++++---------
+ 4 files changed, 90 insertions(+), 68 deletions(-)
+
+diff --git a/modules/video_chroma/d3d11_fmt.c b/modules/video_chroma/d3d11_fmt.c
+index dd1baa0..e95574e 100644
+--- a/modules/video_chroma/d3d11_fmt.c
++++ b/modules/video_chroma/d3d11_fmt.c
+@@ -132,8 +132,11 @@ int D3D11_AllocateShaderView(vlc_object_t *obj, ID3D11Device *d3ddevice,
+     {
+         while (--i >= 0)
+         {
+-            ID3D11ShaderResourceView_Release(resourceView[i]);
+-            resourceView[i] = NULL;
++            if (resourceView[i] != NULL)
++            {
++                ID3D11ShaderResourceView_Release(resourceView[i]);
++                resourceView[i] = NULL;
++            }
+         }
+         return VLC_EGENERIC;
+     }
+diff --git a/modules/video_output/win32/direct3d11.c b/modules/video_output/win32/direct3d11.c
+index ac4a58a..a66582f 100644
+--- a/modules/video_output/win32/direct3d11.c
++++ b/modules/video_output/win32/direct3d11.c
+@@ -327,6 +327,7 @@ static int Open(vlc_object_t *object)
+     vout_display_sys_t *sys = vd->sys = calloc(1, sizeof(vout_display_sys_t));
+     if (unlikely(sys == NULL))
+         return VLC_ENOMEM;
++    sys->sharedHandle = INVALID_HANDLE_VALUE;
+     int ret = D3D11_Create(vd, &sys->hd3d, true);
+     if (unlikely(ret != VLC_SUCCESS))
+         goto error;
+@@ -386,8 +387,6 @@ static int Open(vlc_object_t *object)
+         var_SetFloat(vd->obj.parent, "d3d11-exposure", isfinite(stops) ? stops : 0.0f);
+         sys->exposure_control = true;
+     }
+-    sys->sharedHandle = INVALID_HANDLE_VALUE;
+-
+     vd->pool    = Pool;
+     vd->prepare = Prepare;
+     vd->display = Display;
+@@ -1041,46 +1040,52 @@ static void CallUpdateRects(vout_display_t *vd)
+ static int CreateStaging(vout_display_t *vd, ID3D11DeviceContext *shared_context)
+ {
+     vout_display_sys_t *sys = vd->sys;
+-    ID3D11Texture2D *textures[D3D11_MAX_SHADER_VIEW] = {0};
++    picture_sys_t staging = {0};
++    HANDLE shared = INVALID_HANDLE_VALUE;
+     video_format_t surface_fmt = sys->pool_fmt;
+     surface_fmt.i_width  = sys->picQuad.i_width;
+     surface_fmt.i_height = sys->picQuad.i_height;
+ 
+     if (AllocateTextures(vd, &sys->d3d_dev, sys->picQuad.formatInfo, &surface_fmt,
+-                         false, shared_context != NULL, 1, textures))
++                         false, shared_context != NULL, 1, staging.texture))
+     {
+         msg_Err(vd, "Failed to allocate the staging texture");
+         return VLC_EGENERIC;
+     }
+ 
+-    sys->picQuad.resourceCount = DxgiResourceCount(sys->picQuad.formatInfo);
+     if (D3D11_AllocateShaderView(vd, sys->d3d_dev.d3ddevice, sys->picQuad.formatInfo,
+-                                 textures, 0, sys->stagingSys.resourceView))
++                                 staging.texture, 0, staging.resourceView))
+     {
+         msg_Err(vd, "Failed to allocate the staging shader view");
+-        return VLC_EGENERIC;
++        goto error;
+     }
+ 
+-    for (unsigned plane = 0; plane < D3D11_MAX_SHADER_VIEW; plane++)
+-        sys->stagingSys.texture[plane] = textures[plane];
+-
+-
+     if (shared_context)
+     {
+-        assert(sys->sharedHandle == INVALID_HANDLE_VALUE);
+-        HRESULT hr;
+         IDXGIResource1* sharedResource = NULL;
+-        ID3D11Resource_QueryInterface(sys->stagingSys.resource[0], &IID_IDXGIResource1, (void**)&sharedResource);
+-        hr = IDXGIResource1_CreateSharedHandle(sharedResource, NULL, DXGI_SHARED_RESOURCE_READ|DXGI_SHARED_RESOURCE_WRITE, NULL, &sys->sharedHandle);
+-        IDXGIResource1_Release(sharedResource);
++        HRESULT hr = ID3D11Resource_QueryInterface(staging.resource[0], &IID_IDXGIResource1,
++                                                   (void**)&sharedResource);
++        if (SUCCEEDED(hr))
++        {
++            hr = IDXGIResource1_CreateSharedHandle(sharedResource, NULL,
++                     DXGI_SHARED_RESOURCE_READ | DXGI_SHARED_RESOURCE_WRITE, NULL, &shared);
++            IDXGIResource1_Release(sharedResource);
++        }
+         if (FAILED(hr))
+         {
+             msg_Err(vd, "Failed to get the shared handle");
+-            return VLC_EGENERIC;
++            goto error;
+         }
+     }
+ 
++    sys->stagingSys = staging;
++    sys->sharedHandle = shared;
++    sys->picQuad.resourceCount = DxgiResourceCount(sys->picQuad.formatInfo);
+     return VLC_SUCCESS;
++
++error:
++    ReleasePictureSys(&staging);
++    return VLC_EGENERIC;
+ }
+ 
+ #if !VLC_WINSTORE_APP
+@@ -1160,13 +1165,13 @@ static void Prepare(vout_display_t *vd, picture_t *picture, subpicture_t *subpic
+         if (sys->scaleProc && D3D11_UpscalerUsed(sys->scaleProc))
+         {
+             if (D3D11_UpscalerScale(VLC_OBJECT(vd), sys->scaleProc, p_sys) != VLC_SUCCESS)
+-                return;
++                goto unlock;
+             p_sys = D3D11_UpscalerGetOutput(sys->scaleProc);
+         }
+         if (sys->tonemapProc)
+         {
+             if (FAILED(D3D11_TonemapperProcess(VLC_OBJECT(vd), sys->tonemapProc, p_sys)))
+-                return;
++                goto unlock;
+             p_sys = D3D11_TonemapperGetOutput(sys->tonemapProc);
+         }
+ 
+@@ -1382,17 +1387,25 @@ static void Prepare(vout_display_t *vd, picture_t *picture, subpicture_t *subpic
+         else
+             sys->renderFence++;
+ 
+-        ResetEvent(sys->renderFinished);
+-        ID3D11Fence_SetEventOnCompletion(sys->d3dRenderFence, sys->renderFence, sys->renderFinished);
+-        ID3D11DeviceContext4_Signal(sys->d3dcontext4, sys->d3dRenderFence, sys->renderFence);
+-
+-        WaitForSingleObject(sys->renderFinished, INFINITE);
+-        if (sys->log_level >= 4)
+-            msg_Dbg(vd, "waited %" PRId64 " ms for the render fence",
+-                    (mdate() - render_start) * 1000 / CLOCK_FREQ);
++        HRESULT hr = ResetEvent(sys->renderFinished)
++                   ? ID3D11Fence_SetEventOnCompletion(sys->d3dRenderFence, sys->renderFence,
++                                                      sys->renderFinished)
++                   : HRESULT_FROM_WIN32(GetLastError());
++        if (SUCCEEDED(hr))
++            hr = ID3D11DeviceContext4_Signal(sys->d3dcontext4, sys->d3dRenderFence, sys->renderFence);
++        if (SUCCEEDED(hr))
++        {
++            WaitForSingleObject(sys->renderFinished, INFINITE);
++            if (sys->log_level >= 4)
++                msg_Dbg(vd, "waited %" PRId64 " ms for the render fence",
++                        (mdate() - render_start) * 1000 / CLOCK_FREQ);
++        }
++        else
++            msg_Dbg(vd, "cannot signal the render fence (0x%lX)", hr);
+     }
+ #endif
+ 
++unlock:
+     if (is_d3d11_opaque(picture->format.i_chroma))
+         d3d11_device_unlock( &sys->d3d_dev );
+ }
+@@ -2136,7 +2149,7 @@ static HRESULT InitRenderFence(vout_display_sys_t *sys)
+     HRESULT hr;
+     sys->renderFinished = CreateEvent(NULL, TRUE, FALSE, NULL);
+     if (unlikely(sys->renderFinished == NULL))
+-        return S_FALSE;
++        return HRESULT_FROM_WIN32(GetLastError());
+     ID3D11Device5 *d3ddev5 = NULL;
+     hr = ID3D11DeviceContext_QueryInterface(sys->d3d_dev.d3dcontext, &IID_ID3D11DeviceContext4, (void**)&sys->d3dcontext4);
+     if (FAILED(hr))
+@@ -2163,6 +2176,7 @@ error:
+         sys->d3dcontext4 = NULL;
+     }
+     CloseHandle(sys->renderFinished);
++    sys->renderFinished = NULL;
+     return hr;
+ }
+ #endif // HAVE_D3D11_4_H
+@@ -2326,7 +2340,8 @@ static void Direct3D11DestroyResources(vout_display_t *vd)
+     sys->d3dregion_count = 0;
+ 
+     ReleasePictureSys(&sys->stagingSys);
+-    CloseHandle(sys->sharedHandle);
++    if (sys->sharedHandle != INVALID_HANDLE_VALUE)
++        CloseHandle(sys->sharedHandle);
+     sys->sharedHandle = INVALID_HANDLE_VALUE;
+ 
+     if (sys->tonemapProc != NULL)
+diff --git a/modules/video_output/win32/events.c b/modules/video_output/win32/events.c
+index 54a2db1..fc137d2 100644
+--- a/modules/video_output/win32/events.c
++++ b/modules/video_output/win32/events.c
+@@ -767,6 +767,7 @@ static void *EventThread( void *p_this )
+ 
+     if( b_error )
+     {
++        Win32VoutCloseWindow( p_event );
+         vlc_restorecancel( canc );
+         return NULL;
+     }
+@@ -1092,7 +1093,7 @@ event_thread_t *EventThreadCreate( vout_display_t *vd)
+      * window (because PeekMessage has to be called from the same thread which
+      * created the window). */
+     msg_Dbg( vd, "creating Vout EventThread" );
+-    event_thread_t *p_event = malloc( sizeof(*p_event) );
++    event_thread_t *p_event = calloc( 1, sizeof(*p_event) );
+     if( !p_event )
+         return NULL;
+ 
+@@ -1100,12 +1101,7 @@ event_thread_t *EventThreadCreate( vout_display_t *vd)
+     vlc_mutex_init( &p_event->lock );
+     vlc_cond_init( &p_event->wait );
+ 
+-    p_event->is_cursor_hidden = false;
+-    p_event->button_pressed = 0;
+-    p_event->inspection = (struct inspection){0};
+-    p_event->psz_title = NULL;
+     p_event->source = vd->source;
+-    p_event->hwnd = NULL;
+     atomic_init(&p_event->has_moved, false);
+     vout_display_PlacePicture(&p_event->place, &vd->source, vd->cfg, false);
+ 
+@@ -1375,9 +1371,6 @@ static int Win32VoutCreateWindow( event_thread_t *p_event )
+     /* Register the window class */
+     if( !RegisterClass(&wc) )
+     {
+-        if( p_event->vlc_icon )
+-            DestroyIcon( p_event->vlc_icon );
+-
+         msg_Err( vd, "Win32VoutCreateWindow RegisterClass FAILED (err=%lu)", GetLastError() );
+         return VLC_EGENERIC;
+     }
+@@ -1490,9 +1483,11 @@ static int Win32VoutCreateWindow( event_thread_t *p_event )
+         (LPVOID)p_event );    /* send vd to WM_CREATE */
+ 
+     if( !p_event->hvideownd )
++    {
+         msg_Warn( vd, "can't create video sub-window" );
+-    else
+-        msg_Dbg( vd, "created video sub-window" );
++        return VLC_EGENERIC;
++    }
++    msg_Dbg( vd, "created video sub-window" );
+ 
+     /* Now display the window */
+     ShowWindow( p_event->hwnd, SW_SHOW );
+diff --git a/modules/video_output/win32/wingdi.c b/modules/video_output/win32/wingdi.c
+index 934c6ba..02fa0ca 100644
+--- a/modules/video_output/win32/wingdi.c
++++ b/modules/video_output/win32/wingdi.c
+@@ -162,25 +162,24 @@ static void Display(vout_display_t *vd, picture_t *picture, subpicture_t *subpic
+     const LONG src_height = source.bottom - source.top;
+     HDC hdc = GetDC(sys->sys.hvideownd);
+ 
+-    SelectObject(sys->off_dc, sys->off_bitmap);
+-
+-    if (dst_width != src_width || dst_height != src_height) {
+-        SetStretchBltMode(hdc, COLORONCOLOR);
+-        StretchBlt(hdc, dst_x, dst_y, dst_width, dst_height,
+-                   sys->off_dc, source.left, source.top, src_width, src_height,
++    if (hdc != NULL) {
++        if (dst_width != src_width || dst_height != src_height) {
++            SetStretchBltMode(hdc, COLORONCOLOR);
++            StretchBlt(hdc, dst_x, dst_y, dst_width, dst_height,
++                       sys->off_dc, source.left, source.top, src_width, src_height,
++                       SRCCOPY);
++        } else {
++            BitBlt(hdc, dst_x, dst_y, dst_width, dst_height,
++                   sys->off_dc, source.left, source.top,
+                    SRCCOPY);
+-    } else {
+-        BitBlt(hdc, dst_x, dst_y, dst_width, dst_height,
+-               sys->off_dc, source.left, source.top,
+-               SRCCOPY);
++        }
++        ReleaseDC(sys->sys.hvideownd, hdc);
+     }
+ 
+-    ReleaseDC(sys->sys.hvideownd, hdc);
+-    /* TODO */
+     picture_Release(picture);
+     VLC_UNUSED(subpicture);
+-
+-    CommonDisplay(vd);
++    if (hdc != NULL)
++        CommonDisplay(vd);
+ }
+ 
+ static int Control(vout_display_t *vd, int query, va_list args)
+@@ -216,6 +215,8 @@ static int Init(vout_display_t *vd,
+ 
+     /* */
+     HDC window_dc = GetDC(sys->sys.hvideownd);
++    if (window_dc == NULL)
++        return VLC_EGENERIC;
+ 
+     /* */
+     sys->i_depth = GetDeviceCaps(window_dc, PLANES) *
+@@ -253,13 +254,13 @@ static int Init(vout_display_t *vd,
+         break;
+     default:
+         msg_Err(vd, "screen depth %i not supported", sys->i_depth);
++        ReleaseDC(sys->sys.hvideownd, window_dc);
+         return VLC_EGENERIC;
+     }
+     fmt->i_width  = width;
+     fmt->i_height = height;
+ 
+-    void *p_pic_buffer;
+-    int     i_pic_pitch;
++    void *p_pic_buffer = NULL;
+     /* Initialize offscreen bitmap */
+     BITMAPINFO *bi = &sys->bitmapinfo;
+     memset(bi, 0, sizeof(BITMAPINFO) + 3 * sizeof(RGBQUAD));
+@@ -275,7 +276,7 @@ static int Init(vout_display_t *vd,
+     bih->biPlanes        = 1;
+     bih->biCompression   = (sys->i_depth == 15 ||
+                             sys->i_depth == 16) ? BI_BITFIELDS : BI_RGB;
+-    bih->biBitCount      = sys->i_depth;
++    bih->biBitCount      = sys->i_depth == 15 ? 16 : sys->i_depth;
+     bih->biWidth         = fmt->i_width;
+     bih->biHeight        = -fmt->i_height;
+     bih->biClrImportant  = 0;
+@@ -283,16 +284,21 @@ static int Init(vout_display_t *vd,
+     bih->biXPelsPerMeter = 0;
+     bih->biYPelsPerMeter = 0;
+ 
+-    i_pic_pitch = bih->biBitCount * bih->biWidth / 8;
++    const int i_pic_pitch = ((bih->biBitCount * bih->biWidth + 31) / 32) * 4;
+     sys->off_bitmap = CreateDIBSection(window_dc,
+                                        (BITMAPINFO *)bih,
+                                        DIB_RGB_COLORS,
+                                        &p_pic_buffer, NULL, 0);
+ 
+-    sys->off_dc = CreateCompatibleDC(window_dc);
+-
+-    SelectObject(sys->off_dc, sys->off_bitmap);
++    if (sys->off_bitmap != NULL)
++        sys->off_dc = CreateCompatibleDC(window_dc);
+     ReleaseDC(sys->sys.hvideownd, window_dc);
++    if (p_pic_buffer == NULL || sys->off_dc == NULL)
++        return VLC_EGENERIC;
++
++    HGDIOBJ previous = SelectObject(sys->off_dc, sys->off_bitmap);
++    if (previous == NULL || previous == HGDI_ERROR)
++        return VLC_EGENERIC;
+ 
+     EventThreadUpdateTitle(sys->sys.event, VOUT_TITLE " (WinGDI output)");
+ 
+@@ -301,13 +307,16 @@ static int Init(vout_display_t *vd,
+     memset(&rsc, 0, sizeof(rsc));
+     rsc.p[0].p_pixels = p_pic_buffer;
+     rsc.p[0].i_lines  = fmt->i_height;
+-    rsc.p[0].i_pitch  = i_pic_pitch;;
++    rsc.p[0].i_pitch  = i_pic_pitch;
+ 
+     picture_t *picture = picture_NewFromResource(fmt, &rsc);
+-    if (picture != NULL)
+-        sys->sys.pool = picture_pool_New(1, &picture);
+-    else
+-        sys->sys.pool = NULL;
++    if (picture == NULL)
++        return VLC_ENOMEM;
++    sys->sys.pool = picture_pool_New(1, &picture);
++    if (sys->sys.pool == NULL) {
++        picture_Release(picture);
++        return VLC_ENOMEM;
++    }
+ 
+     UpdateRects(vd, NULL, true);
+ 
+-- 
+2.56.1
+

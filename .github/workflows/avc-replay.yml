@@ -15,7 +15,7 @@ jobs:
         run: |
           apt-get update -q
           DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
-            git ca-certificates build-essential libtool pkg-config gettext autopoint bison flex \
+            git curl xz-utils ca-certificates build-essential libtool pkg-config gettext autopoint bison flex \
             autoconf automake python3 libavformat-dev libavcodec-dev libswscale-dev \
             libavutil-dev libswresample-dev libgcrypt20-dev libxml2-dev libebml-dev libmatroska-dev \
             libmad0-dev liba52-0.7.4-dev libmpeg2-4-dev libdvbpsi-dev liblua5.2-dev lua5.2 zlib1g-dev
@@ -25,6 +25,48 @@ jobs:
       - uses: actions/upload-artifact@v4
         with:
           name: avc-replay
-          path: avc-replay.tar.gz
+          path: |
+            avc-replay.tar.gz
+            avc-source.tar.gz
           retention-days: 3
           if-no-files-found: error
+  darwin-smoke:
+    name: Verify the portable arm64 compiler and ad hoc signer
+    if: startsWith(github.event.head_commit.message, 'Prepare arm64 replay ')
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+      - name: Check Mach-O compilation with Zig and validate the signature
+        run: |
+          mkdir -p kit
+          cd kit
+          curl -fsSL --retry 3 https://ziglang.org/download/0.14.1/zig-x86_64-linux-0.14.1.tar.xz -o zig.tar.xz
+          echo '24aeeec8af16c381934a6cd7d95c807a8cb2cf7df9fa40d359aa884195c4716c  zig.tar.xz' | sha256sum -c -
+          tar xf zig.tar.xz
+          stem=apple-codesign-0.29.0-x86_64-unknown-linux-musl.tar.gz
+          url=https://github.com/indygreg/apple-platform-rs/releases/download/apple-codesign/0.29.0/$stem
+          curl -fsSL --retry 3 "$url" -o "$stem"
+          curl -fsSL --retry 3 "$url.sha256" -o signer.sha
+          echo "$(awk 'NR==1 {print $1}' signer.sha)  $stem" | sha256sum -c -
+          tar xf "$stem"
+          mv apple-codesign-*/rcodesign .
+          echo '#include <stdint.h>
+          uint64_t avc_bytes(uint32_t w, uint32_t h) { return (uint64_t)w*h*3/2; }' > check.c
+          ./zig-x86_64-linux-0.14.1/zig cc -target aarch64-macos.11.0 -c check.c -o avc.o
+          file avc.o | grep 'Mach-O 64-bit arm64'
+          echo 'int main(void) {return 0;}' > sample.c
+          ./zig-x86_64-linux-0.14.1/zig cc -target aarch64-macos.11.0 sample.c -o sample
+          ./rcodesign sign sample
+          ./rcodesign verify sample
+      - uses: actions/upload-artifact@v4
+        if: success()
+        with:
+          name: arm64-replay-compiler
+          path: |
+            kit/*.tar.xz
+            kit/*.tar.gz
+            kit/signer.sha
+            kit/avc.o
+          if-no-files-found: error
+          retention-days: 1

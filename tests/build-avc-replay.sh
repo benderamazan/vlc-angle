@@ -34,6 +34,14 @@ make -j4 > ../build.log 2>&1 || { grep -iE '(error:|undefined reference|No rule 
 mkdir -p ../bundle/plugins
 cp -L lib/.libs/libvlc.so.5 src/.libs/libvlccore.so.9 ../bundle/
 find modules -type f -name '*_plugin.so' -path '*/.libs/*' -exec cp {} ../bundle/plugins/ \;
+# Keep the exact core, generated headers and link inputs for offline
+# differential tests. The working tree is temporary and contains no media.
+tar czf "$root/avc-source.tar.gz" --exclude=.git --exclude=.deps --exclude=*.a \
+  --exclude='*/.libs/*.so*' --exclude='*/.libs/*.la*' \
+  config.h include src compat modules/demux/mp4 modules/demux/Makefile \
+  modules/packetizer/*.h modules/packetizer/*.c modules/demux/*.h \
+  modules/codec/*.h modules/codec/avcodec/*.h modules/mux/mp4/*.h \
+  modules/gui/macosx/VLCApplication.m COPYING*
 cd ../bundle
 for name in mp4 avcodec avformat vmem filesystem; do test -f "plugins/lib${name}_plugin.so"; done
 tar czf "$root/avc-replay.tar.gz" libvlc.so.5 libvlccore.so.9 plugins

@@ -12,7 +12,8 @@ jobs:
   mac:
     name: Build and sign the arm64 app
     if: "!startsWith(github.event.head_commit.message, 'Retest Mac run ')"
-    runs-on: macos-15-intel
+    # Allow a one-off build on the Tahoe pool when Sequoia workers are busy.
+    runs-on: ${{ startsWith(github.event.head_commit.message, 'Build Mac on Tahoe ') && 'macos-26-intel' || 'macos-15-intel' }}
     timeout-minutes: 340
     steps:
       - uses: actions/checkout@v4
